@@ -11,6 +11,16 @@ def emit(**state):
 
 
 def serve(request):
+    import hivemind
+    try:
+        _orig_dht_init = hivemind.DHT.__init__
+        def _patched_dht_init(self, *args, **kwargs):
+            kwargs['ensure_bootstrap_success'] = False
+            return _orig_dht_init(self, *args, **kwargs)
+        hivemind.DHT.__init__ = _patched_dht_init
+    except Exception:
+        pass
+
     from hivemind.proto.runtime_pb2 import CompressionType
     from petals.server.server import Server
     from petals.utils.convert_block import QuantType

@@ -15,11 +15,12 @@ HOW TO RUN:
 
 2. When the desktop window opens:
    - Server Address (Link):
-     Enter the Coordinator's WebSocket URL
-     (e.g., wss://other-crewless-unaudited.ngrok-free.dev/ws/seeder)
+     ws://3.107.53.87:8001/ws/seeder
+     (Already pre-filled by default)
    
    - One-Time Enrollment Code:
      local-volunteer-join
+     (Already pre-filled by default)
 
 3. Click "Connect & Join Compute Network".
 

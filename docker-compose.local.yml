@@ -87,6 +87,7 @@ services:
     volumes:
       - ./runtime/petals-cache:/cache
       - ./runtime/petals-jobs:/jobs
+      - ./08-provider-node/06-petals-runtime/gateway.py:/app/gateway.py:ro
     ports:
       - "127.0.0.1:8002:8002"
       # Only a TLS ingress on this host may forward the relay listener.

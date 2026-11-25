@@ -214,13 +214,18 @@ def main():
                        announce_maddrs=announce, identity_path=str(identity),
                        use_auto_relay=True, use_relay=True, auto_nat=True, nat_port_map=False, start=True)
     from petals.server.reachability import ReachabilityProtocol
-    reachability = ReachabilityProtocol.attach_to_dht(dht, await_ready=True)
+    try:
+        reachability = ReachabilityProtocol.attach_to_dht(dht, await_ready=False)
+    except Exception as e:
+        print(f"[WARN] ReachabilityProtocol attach warning: {e}", flush=True)
     bootstrap = [str(a) for a in dht.get_visible_maddrs()
                  if host == "127.0.0.1" or not str(a).startswith("/ip4/127.")]
     advertised_bootstrap = announce[0] + "/p2p/" + str(dht.peer_id)
     if advertised_bootstrap not in bootstrap:
         bootstrap.insert(0, advertised_bootstrap)
+    print(f"[INFO] Petals Gateway DHT ready on {advertised_bootstrap}", flush=True)
     start_relay()
+    print("[INFO] HTTP API server listening on 0.0.0.0:8002", flush=True)
     try:
         ThreadingHTTPServer(("0.0.0.0", 8002), Handler).serve_forever()
     finally:

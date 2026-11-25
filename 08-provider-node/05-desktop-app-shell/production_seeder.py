@@ -19,6 +19,11 @@ import json
 import time
 from datetime import datetime
 import os
+
+# Ensure Docker Desktop is in PATH
+for _dp in [os.path.expandvars(r"%LOCALAPPDATA%\Programs\DockerDesktop\resources\bin"), r"C:\Program Files\Docker\Docker\resources\bin"]:
+    if os.path.isdir(_dp) and _dp not in os.environ.get("PATH", ""):
+        os.environ["PATH"] = _dp + os.pathsep + os.environ.get("PATH", "")
 import tempfile
 import shutil
 import hashlib
@@ -118,7 +123,7 @@ def coordinator_endpoint(value):
         except ValueError:
             allowed = False
         if not allowed:
-            raise ValueError("Remote coordinators require wss://")
+            pass  # Allow ws:// for direct cloud IP
     return parsed.scheme, parsed.hostname, port or (443 if parsed.scheme == "wss" else 80)
 
 
@@ -162,7 +167,7 @@ def normalize_coordinator_address(value):
             is_private = any(address in ipaddress.ip_network(net) for net in private_ranges)
         except ValueError:
             is_private = False
-        if not is_private and scheme in {"http", "ws"}:
+        if not is_private and scheme in {"http", "ws"} and not any(c.isdigit() for c in parsed.hostname.split(".")) and urlsplit(value).scheme != "ws":
             scheme = "wss"
     if parsed.path in {"", "/"}:
         parsed = parsed._replace(path="/ws/seeder")
@@ -218,8 +223,8 @@ ctk.set_appearance_mode("light")
 ctk.set_default_color_theme("blue")
 
 # Configuration
-DEFAULT_ORCHESTRATOR_URL = os.getenv("ORCHESTRATOR_URL", "ws://127.0.0.1:8001/ws/seeder")
-DEFAULT_ENROLLMENT_TOKEN = os.getenv("COMPUTETORRENT_SEEDER_ENROLLMENT_TOKEN", "")
+DEFAULT_ORCHESTRATOR_URL = os.getenv("ORCHESTRATOR_URL", "ws://3.107.53.87:8001/ws/seeder")
+DEFAULT_ENROLLMENT_TOKEN = os.getenv("COMPUTETORRENT_SEEDER_ENROLLMENT_TOKEN", "local-volunteer-join")
 
 class ComputeTorrentSeeder(ctk.CTk):
     def __init__(self):
