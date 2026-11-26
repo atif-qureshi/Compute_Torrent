@@ -32,6 +32,7 @@ if ($LASTEXITCODE -ne 0) { throw 'ComputeTorrent containers failed to start. Che
 & docker compose -f docker-compose.local.yml ps
 Write-Output ''
 Write-Output 'Portal: http://127.0.0.1:3000'
+Write-Output 'Website: http://127.0.0.1:3001'
 Write-Output 'Docker Desktop group: computetorrent-mvp'
 if (-not $WithPetals) {
     Write-Output 'Model Studio gateway: start with .\Start-ComputeTorrent.ps1 -WithPetals when its image is ready.'

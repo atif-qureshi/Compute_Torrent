@@ -6,7 +6,7 @@ import StatusBadge from './StatusBadge'
 import Icon from './Icon'
 import { connected, dateText, isActive, modelName, number, readyNode, timestamp } from '../lib/portal'
 export const array = (value: any): any[] => Array.isArray(value) ? value : []
-export function useData() { const context = useWorkspace(); const r = context.resources; return {...context, nodes:array(r.nodes?.data), jobs:array(r.jobs?.data), providers:array(r.capacity?.data?.providers), catalog:array(r.catalog?.data), history:array(r.history?.data), credit:r.credits?.data} }
+export function useData() { const context = useWorkspace(); const r = context.resources; return {...context, nodes:array(r.nodes?.data), jobs:array(r.jobs?.data), providers:array(r.capacity?.data?.providers), catalog:array(r.catalog?.data), models:array(r.models?.data), history:array(r.history?.data), credit:r.credits?.data} }
 export function Metrics({ items }: { items: {label:string;value:React.ReactNode;note:string;icon?:string}[] }) {return <div className="metrics">{items.map(item => <div className="metric" key={item.label}><div className="metric-label">{item.label}<Icon name={item.icon || 'activity'} size={15}/></div><div className="metric-value">{item.value}</div><small>{item.note}</small></div>)}</div>}
 export function RunTable({ jobs, compact=false, onOpen }: {jobs:any[];compact?:boolean;onOpen?:(job:any)=>void}) {
  const [query,setQuery]=useState(''),[filter,setFilter]=useState('all'),[sort,setSort]=useState('newest'),[page,setPage]=useState(1)

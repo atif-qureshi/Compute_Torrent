@@ -1,22 +1,27 @@
 import type { NextApiRequest, NextApiResponse } from 'next'
-import { hasValidSession } from '../../../lib/session'
+import { orchestratorApiBase, readSession, upstreamAuthHeader } from '../../../lib/session'
 
-const allowedMethods = new Set(['GET', 'POST', 'DELETE'])
+const allowedMethods = new Set(['GET', 'POST', 'PATCH', 'DELETE'])
 export const config = { api: { bodyParser: { sizeLimit: '12mb' } } }
 
 export default async function orchestratorProxy(req: NextApiRequest, res: NextApiResponse) {
-  if (!hasValidSession(req)) return res.status(401).json({ detail: 'Sign in to the ComputeTorrent workspace first' })
+  const session = readSession(req)
+  if (!session.authenticated) {
+    return res.status(401).json({ detail: 'Sign in to ComputeTorrent first' })
+  }
   if (!req.method || !allowedMethods.has(req.method)) {
     res.setHeader('Allow', Array.from(allowedMethods).join(', '))
     return res.status(405).json({ detail: 'Method not allowed' })
   }
 
-  const token = process.env.COMPUTETORRENT_API_TOKEN
-  const apiBase = process.env.COMPUTETORRENT_ORCHESTRATOR_API_URL || 'http://orchestrator:8001/api'
-  if (!token) return res.status(503).json({ detail: 'Portal API credentials are not configured' })
+  const authHeader = upstreamAuthHeader(session)
+  const apiBase = orchestratorApiBase()
+  if (!authHeader) {
+    return res.status(503).json({ detail: 'Portal API credentials are not configured' })
+  }
 
   const segments = Array.isArray(req.query.path) ? req.query.path : [req.query.path || '']
-  const target = new URL(`${apiBase.replace(/\/$/, '')}/${segments.map(encodeURIComponent).join('/')}`)
+  const target = new URL(`${apiBase}/${segments.map(encodeURIComponent).join('/')}`)
   for (const [key, value] of Object.entries(req.query)) {
     if (key === 'path') continue
     for (const item of Array.isArray(value) ? value : [value]) {
@@ -24,14 +29,15 @@ export default async function orchestratorProxy(req: NextApiRequest, res: NextAp
     }
   }
 
+  const hasBody = req.method === 'POST' || req.method === 'PATCH'
   try {
     const upstream = await fetch(target, {
       method: req.method,
       headers: {
-        Authorization: `Bearer ${token}`,
-        ...(req.method === 'POST' ? { 'Content-Type': 'application/json' } : {}),
+        Authorization: authHeader,
+        ...(hasBody ? { 'Content-Type': 'application/json' } : {}),
       },
-      ...(req.method === 'POST' ? { body: JSON.stringify(req.body ?? {}) } : {}),
+      ...(hasBody ? { body: JSON.stringify(req.body ?? {}) } : {}),
     })
     const contentType = upstream.headers.get('content-type')
     if (contentType) res.setHeader('Content-Type', contentType)

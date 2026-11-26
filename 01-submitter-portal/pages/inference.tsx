@@ -10,7 +10,7 @@ import { initialRecipe, Recipe, validateRecipe } from '../lib/recipe'
 
 export default function Studio() {
   const router = useRouter()
-  const { catalog, nodes, providers, resources, refresh, jobs, loading } = useData()
+  const { catalog, nodes, providers, resources, refresh, jobs, loading, user } = useData()
   const [step, setStep] = useState(0)
   const [recipe, setRecipe] = useState<Recipe>(initialRecipe)
   const [error, setError] = useState('')
@@ -19,17 +19,23 @@ export default function Studio() {
   const titleRef = useRef<HTMLHeadingElement>(null)
   const restored = useRef('')
 
+  const canInfer = user?.role !== 'worker'
   const eligible = nodes.filter(n => readyNode(n, providers))
   const gateway = resources.capacity?.data?.status === 'ready'
   const unavailable = !!resources.nodes?.error || !!resources.capacity?.error || !resources.nodes?.updated || !resources.capacity?.updated
   const selected = catalog.find(m => m.model_id === recipe.model_id)
 
   useEffect(() => {
+    const queryModel = typeof router.query.model === 'string' ? router.query.model : ''
+    if (queryModel && catalog.some(m => m.model_id === queryModel)) {
+      setRecipe(r => ({ ...r, model_id: queryModel }))
+      return
+    }
     if (catalog.length && !recipe.model_id) {
-      const preferred = catalog.find(m => m.model_id.includes('bloomz')) || catalog[0]
+      const preferred = catalog.find(m => m.is_private) || catalog.find(m => m.model_id.includes('bloomz')) || catalog[0]
       setRecipe(r => ({ ...r, model_id: preferred.model_id }))
     }
-  }, [catalog, recipe.model_id])
+  }, [catalog, recipe.model_id, router.query.model])
 
   useEffect(() => {
     const id = typeof router.query.from === 'string' ? router.query.from : ''
@@ -112,6 +118,14 @@ export default function Studio() {
       }
     >
       <ResourceError names={['catalog', 'nodes', 'capacity']} />
+      {!canInfer && (
+        <div className="notice warning">
+          <div>
+            <strong>Worker Node Role Active</strong>
+            <p>Inference submission requires a Model Requester or Full Node account. You can inspect shared compute nodes in Compute Nodes or manage your worker setup in the Access Hub.</p>
+          </div>
+        </div>
+      )}
       <div className="grid-two">
         <section className="panel">
           <ol className="steps" aria-label="Run setup steps">
@@ -157,9 +171,12 @@ export default function Studio() {
                           onChange={() => update('model_id', m.model_id)}
                         />
                         <span>
-                          <strong>{m.label || modelName(m.model_id)}</strong>
-                          <small>{m.model_id}</small>
-                          <small>{m.layers} transformer layers · Downloaded automatically by compute systems</small>
+                          <strong>
+                            {m.label || modelName(m.model_id)}{' '}
+                            {m.is_private && <span className="badge positive" style={{ marginLeft: 6 }}>Private</span>}
+                          </strong>
+                          <small>{m.source_identifier || m.model_id}</small>
+                          <small>{m.layers} transformer layers · {m.is_private ? 'Isolated to your account' : 'Downloaded automatically by compute systems'}</small>
                         </span>
                       </label>
                     ))}
@@ -320,7 +337,7 @@ export default function Studio() {
                   Continue →
                 </button>
               ) : (
-                <button className="button" disabled={busy || unavailable || !gateway || eligible.length < recipe.min_peers || !recipe.prompt.trim()} onClick={submit}>
+                <button className="button" disabled={!canInfer || busy || unavailable || !gateway || eligible.length < recipe.min_peers || !recipe.prompt.trim()} onClick={submit}>
                   {busy ? 'Submitting run…' : 'Start model run →'}
                 </button>
               )}

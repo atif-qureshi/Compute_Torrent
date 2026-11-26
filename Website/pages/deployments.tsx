@@ -1,0 +1,10 @@
+import React from 'react'
+import Link from 'next/link'
+import {useRouter} from 'next/router'
+import AppLayout from '../components/AppLayout'
+import Modal from '../components/Modal'
+import RunDetail from '../components/RunDetail'
+import {DataState,RunTable,useData} from '../components/Data'
+import {Section} from '../components/UI'
+import {modelName} from '../lib/portal'
+export default function Deployments(){const router=useRouter(),{jobs,resources}=useData();const selected=jobs.find(j=>j.id===router.query.id);return <AppLayout title="Deployments" subtitle="Inspect model runs, their layer assignments, and the responses they produce." actions={<Link className="button" href="/inference">+ New model run</Link>}><div className="selection-note">Runs are on-demand sessions. Completion releases provider resources; an old completed run is not an always-on endpoint.</div><Section title="Model runs" note="Search the run history or open a session to inspect its execution."><DataState name="jobs"><RunTable jobs={jobs} onOpen={j=>router.push({pathname:'/deployments',query:{id:j.id}},undefined,{shallow:true})}/></DataState></Section>{router.query.id&&!selected&&resources.jobs?.updated&&<div className="notice warning" role="status">This run is not in the available history. Check its ID or refresh the workspace.</div>}<Modal isOpen={!!selected} onClose={()=>router.push('/deployments',undefined,{shallow:true})} title={modelName(selected?.spec?.model_id)} subtitle={selected?.id} maxWidth="1050px">{selected&&<RunDetail job={selected}/>}</Modal></AppLayout>}

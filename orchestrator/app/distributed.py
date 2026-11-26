@@ -9,9 +9,9 @@ import time
 import urllib.request
 import uuid
 from pathlib import Path
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel
-from typing import Union, Dict, Any
+from typing import Union, Dict, Any, Optional
 from xml.etree import ElementTree
 
 CATALOG = {
@@ -22,7 +22,7 @@ CATALOG = {
 PETALS_NETWORK_REVISION = 2
 
 
-def parse_manifest(content, format="json"):
+def parse_manifest(content, format="json", extra_catalog: Optional[Dict[str, dict]] = None):
     if isinstance(content, dict):
         value = dict(content)
     elif isinstance(content, str):
@@ -70,11 +70,12 @@ def parse_manifest(content, format="json"):
     wb = value.pop("weights_bytes", None)
     if wb is not None and (isinstance(wb, bool) or not isinstance(wb, int) or wb <= 0):
         raise ValueError("weights_bytes must be a positive integer")
+    combined_catalog = {**CATALOG, **(extra_catalog or {})}
     model_id = value.get("model_id")
     if not model_id:
         raise ValueError("model_id field is required")
-    if model_id not in CATALOG:
-        raise ValueError(f"Unsupported pilot model: {model_id}. Supported models: {', '.join(CATALOG)}")
+    if model_id not in combined_catalog:
+        raise ValueError(f"Unsupported pilot model: {model_id}. Supported models: {', '.join(combined_catalog)}")
     prompt = value.get("prompt")
     if not isinstance(prompt, str) or not prompt.strip() or len(prompt) > 4000:
         raise ValueError("Prompt must contain 1–4000 characters")
@@ -94,21 +95,29 @@ def parse_manifest(content, format="json"):
     return {**value, "model_id": model_id, "revision": revision, "prompt": prompt.strip()}
 
 
-def resolve_revision(spec):
-    url = f"https://huggingface.co/api/models/{spec['model_id']}/revision/{spec['revision']}?blobs=true"
+def resolve_revision(spec, extra_catalog: Optional[Dict[str, dict]] = None):
+    combined_catalog = {**CATALOG, **(extra_catalog or {})}
+    model_meta = combined_catalog[spec["model_id"]]
+    hf_repo = model_meta.get("source_identifier") or spec["model_id"]
+    url = f"https://huggingface.co/api/models/{hf_repo}/revision/{spec['revision']}?blobs=true"
     try:
         with urllib.request.urlopen(url, timeout=30) as response:
             metadata = json.load(response)
     except Exception as exc:
+        if model_meta.get("is_private"):
+            # Allow private user models with custom/non-HF identifiers to resolve using user-configured specs
+            return {**spec, **model_meta, "weights_bytes": model_meta.get("weights_bytes") or 0}
         raise RuntimeError(f"Could not resolve model revision from Hugging Face: {exc}") from exc
     sha = metadata.get("sha", "")
     if not re.fullmatch(r"[a-f0-9]{40}", sha):
+        if model_meta.get("is_private"):
+            return {**spec, **model_meta, "weights_bytes": model_meta.get("weights_bytes") or 0}
         raise RuntimeError("Hugging Face returned no immutable model revision")
     siblings = metadata.get("siblings") or []
     st_sizes = [int(s["size"]) for s in siblings if isinstance(s, dict) and str(s.get("rfilename", "")).endswith(".safetensors") and isinstance(s.get("size"), int)]
     bin_sizes = [int(s["size"]) for s in siblings if isinstance(s, dict) and str(s.get("rfilename", "")).endswith(".bin") and isinstance(s.get("size"), int)]
     weights_bytes = sum(st_sizes) if st_sizes else sum(bin_sizes)
-    return {**spec, "revision": sha, **CATALOG[spec["model_id"]], "weights_bytes": weights_bytes}
+    return {**spec, "revision": sha, **model_meta, "weights_bytes": weights_bytes}
 
 
 
@@ -370,10 +379,56 @@ class Upload(BaseModel):
     format: str = "json"
 
 
-def install(app, manager):
+_SAFE_PROFILE_KEYS = (
+    "cpu_model", "cpu_cores", "physical_cores", "logical_cores",
+    "RAM", "free_ram_gb", "memory_limit_gb",
+    "GPU", "VRAM", "gpu_free_mib", "gpu_devices", "CUDA",
+    "disk_free_gb", "cpu_load_pct", "docker_ok",
+    "petals_image_ready", "petals_cuda_ready", "petals_enabled",
+    "petals_protocol_version", "petals_network_revision",
+    "petals_capacity_protocol", "petals_relay_protocol",
+    "uptime_seconds", "latency_ms",
+)
+
+
+def sanitize_shared_profile(profile: dict) -> dict:
+    if not isinstance(profile, dict):
+        return {}
+    return {k: profile[k] for k in _SAFE_PROFILE_KEYS if k in profile}
+
+
+def install(app, manager, get_user_models=None, get_node_owner=None):
     router = APIRouter(prefix="/api/distributed")
     store = Store(Path(os.getenv("COMPUTETORRENT_JOB_DATA", "runtime/distributed")) / "jobs.sqlite3")
     running = {}
+
+    def _principal(request: Request):
+        return getattr(request.state, "principal", None)
+
+    def _user_catalog(principal) -> Dict[str, dict]:
+        if not callable(get_user_models) or not principal:
+            return {}
+        try:
+            items = get_user_models(principal.user_id) or []
+        except Exception:
+            return {}
+        out: Dict[str, dict] = {}
+        for item in items:
+            model_key = item.get("id")
+            if not model_key:
+                continue
+            cfg = item.get("config") or {}
+            out[model_key] = {
+                "layers": int(cfg.get("layers") or 24),
+                "hidden_size": int(cfg.get("hidden_size") or 1024),
+                "label": item.get("name") or model_key,
+                "source_identifier": item.get("source_identifier"),
+                "model_type": item.get("model_type") or "custom",
+                "is_private": True,
+                "owner_user_id": principal.user_id,
+                "weights_bytes": item.get("file_size_bytes") or 0,
+            }
+        return out
 
     def gateway(path, body=None, timeout=15):
         url = os.getenv("COMPUTETORRENT_PETALS_URL", "http://127.0.0.1:8002").rstrip("/") + path
@@ -383,8 +438,12 @@ def install(app, manager):
             return json.load(response)
 
     @router.get("/catalog")
-    async def catalog():
-        return [{"model_id": k, **v} for k, v in CATALOG.items()]
+    async def catalog(request: Request):
+        principal = _principal(request)
+        base = [{"model_id": k, **v, "is_private": False} for k, v in CATALOG.items()]
+        private_map = _user_catalog(principal)
+        private = [{"model_id": k, **v} for k, v in private_map.items()]
+        return [*private, *base]
 
     stale_stop_sent = {}
     reconcile_task = None
@@ -420,8 +479,10 @@ def install(app, manager):
                 pass
 
     @router.get("/status")
-    async def status():
+    async def status(request: Request):
         await reconcile_stale_sessions()
+        principal = _principal(request)
+        uid = principal.user_id if principal else None
         try:
             state = await asyncio.to_thread(gateway, "/health")
         except Exception:
@@ -443,17 +504,41 @@ def install(app, manager):
                 reason = "Provider is busy or paused"
             elif provider_capacity(CATALOG["bigscience/bloom-560m"], info)[0] == 0:
                 reason = "No verified layer capacity; refresh RAM, memory limit, disk and GPU telemetry"
-            providers.append({"node_id": node, **info, "layer_ready": reason is None, "layer_reason": reason,
-                              "runtime_installed": bool(profile.get("petals_image_ready"))})
+            owner_id = get_node_owner(node) if callable(get_node_owner) else None
+            # Sanitized shared telemetry: never leak private model names, job IDs, prompts, or layer logs
+            providers.append({
+                "node_id": node,
+                "state": info.get("state", "online"),
+                "busy": bool(info.get("busy")),
+                "network_mode": info.get("network_mode", "LAN"),
+                "latency_ms": info.get("latency_ms") or profile.get("latency_ms"),
+                "profile": sanitize_shared_profile(profile),
+                "owner_is_self": bool(uid and owner_id == uid),
+                "layer_ready": reason is None,
+                "layer_reason": reason,
+                "runtime_installed": bool(profile.get("petals_image_ready")),
+            })
         return {**state, "providers": providers, "required_network_revision": PETALS_NETWORK_REVISION}
 
+    def _owns_job(principal, job_obj: dict) -> bool:
+        if not principal:
+            return True
+        if principal.is_operator:
+            return job_obj.get("owner_user_id") in {None, "web-portal", "operator"}
+        return job_obj.get("owner_user_id") == principal.user_id
+
     @router.get("/jobs")
-    async def jobs():
-        return store.all()
+    async def jobs(request: Request):
+        principal = _principal(request)
+        return [j for j in store.all() if _owns_job(principal, j)]
 
     @router.get("/jobs/{id}")
-    async def job(id: str):
-        return store.get(id)
+    async def job(id: str, request: Request):
+        principal = _principal(request)
+        found = store.get(id)
+        if not _owns_job(principal, found):
+            raise HTTPException(404, "Unknown distributed job")
+        return found
 
     async def profile_capacity(job, peers):
         targets = [n for n, info in peers.items()
@@ -501,7 +586,7 @@ def install(app, manager):
                 if info.get("capacity_reservation") == job["id"]:
                     info.pop("capacity_reservation", None)
 
-    async def run(job):
+    async def run(job, extra_catalog=None):
         assigned_sessions = {}
         reserved_nodes = set()
         relay_leases = {}
@@ -524,7 +609,7 @@ def install(app, manager):
         try:
             job.update(status="resolving")
             store.save(job)
-            job["spec"] = await asyncio.to_thread(resolve_revision, job["spec"])
+            job["spec"] = await asyncio.to_thread(resolve_revision, job["spec"], extra_catalog)
             health = await asyncio.to_thread(gateway, "/health")
             if health.get("status") != "ready" or not health.get("bootstrap"):
                 raise RuntimeError("Petals DHT gateway is not ready")
@@ -750,29 +835,43 @@ def install(app, manager):
             running.pop(job["id"], None)
 
     @router.post("/jobs", status_code=202)
-    async def submit(upload: Upload):
+    async def submit(upload: Upload, request: Request):
         await reconcile_stale_sessions()
+        principal = _principal(request)
+        if principal and principal.role not in {"requester", "full_node", "operator"}:
+            raise HTTPException(403, "Model Requester or Full Node role is required to submit inference jobs")
         if running:
             raise HTTPException(409, "One distributed job at a time is supported by this small-model workspace")
+        extra_catalog = _user_catalog(principal)
+        combined_catalog = {**CATALOG, **extra_catalog}
         try:
-            spec = parse_manifest(upload.content, upload.format)
+            spec = parse_manifest(upload.content, upload.format, extra_catalog=extra_catalog)
             # Recheck fresh telemetry before profiling; a previously exhausted
             # native memory sample must not prevent the next measurement.
             preflight = {n: {**i, "profile": {k: v for k, v in i.get("profile", {}).items()
                                             if k != "petals_capacity"}}
                          for n, i in manager.seeder_info.items() if n in manager.active_seeders}
-            baseline_placement({**spec, **CATALOG[spec["model_id"]]}, preflight)
+            baseline_placement({**spec, **combined_catalog[spec["model_id"]]}, preflight)
         except ValueError as exc:
             print(f"[SUBMIT_ERROR] 422: {exc}", flush=True)
             raise HTTPException(422, str(exc)) from exc
-        job = {"id": uuid.uuid4().hex, "spec": spec, "status": "queued", "created_at": time.time()}
+        job = {
+            "id": uuid.uuid4().hex,
+            "owner_user_id": principal.user_id if principal else "web-portal",
+            "spec": spec,
+            "status": "queued",
+            "created_at": time.time(),
+        }
         store.save(job)
-        running[job["id"]] = asyncio.create_task(run(job))
+        running[job["id"]] = asyncio.create_task(run(job, extra_catalog=extra_catalog))
         return job
 
     @router.delete("/jobs/{id}")
-    async def cancel(id: str):
+    async def cancel(id: str, request: Request):
+        principal = _principal(request)
         job = store.get(id)
+        if not _owns_job(principal, job):
+            raise HTTPException(404, "Unknown distributed job")
         if id in running:
             running[id].cancel()
         return {"id": id, "status": "cancelling" if id in running else job["status"]}

@@ -1,5 +1,5 @@
 import type { NextApiRequest, NextApiResponse } from 'next'
-import { hasValidSession } from '../../lib/session'
+import { orchestratorApiBase, readSession, upstreamAuthHeader } from '../../lib/session'
 
 export default async function providerAddress(req: NextApiRequest, res: NextApiResponse) {
   res.setHeader('Cache-Control', 'no-store')
@@ -7,7 +7,9 @@ export default async function providerAddress(req: NextApiRequest, res: NextApiR
     res.setHeader('Allow', 'GET')
     return res.status(405).json({ detail: 'Method not allowed' })
   }
-  if (!hasValidSession(req)) return res.status(401).json({ detail: 'Sign in required' })
+  const session = readSession(req)
+  const authHeader = upstreamAuthHeader(session)
+  if (!session.authenticated || !authHeader) return res.status(401).json({ detail: 'Sign in required' })
 
   const configuredHost = (process.env.COMPUTETORRENT_PROVIDER_LAN_HOST || '192.168.100.7').trim()
   let lanAddress = `ws://${configuredHost}:8001/ws/seeder`
@@ -34,18 +36,31 @@ export default async function providerAddress(req: NextApiRequest, res: NextApiR
     // Inspector unavailable. Leave the public candidate unset.
   }
 
-  // Fetch live enrollment token from orchestrator
-  const orchestratorApi = process.env.COMPUTETORRENT_ORCHESTRATOR_API_URL || 'http://orchestrator:8001/api'
+  // Fetch personal node API token for user sessions, or operator enrollment code for operator sessions
+  const orchestratorApi = orchestratorApiBase()
   const apiToken = process.env.COMPUTETORRENT_API_TOKEN || ''
   try {
-    const resOrch = await fetch(`${orchestratorApi}/coordinator/enrollment-code`, {
-      headers: { Authorization: `Bearer ${apiToken}` },
-      signal: AbortSignal.timeout(1500),
-    })
-    if (resOrch.ok) {
-      const orchData = await resOrch.json()
-      if (orchData.enrollment_token) {
-        enrollmentToken = orchData.enrollment_token
+    if (session.mode === 'user') {
+      const meRes = await fetch(`${orchestratorApi}/auth/me`, {
+        headers: { Authorization: authHeader },
+        signal: AbortSignal.timeout(1500),
+      })
+      if (meRes.ok) {
+        const meData = await meRes.json()
+        if (meData.node_api_token) {
+          enrollmentToken = meData.node_api_token
+        }
+      }
+    } else {
+      const resOrch = await fetch(`${orchestratorApi}/coordinator/enrollment-code`, {
+        headers: { Authorization: `Bearer ${apiToken}` },
+        signal: AbortSignal.timeout(1500),
+      })
+      if (resOrch.ok) {
+        const orchData = await resOrch.json()
+        if (orchData.enrollment_token) {
+          enrollmentToken = orchData.enrollment_token
+        }
       }
     }
   } catch {

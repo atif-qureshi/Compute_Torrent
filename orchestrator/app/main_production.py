@@ -1,10 +1,16 @@
 from control_routes import candidates as route_candidates, proof as route_proof, register_digest
+from auth import (
+    VALID_ROLES, REQUESTER_ROLES, WORKER_ROLES, ROLE_LABELS,
+    hash_password, verify_password, create_access_token, decode_access_token,
+    generate_node_api_token, hash_token, seal_node_token, unseal_node_token,
+    Principal, extract_bearer_token,
+)
 import ipaddress
-from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect, UploadFile, File, Form
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi import Request
 from fastapi.responses import JSONResponse, FileResponse
-from sqlalchemy import create_engine, Column, Integer, String, Float, DateTime, JSON
+from sqlalchemy import create_engine, Column, Integer, String, Float, DateTime, JSON, text
 from sqlalchemy.ext.declarative import declarative_base
 from sqlalchemy.orm import sessionmaker
 from pydantic import BaseModel
@@ -47,11 +53,38 @@ except Exception as e:
 
 # Database Models
 if DB_AVAILABLE:
+    class User(Base):
+        __tablename__ = "users"
+        id = Column(String, primary_key=True, index=True)
+        email = Column(String, unique=True, index=True, nullable=False)
+        name = Column(String, nullable=False)
+        password_hash = Column(String, nullable=False)
+        role = Column(String, nullable=False, default="requester")
+        node_api_token_hash = Column(String, unique=True, index=True, nullable=False)
+        node_api_token_sealed = Column(String, nullable=False)
+        created_at = Column(DateTime, default=datetime.utcnow)
+
+    class UserModel(Base):
+        __tablename__ = "user_models"
+        id = Column(String, primary_key=True, index=True)
+        owner_user_id = Column(String, index=True, nullable=False)
+        name = Column(String, nullable=False)
+        model_type = Column(String, nullable=False, default="petals_hf")
+        source_identifier = Column(String, nullable=True)
+        file_name = Column(String, nullable=True)
+        file_path = Column(String, nullable=True)
+        file_size_bytes = Column(Integer, nullable=True)
+        sha256 = Column(String, nullable=True)
+        config = Column(JSON, nullable=False, default=dict)
+        created_at = Column(DateTime, default=datetime.utcnow)
+        updated_at = Column(DateTime, default=datetime.utcnow)
+
     class Task(Base):
         __tablename__ = "tasks"
         
         id = Column(Integer, primary_key=True)
         task_id = Column(String, unique=True, index=True)
+        owner_user_id = Column(String, index=True, nullable=True)
         submitter_id = Column(String)
         model_name = Column(String)
         prompt = Column(String)
@@ -66,9 +99,11 @@ if DB_AVAILABLE:
         
         id = Column(Integer, primary_key=True)
         node_id = Column(String, unique=True, index=True)
+        owner_user_id = Column(String, index=True, nullable=True)
         tier = Column(Integer)
         profile = Column(JSON)
         status = Column(String, default="offline")
+        latency_ms = Column(Float, nullable=True)
         last_heartbeat = Column(DateTime, default=datetime.utcnow)
         tasks_completed = Column(Integer, default=0)
         credits_earned = Column(Float, default=0.0)
@@ -102,10 +137,16 @@ if DB_AVAILABLE:
         description = Column(String, nullable=False)
         created_at = Column(DateTime, default=datetime.utcnow)
 
-    # Create tables
+    # Create tables and apply additive multi-tenant migrations on existing volumes
     try:
         Base.metadata.create_all(bind=engine)
-        print("✅ Database tables created")
+        with engine.begin() as conn:
+            conn.execute(text("ALTER TABLE tasks ADD COLUMN IF NOT EXISTS owner_user_id VARCHAR"))
+            conn.execute(text("CREATE INDEX IF NOT EXISTS ix_tasks_owner_user_id ON tasks (owner_user_id)"))
+            conn.execute(text("ALTER TABLE seeders ADD COLUMN IF NOT EXISTS owner_user_id VARCHAR"))
+            conn.execute(text("CREATE INDEX IF NOT EXISTS ix_seeders_owner_user_id ON seeders (owner_user_id)"))
+            conn.execute(text("ALTER TABLE seeders ADD COLUMN IF NOT EXISTS latency_ms DOUBLE PRECISION"))
+        print("✅ Database tables created and migrated")
     except Exception as e:
         print(f"[WARN] Table creation warning: {e}")
 # Mock storage is also initialized in database mode so request handlers can
@@ -116,6 +157,8 @@ MOCK_RESULTS = {}
 
 MOCK_CREDIT_LEDGER = []
 MOCK_SEEDER_CREDENTIALS = {}
+MOCK_USERS = {}
+MOCK_USER_MODELS = {}
 
 # Pydantic models
 class TaskCreate(BaseModel):
@@ -147,6 +190,16 @@ class SeederRegister(BaseModel):
     node_id: str
     tier: int
     profile: SeederProfile
+
+class RegisterRequest(BaseModel):
+    email: str
+    name: str
+    password: str
+    role: Literal["requester", "worker", "full_node"] = "requester"
+
+class LoginRequest(BaseModel):
+    email: str
+    password: str
 
 def load_model_registry():
     """Read an operator-managed manifest; model files are provisioned out of band."""
@@ -351,14 +404,136 @@ def valid_api_token(value: Optional[str]) -> bool:
         return False
     return hmac.compare_digest(value[7:].strip(), API_TOKEN)
 
+
+def _lookup_user_by_id(user_id: str) -> Optional[dict]:
+    if DB_AVAILABLE:
+        db = get_db()
+        try:
+            u = db.query(User).filter(User.id == user_id).first()
+            if not u:
+                return None
+            return {
+                "id": u.id,
+                "email": u.email,
+                "name": u.name,
+                "role": u.role,
+                "password_hash": u.password_hash,
+                "node_api_token_hash": u.node_api_token_hash,
+                "node_api_token_sealed": u.node_api_token_sealed,
+                "created_at": u.created_at.isoformat() if u.created_at else None,
+            }
+        finally:
+            db.close()
+    return MOCK_USERS.get(user_id)
+
+
+def _lookup_user_by_email(email: str) -> Optional[dict]:
+    normalized = email.strip().lower()
+    if DB_AVAILABLE:
+        db = get_db()
+        try:
+            u = db.query(User).filter(User.email == normalized).first()
+            if not u:
+                return None
+            return {
+                "id": u.id,
+                "email": u.email,
+                "name": u.name,
+                "role": u.role,
+                "password_hash": u.password_hash,
+                "node_api_token_hash": u.node_api_token_hash,
+                "node_api_token_sealed": u.node_api_token_sealed,
+                "created_at": u.created_at.isoformat() if u.created_at else None,
+            }
+        finally:
+            db.close()
+    for u in MOCK_USERS.values():
+        if u["email"] == normalized:
+            return u
+    return None
+
+
+def _lookup_user_by_node_token(token: str) -> Optional[dict]:
+    if not token:
+        return None
+    token_digest = hash_token(token)
+    if DB_AVAILABLE:
+        db = get_db()
+        try:
+            u = db.query(User).filter(User.node_api_token_hash == token_digest).first()
+            if not u:
+                return None
+            return {
+                "id": u.id,
+                "email": u.email,
+                "name": u.name,
+                "role": u.role,
+            }
+        finally:
+            db.close()
+    for u in MOCK_USERS.values():
+        if hmac.compare_digest(u.get("node_api_token_hash", ""), token_digest):
+            return {"id": u["id"], "email": u["email"], "name": u["name"], "role": u["role"]}
+    return None
+
+
+def _resolve_principal(request: Request) -> Optional[Principal]:
+    auth_header = request.headers.get("authorization")
+    if valid_api_token(auth_header):
+        return Principal(
+            user_id="web-portal",
+            email="operator@local",
+            name="Workspace Operator",
+            role="operator",
+            is_operator=True,
+            auth_type="operator_token",
+        )
+    bearer = extract_bearer_token(auth_header)
+    if not bearer:
+        return None
+    claims = decode_access_token(bearer)
+    if not claims:
+        return None
+    user = _lookup_user_by_id(claims["sub"])
+    if not user:
+        return None
+    return Principal(
+        user_id=user["id"],
+        email=user["email"],
+        name=user["name"],
+        role=user["role"],
+        is_operator=False,
+        auth_type="jwt",
+    )
+
+
+def _current_principal(request: Request) -> Principal:
+    principal = getattr(request.state, "principal", None)
+    if not principal:
+        raise HTTPException(status_code=401, detail="Authentication required")
+    return principal
+
+
+_PUBLIC_API_PATHS = {
+    "/api/health",
+    "/api/public/stats",
+    "/api/auth/register",
+    "/api/auth/login",
+    "/api/seeders/enroll",
+    "/api/network/bootstrap",
+    "/api/network/identity",
+    "/api/provider-update/manifest",
+    "/api/provider-update/download",
+}
+
+
 @app.middleware("http")
 async def protect_api(request: Request, call_next):
-    if request.url.path.startswith("/api/") and request.url.path not in {
-        "/api/health", "/api/seeders/enroll", "/api/network/bootstrap", "/api/network/identity",
-        "/api/provider-update/manifest", "/api/provider-update/download"
-    }:
-        if not valid_api_token(request.headers.get("authorization")):
-            return JSONResponse({"detail": "A valid bearer token is required"}, status_code=401)
+    if request.url.path.startswith("/api/") and request.url.path not in _PUBLIC_API_PATHS:
+        principal = _resolve_principal(request)
+        if not principal:
+            return JSONResponse({"detail": "A valid bearer token or user session is required"}, status_code=401)
+        request.state.principal = principal
     return await call_next(request)
 
 # WebSocket connection manager
@@ -454,8 +629,61 @@ class ConnectionManager:
 
 manager = ConnectionManager()
 
-from distributed import install as install_distributed
-install_distributed(app, manager)
+USER_MODELS_DIR = Path(
+    os.getenv(
+        "COMPUTETORRENT_USER_MODELS_DIR",
+        str(Path(os.getenv("COMPUTETORRENT_SWARM_DATA", "/data")) / "user_models"),
+    )
+).resolve()
+
+
+def _list_user_models_for_owner(owner_user_id: str) -> list:
+    if DB_AVAILABLE:
+        db = get_db()
+        try:
+            rows = (
+                db.query(UserModel)
+                .filter(UserModel.owner_user_id == owner_user_id)
+                .order_by(UserModel.created_at.desc())
+                .all()
+            )
+            return [
+                {
+                    "id": r.id,
+                    "owner_user_id": r.owner_user_id,
+                    "name": r.name,
+                    "model_type": r.model_type,
+                    "source_identifier": r.source_identifier,
+                    "file_name": r.file_name,
+                    "file_path": r.file_path,
+                    "file_size_bytes": r.file_size_bytes,
+                    "sha256": r.sha256,
+                    "config": r.config or {},
+                    "created_at": r.created_at.isoformat() if r.created_at else None,
+                    "updated_at": r.updated_at.isoformat() if r.updated_at else None,
+                }
+                for r in rows
+            ]
+        finally:
+            db.close()
+    items = [m for m in MOCK_USER_MODELS.values() if m["owner_user_id"] == owner_user_id]
+    items.sort(key=lambda m: m.get("created_at", ""), reverse=True)
+    return items
+
+
+def _get_node_owner(node_id: str) -> Optional[str]:
+    if DB_AVAILABLE:
+        db = get_db()
+        try:
+            row = db.query(Seeder).filter(Seeder.node_id == node_id).first()
+            return row.owner_user_id if row else None
+        finally:
+            db.close()
+    return MOCK_SEEDERS.get(node_id, {}).get("owner_user_id")
+
+
+from distributed import install as install_distributed, sanitize_shared_profile, CATALOG as DISTRIBUTED_CATALOG
+install_distributed(app, manager, get_user_models=_list_user_models_for_owner, get_node_owner=_get_node_owner)
 
 # Helper functions
 def get_db():
@@ -536,12 +764,476 @@ async def network_status():
         "wan_providers": stats["wan_providers"],
     }
 
+@app.get("/api/public/stats")
+async def public_network_stats():
+    """Public aggregate network telemetry. Never exposes private user models, weights, or prompts."""
+    online_ids = list(manager.active_seeders.keys())
+    total_vram_mib = 0.0
+    total_ram_gb = 0.0
+    for nid in online_ids:
+        prof = manager.seeder_info.get(nid, {}).get("profile") or {}
+        total_vram_mib += float(prof.get("VRAM") or 0)
+        total_ram_gb += float(prof.get("RAM") or 0)
+    total_registered = len(MOCK_SEEDERS)
+    if DB_AVAILABLE:
+        db = get_db()
+        try:
+            total_registered = db.query(Seeder).count()
+        finally:
+            db.close()
+    return {
+        "online_nodes": len(online_ids),
+        "total_nodes": total_registered,
+        "total_vram_gb": round(total_vram_mib / 1024, 1),
+        "total_ram_gb": round(total_ram_gb, 1),
+        "supported_pilot_models": len(DISTRIBUTED_CATALOG),
+    }
+
+
+@app.post("/api/auth/register")
+async def register_user(payload: RegisterRequest):
+    email = payload.email.strip().lower()
+    name = payload.name.strip()
+    if not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", email) or len(email) > 160:
+        raise HTTPException(status_code=422, detail="Enter a valid email address")
+    if len(name) < 2 or len(name) > 80:
+        raise HTTPException(status_code=422, detail="Enter a display name between 2 and 80 characters")
+    if len(payload.password) < 8 or len(payload.password) > 128:
+        raise HTTPException(status_code=422, detail="Password must be between 8 and 128 characters")
+    if payload.role not in VALID_ROLES:
+        raise HTTPException(status_code=422, detail="Invalid role selection")
+    if _lookup_user_by_email(email):
+        raise HTTPException(status_code=409, detail="An account with this email already exists")
+
+    user_id = f"usr-{uuid.uuid4().hex[:16]}"
+    pw_hash = hash_password(payload.password)
+    node_token = generate_node_api_token()
+    node_token_hash = hash_token(node_token)
+    node_token_sealed = seal_node_token(node_token)
+    created_at = datetime.utcnow()
+
+    if DB_AVAILABLE:
+        db = get_db()
+        try:
+            db.add(User(
+                id=user_id,
+                email=email,
+                name=name,
+                password_hash=pw_hash,
+                role=payload.role,
+                node_api_token_hash=node_token_hash,
+                node_api_token_sealed=node_token_sealed,
+                created_at=created_at,
+            ))
+            db.add(CreditLedger(
+                account_id=user_id,
+                entry_type="grant",
+                amount=100,
+                description="Initial workspace credit grant",
+            ))
+            db.commit()
+        except Exception:
+            db.rollback()
+            raise HTTPException(status_code=503, detail="Could not create account")
+        finally:
+            db.close()
+    else:
+        MOCK_USERS[user_id] = {
+            "id": user_id,
+            "email": email,
+            "name": name,
+            "password_hash": pw_hash,
+            "role": payload.role,
+            "node_api_token_hash": node_token_hash,
+            "node_api_token_sealed": node_token_sealed,
+            "created_at": created_at.isoformat(),
+        }
+        MOCK_CREDIT_LEDGER.append({
+            "account_id": user_id,
+            "entry_type": "grant",
+            "amount": 100,
+            "task_id": None,
+            "description": "Initial workspace credit grant",
+            "created_at": created_at.isoformat(),
+        })
+
+    jwt_token = create_access_token(user_id, email, name, payload.role)
+    return {
+        "access_token": jwt_token,
+        "token_type": "bearer",
+        "user": {
+            "id": user_id,
+            "email": email,
+            "name": name,
+            "role": payload.role,
+            "role_label": ROLE_LABELS.get(payload.role, payload.role),
+            "created_at": created_at.isoformat(),
+        },
+        "node_api_token": node_token if payload.role in WORKER_ROLES else None,
+    }
+
+
+@app.post("/api/auth/login")
+async def login_user(payload: LoginRequest):
+    email = payload.email.strip().lower()
+    user = _lookup_user_by_email(email)
+    if not user or not verify_password(payload.password, user.get("password_hash", "")):
+        raise HTTPException(status_code=401, detail="Invalid email or password")
+    jwt_token = create_access_token(user["id"], user["email"], user["name"], user["role"])
+    node_token = unseal_node_token(user.get("node_api_token_sealed", "")) if user["role"] in WORKER_ROLES else None
+    return {
+        "access_token": jwt_token,
+        "token_type": "bearer",
+        "user": {
+            "id": user["id"],
+            "email": user["email"],
+            "name": user["name"],
+            "role": user["role"],
+            "role_label": ROLE_LABELS.get(user["role"], user["role"]),
+            "created_at": user.get("created_at"),
+        },
+        "node_api_token": node_token,
+    }
+
+
+@app.get("/api/auth/me")
+async def auth_me(request: Request):
+    principal = _current_principal(request)
+    if principal.is_operator:
+        return {
+            "user": {
+                "id": principal.user_id,
+                "email": principal.email,
+                "name": principal.name,
+                "role": "operator",
+                "role_label": ROLE_LABELS["operator"],
+            },
+            "node_api_token": SEEDER_ENROLLMENT_TOKEN or None,
+        }
+    user = _lookup_user_by_id(principal.user_id)
+    if not user:
+        raise HTTPException(status_code=401, detail="User account no longer exists")
+    node_token = unseal_node_token(user.get("node_api_token_sealed", "")) if user["role"] in WORKER_ROLES else None
+    return {
+        "user": {
+            "id": user["id"],
+            "email": user["email"],
+            "name": user["name"],
+            "role": user["role"],
+            "role_label": ROLE_LABELS.get(user["role"], user["role"]),
+            "created_at": user.get("created_at"),
+        },
+        "node_api_token": node_token,
+    }
+
+
+@app.post("/api/auth/rotate-node-token")
+async def rotate_node_token(request: Request):
+    principal = _current_principal(request)
+    if principal.is_operator or principal.role not in WORKER_ROLES:
+        raise HTTPException(status_code=403, detail="Worker Node or Full Node role required")
+    new_token = generate_node_api_token()
+    new_hash = hash_token(new_token)
+    new_sealed = seal_node_token(new_token)
+    if DB_AVAILABLE:
+        db = get_db()
+        try:
+            u = db.query(User).filter(User.id == principal.user_id).first()
+            if not u:
+                raise HTTPException(status_code=404, detail="Account not found")
+            u.node_api_token_hash = new_hash
+            u.node_api_token_sealed = new_sealed
+            db.commit()
+        finally:
+            db.close()
+    elif principal.user_id in MOCK_USERS:
+        MOCK_USERS[principal.user_id]["node_api_token_hash"] = new_hash
+        MOCK_USERS[principal.user_id]["node_api_token_sealed"] = new_sealed
+    return {"node_api_token": new_token}
+
+
+def _safe_model_filename(filename: Optional[str]) -> Optional[str]:
+    if not filename:
+        return None
+    base = Path(filename).name
+    if not re.fullmatch(r"[A-Za-z0-9._-]{1,120}", base):
+        raise HTTPException(status_code=422, detail="Model filename may contain only letters, numbers, dot, underscore, and dash")
+    return base
+
+
+def _serialize_user_model(m: dict) -> dict:
+    return {
+        "id": m["id"],
+        "owner_user_id": m["owner_user_id"],
+        "name": m["name"],
+        "label": m["name"],
+        "model_type": m["model_type"],
+        "source_identifier": m.get("source_identifier"),
+        "file_name": m.get("file_name"),
+        "file_size_bytes": m.get("file_size_bytes"),
+        "sha256": m.get("sha256"),
+        "config": m.get("config") or {},
+        "created_at": m.get("created_at"),
+        "updated_at": m.get("updated_at"),
+    }
+
+
 @app.get("/api/models")
-async def list_models():
-    MODEL_REGISTRY.clear()
-    MODEL_REGISTRY.update(load_model_registry())
-    return [{"name": name, "label": info.get("label", name), "sha256": info["sha256"]}
-            for name, info in sorted(MODEL_REGISTRY.items())]
+async def list_models(request: Request):
+    principal = _current_principal(request)
+    if principal.is_operator:
+        MODEL_REGISTRY.clear()
+        MODEL_REGISTRY.update(load_model_registry())
+        return [{"id": name, "name": name, "label": info.get("label", name), "sha256": info["sha256"], "model_type": "system_gguf"}
+                for name, info in sorted(MODEL_REGISTRY.items())]
+    return [_serialize_user_model(m) for m in _list_user_models_for_owner(principal.user_id)]
+
+
+@app.post("/api/models", status_code=201)
+async def create_user_model(request: Request):
+    principal = _current_principal(request)
+    if principal.role not in REQUESTER_ROLES:
+        raise HTTPException(status_code=403, detail="Model Requester or Full Node role required to upload models")
+
+    content_type = request.headers.get("content-type", "")
+    file_name = None
+    file_path_str = None
+    file_size = None
+    sha256_hex = None
+    model_id = f"mdl-{uuid.uuid4().hex[:12]}"
+
+    if "multipart/form-data" in content_type:
+        form = await request.form()
+        name = str(form.get("name") or "").strip()
+        model_type = str(form.get("model_type") or "gguf").strip()
+        source_identifier = str(form.get("source_identifier") or "").strip() or None
+        raw_config = form.get("config")
+        if raw_config and isinstance(raw_config, str):
+            try:
+                config = json.loads(raw_config)
+            except Exception:
+                raise HTTPException(status_code=422, detail="config must be valid JSON")
+        else:
+            config = {
+                "layers": int(form.get("layers") or 24),
+                "hidden_size": int(form.get("hidden_size") or 1024),
+                "max_new_tokens": int(form.get("max_new_tokens") or 64),
+                "min_peers": int(form.get("min_peers") or 1),
+                "max_peers": int(form.get("max_peers") or 4),
+                "quantization": str(form.get("quantization") or "Q4_K_M"),
+                "description": str(form.get("description") or "").strip()[:400],
+            }
+        uploaded = form.get("file")
+        if uploaded is not None and hasattr(uploaded, "read"):
+            safe_name = _safe_model_filename(getattr(uploaded, "filename", None))
+            if safe_name:
+                dest_dir = (USER_MODELS_DIR / principal.user_id / model_id).resolve()
+                dest_dir.mkdir(parents=True, exist_ok=True)
+                dest_file = (dest_dir / safe_name).resolve()
+                if dest_dir not in dest_file.parents:
+                    raise HTTPException(status_code=422, detail="Invalid filename")
+                hasher = hashlib.sha256()
+                size_total = 0
+                with dest_file.open("wb") as handle:
+                    while True:
+                        chunk = await uploaded.read(1024 * 1024)
+                        if not chunk:
+                            break
+                        size_total += len(chunk)
+                        if size_total > 512 * 1024 * 1024:
+                            raise HTTPException(status_code=413, detail="Uploaded model artifact exceeds 512 MB limit")
+                        hasher.update(chunk)
+                        handle.write(chunk)
+                file_name = safe_name
+                file_path_str = str(dest_file)
+                file_size = size_total
+                sha256_hex = hasher.hexdigest()
+                if not source_identifier:
+                    source_identifier = safe_name
+    else:
+        try:
+            body = await request.json()
+        except Exception:
+            raise HTTPException(status_code=400, detail="Invalid JSON payload")
+        if not isinstance(body, dict):
+            raise HTTPException(status_code=422, detail="Payload must be a JSON object")
+        name = str(body.get("name") or "").strip()
+        model_type = str(body.get("model_type") or "petals_hf").strip()
+        source_identifier = str(body.get("source_identifier") or "").strip() or None
+        config = body.get("config") if isinstance(body.get("config"), dict) else {}
+        if not config:
+            config = {
+                "layers": int(body.get("layers") or 24),
+                "hidden_size": int(body.get("hidden_size") or 1024),
+                "max_new_tokens": int(body.get("max_new_tokens") or 64),
+                "min_peers": int(body.get("min_peers") or 1),
+                "max_peers": int(body.get("max_peers") or 4),
+                "quantization": str(body.get("quantization") or "float32"),
+                "description": str(body.get("description") or "").strip()[:400],
+            }
+
+    if not name or len(name) > 100:
+        raise HTTPException(status_code=422, detail="Model name must be between 1 and 100 characters")
+    if model_type not in {"gguf", "petals_hf", "custom"}:
+        raise HTTPException(status_code=422, detail="model_type must be gguf, petals_hf, or custom")
+    if not source_identifier and not file_name:
+        raise HTTPException(status_code=422, detail="Provide a model file upload or source identifier")
+
+    now = datetime.utcnow()
+    record = {
+        "id": model_id,
+        "owner_user_id": principal.user_id,
+        "name": name,
+        "model_type": model_type,
+        "source_identifier": source_identifier,
+        "file_name": file_name,
+        "file_path": file_path_str,
+        "file_size_bytes": file_size,
+        "sha256": sha256_hex,
+        "config": config,
+        "created_at": now.isoformat(),
+        "updated_at": now.isoformat(),
+    }
+
+    if DB_AVAILABLE:
+        db = get_db()
+        try:
+            db.add(UserModel(
+                id=model_id,
+                owner_user_id=principal.user_id,
+                name=name,
+                model_type=model_type,
+                source_identifier=source_identifier,
+                file_name=file_name,
+                file_path=file_path_str,
+                file_size_bytes=file_size,
+                sha256=sha256_hex,
+                config=config,
+                created_at=now,
+                updated_at=now,
+            ))
+            db.commit()
+        except Exception:
+            db.rollback()
+            raise HTTPException(status_code=503, detail="Could not save private model")
+        finally:
+            db.close()
+    else:
+        MOCK_USER_MODELS[model_id] = record
+
+    return _serialize_user_model(record)
+
+
+@app.get("/api/models/{model_id}")
+async def get_user_model(model_id: str, request: Request):
+    principal = _current_principal(request)
+    if DB_AVAILABLE:
+        db = get_db()
+        try:
+            row = db.query(UserModel).filter(UserModel.id == model_id, UserModel.owner_user_id == principal.user_id).first()
+            if not row:
+                raise HTTPException(status_code=404, detail="Model not found")
+            return _serialize_user_model({
+                "id": row.id, "owner_user_id": row.owner_user_id, "name": row.name,
+                "model_type": row.model_type, "source_identifier": row.source_identifier,
+                "file_name": row.file_name, "file_size_bytes": row.file_size_bytes,
+                "sha256": row.sha256, "config": row.config or {},
+                "created_at": row.created_at.isoformat() if row.created_at else None,
+                "updated_at": row.updated_at.isoformat() if row.updated_at else None,
+            })
+        finally:
+            db.close()
+    row = MOCK_USER_MODELS.get(model_id)
+    if not row or row["owner_user_id"] != principal.user_id:
+        raise HTTPException(status_code=404, detail="Model not found")
+    return _serialize_user_model(row)
+
+
+@app.patch("/api/models/{model_id}")
+async def update_user_model(model_id: str, request: Request):
+    principal = _current_principal(request)
+    if principal.role not in REQUESTER_ROLES:
+        raise HTTPException(status_code=403, detail="Model Requester or Full Node role required")
+    body = await request.json()
+    if not isinstance(body, dict):
+        raise HTTPException(status_code=422, detail="Payload must be a JSON object")
+    now = datetime.utcnow()
+
+    if DB_AVAILABLE:
+        db = get_db()
+        try:
+            row = db.query(UserModel).filter(UserModel.id == model_id, UserModel.owner_user_id == principal.user_id).first()
+            if not row:
+                raise HTTPException(status_code=404, detail="Model not found")
+            if isinstance(body.get("name"), str) and body["name"].strip():
+                row.name = body["name"].strip()[:100]
+            if isinstance(body.get("source_identifier"), str) and body["source_identifier"].strip():
+                row.source_identifier = body["source_identifier"].strip()[:200]
+            if isinstance(body.get("config"), dict):
+                merged = dict(row.config or {})
+                merged.update(body["config"])
+                row.config = merged
+            row.updated_at = now
+            db.commit()
+            db.refresh(row)
+            return _serialize_user_model({
+                "id": row.id, "owner_user_id": row.owner_user_id, "name": row.name,
+                "model_type": row.model_type, "source_identifier": row.source_identifier,
+                "file_name": row.file_name, "file_size_bytes": row.file_size_bytes,
+                "sha256": row.sha256, "config": row.config or {},
+                "created_at": row.created_at.isoformat() if row.created_at else None,
+                "updated_at": row.updated_at.isoformat() if row.updated_at else None,
+            })
+        finally:
+            db.close()
+
+    row = MOCK_USER_MODELS.get(model_id)
+    if not row or row["owner_user_id"] != principal.user_id:
+        raise HTTPException(status_code=404, detail="Model not found")
+    if isinstance(body.get("name"), str) and body["name"].strip():
+        row["name"] = body["name"].strip()[:100]
+    if isinstance(body.get("source_identifier"), str) and body["source_identifier"].strip():
+        row["source_identifier"] = body["source_identifier"].strip()[:200]
+    if isinstance(body.get("config"), dict):
+        row["config"] = {**(row.get("config") or {}), **body["config"]}
+    row["updated_at"] = now.isoformat()
+    return _serialize_user_model(row)
+
+
+@app.delete("/api/models/{model_id}")
+async def delete_user_model(model_id: str, request: Request):
+    principal = _current_principal(request)
+    if principal.role not in REQUESTER_ROLES:
+        raise HTTPException(status_code=403, detail="Model Requester or Full Node role required")
+    file_to_remove = None
+    if DB_AVAILABLE:
+        db = get_db()
+        try:
+            row = db.query(UserModel).filter(UserModel.id == model_id, UserModel.owner_user_id == principal.user_id).first()
+            if not row:
+                raise HTTPException(status_code=404, detail="Model not found")
+            file_to_remove = row.file_path
+            db.delete(row)
+            db.commit()
+        finally:
+            db.close()
+    else:
+        row = MOCK_USER_MODELS.get(model_id)
+        if not row or row["owner_user_id"] != principal.user_id:
+            raise HTTPException(status_code=404, detail="Model not found")
+        file_to_remove = row.get("file_path")
+        del MOCK_USER_MODELS[model_id]
+
+    if file_to_remove:
+        try:
+            p = Path(file_to_remove).resolve()
+            if USER_MODELS_DIR in p.parents and p.exists():
+                p.unlink(missing_ok=True)
+                if p.parent.exists() and not any(p.parent.iterdir()):
+                    p.parent.rmdir()
+        except OSError:
+            pass
+    return {"id": model_id, "deleted": True}
 
 @app.get("/api/coordinator/enrollment-code")
 async def get_enrollment_code(request: Request):
@@ -552,9 +1244,17 @@ async def get_enrollment_code(request: Request):
 @app.post("/api/seeders/enroll")
 async def enroll_seeder(enrollment: SeederEnrollment, request: Request):
     supplied = request.headers.get("x-enrollment-token", "").strip()
+    if not supplied:
+        supplied = extract_bearer_token(request.headers.get("authorization"))
     is_valid = False
-    if SEEDER_ENROLLMENT_TOKEN and hmac.compare_digest(supplied, SEEDER_ENROLLMENT_TOKEN):
+    owner_user_id = None
+    if SEEDER_ENROLLMENT_TOKEN and supplied and hmac.compare_digest(supplied, SEEDER_ENROLLMENT_TOKEN):
         is_valid = True
+    elif supplied:
+        owner = _lookup_user_by_node_token(supplied)
+        if owner and owner["role"] in WORKER_ROLES:
+            is_valid = True
+            owner_user_id = owner["id"]
 
     if not is_valid:
         raise HTTPException(status_code=401, detail="Invalid or disabled provider enrollment code")
@@ -564,8 +1264,8 @@ async def enroll_seeder(enrollment: SeederEnrollment, request: Request):
     if DB_AVAILABLE:
         db = get_db()
         try:
-            db.add(Seeder(node_id=node_id, tier=enrollment.tier, profile=enrollment.profile,
-                          status="offline", last_heartbeat=datetime.utcnow()))
+            db.add(Seeder(node_id=node_id, owner_user_id=owner_user_id, tier=enrollment.tier,
+                          profile=enrollment.profile, status="offline", last_heartbeat=datetime.utcnow()))
             db.add(SeederCredential(node_id=node_id, token_hash=token_hash))
             db.commit()
         except Exception:
@@ -574,20 +1274,30 @@ async def enroll_seeder(enrollment: SeederEnrollment, request: Request):
         finally:
             db.close()
     else:
-        MOCK_SEEDERS[node_id] = {"node_id": node_id, "tier": enrollment.tier, "profile": enrollment.profile,
-                                 "status": "offline", "tasks_completed": 0, "credits_earned": 0.0}
+        MOCK_SEEDERS[node_id] = {"node_id": node_id, "owner_user_id": owner_user_id, "tier": enrollment.tier,
+                                 "profile": enrollment.profile, "status": "offline", "tasks_completed": 0, "credits_earned": 0.0}
         MOCK_SEEDER_CREDENTIALS[node_id] = token_hash
-    return {"node_id": node_id, "access_token": node_token}
+    return {"node_id": node_id, "access_token": node_token, "owner_user_id": owner_user_id}
 
 @app.post("/api/tasks", response_model=TaskResponse)
-async def create_task(task: TaskCreate):
+async def create_task(task: TaskCreate, request: Request):
     '''Submit a new inference task'''
+    principal = _current_principal(request)
+    if principal.role not in REQUESTER_ROLES:
+        raise HTTPException(status_code=403, detail="Model Requester or Full Node role required to submit tasks")
+    effective_submitter = task.submitter_id if principal.is_operator else principal.user_id
+
     MODEL_REGISTRY.clear()
     MODEL_REGISTRY.update(load_model_registry())
     prompts = task.prompts or ([task.prompt] if task.prompt is not None else [])
     if task.prompts and task.prompt is not None:
         raise HTTPException(status_code=422, detail="Use either prompt or prompts, not both")
     model = MODEL_REGISTRY.get(task.model_name)
+    if not model and not principal.is_operator:
+        owned_models = {m["id"]: m for m in _list_user_models_for_owner(principal.user_id)}
+        um = owned_models.get(task.model_name)
+        if um and um.get("file_name") and um.get("sha256"):
+            model = {"file": um["file_name"], "sha256": um["sha256"]}
     if not model:
         raise HTTPException(status_code=422, detail="Model is not registered or provisioned")
     eligible_seeders = []
@@ -616,10 +1326,10 @@ async def create_task(task: TaskCreate):
     if DB_AVAILABLE:
         db = get_db()
         try:
-            entries = db.query(CreditLedger).filter(CreditLedger.account_id == task.submitter_id).all()
+            entries = db.query(CreditLedger).filter(CreditLedger.account_id == effective_submitter).all()
             balance = sum(entry.amount for entry in entries)
             if not entries:
-                db.add(CreditLedger(account_id=task.submitter_id, entry_type="grant", amount=100,
+                db.add(CreditLedger(account_id=effective_submitter, entry_type="grant", amount=100,
                                     description="Initial demo credit grant"))
                 balance = 100
             if balance < 1:
@@ -628,7 +1338,8 @@ async def create_task(task: TaskCreate):
             
             db_task = Task(
                 task_id=task_id,
-                submitter_id=task.submitter_id,
+                owner_user_id=effective_submitter,
+                submitter_id=effective_submitter,
                 model_name=task.model_name,
                 prompt=json.dumps(prompts, ensure_ascii=False),
                 status="pending",
@@ -636,7 +1347,7 @@ async def create_task(task: TaskCreate):
             )
             
             db.add(db_task)
-            db.add(CreditLedger(account_id=task.submitter_id, entry_type="task_cost", amount=-1,
+            db.add(CreditLedger(account_id=effective_submitter, entry_type="task_cost", amount=-1,
                                 task_id=task_id, description="Inference task submission"))
             db.commit()
             db.refresh(db_task)
@@ -646,18 +1357,19 @@ async def create_task(task: TaskCreate):
             db.close()
     else:
         # Mock storage
-        existing = [entry for entry in MOCK_CREDIT_LEDGER if entry["account_id"] == task.submitter_id]
+        existing = [entry for entry in MOCK_CREDIT_LEDGER if entry["account_id"] == effective_submitter]
         if not existing:
-            MOCK_CREDIT_LEDGER.append({"account_id": task.submitter_id, "entry_type": "grant", "amount": 100,
+            MOCK_CREDIT_LEDGER.append({"account_id": effective_submitter, "entry_type": "grant", "amount": 100,
                                        "task_id": None, "description": "Initial demo credit grant", "created_at": datetime.utcnow().isoformat()})
-            existing = [entry for entry in MOCK_CREDIT_LEDGER if entry["account_id"] == task.submitter_id]
+            existing = [entry for entry in MOCK_CREDIT_LEDGER if entry["account_id"] == effective_submitter]
         if sum(entry["amount"] for entry in existing) < 1:
             raise HTTPException(status_code=402, detail="Insufficient credits to submit a task")
-        MOCK_CREDIT_LEDGER.append({"account_id": task.submitter_id, "entry_type": "task_cost", "amount": -1,
+        MOCK_CREDIT_LEDGER.append({"account_id": effective_submitter, "entry_type": "task_cost", "amount": -1,
                                    "task_id": task_id, "description": "Inference task submission", "created_at": datetime.utcnow().isoformat()})
         MOCK_TASKS[task_id] = {
             "task_id": task_id,
-            "submitter_id": task.submitter_id,
+            "owner_user_id": effective_submitter,
+            "submitter_id": effective_submitter,
             "model_name": task.model_name,
             "model_file": model["file"],
             "model_sha256": model["sha256"],
@@ -681,13 +1393,17 @@ async def create_task(task: TaskCreate):
     )
 
 @app.get("/api/tasks/{task_id}")
-async def get_task(task_id: str):
+async def get_task(task_id: str, request: Request):
     '''Get task details'''
+    principal = _current_principal(request)
     if DB_AVAILABLE:
         db = get_db()
         try:
             task = db.query(Task).filter(Task.task_id == task_id).first()
             if not task or task.submitter_id == "__system_canary__":
+                raise HTTPException(status_code=404, detail="Task not found")
+            task_owner = task.owner_user_id or task.submitter_id
+            if not principal.is_operator and task_owner != principal.user_id:
                 raise HTTPException(status_code=404, detail="Task not found")
             return {
                 "task_id": task.task_id,
@@ -712,6 +1428,9 @@ async def get_task(task_id: str):
         task = MOCK_TASKS[task_id]
         if task.get("submitter_id") == "__system_canary__":
             raise HTTPException(status_code=404, detail="Task not found")
+        task_owner = task.get("owner_user_id") or task.get("submitter_id")
+        if not principal.is_operator and task_owner != principal.user_id:
+            raise HTTPException(status_code=404, detail="Task not found")
         chunks = task.get("chunks", [])
         return {
             "task_id": task["task_id"],
@@ -732,8 +1451,10 @@ async def get_task(task_id: str):
         }
 
 @app.get("/api/tasks")
-async def list_tasks(status: Optional[str] = None, limit: int = 50, submitter_id: Optional[str] = None):
+async def list_tasks(request: Request, status: Optional[str] = None, limit: int = 50, submitter_id: Optional[str] = None):
     '''List tasks'''
+    principal = _current_principal(request)
+    effective_owner = submitter_id if principal.is_operator else principal.user_id
     limit = min(max(limit, 1), 500)
     if DB_AVAILABLE:
         db = get_db()
@@ -742,8 +1463,8 @@ async def list_tasks(status: Optional[str] = None, limit: int = 50, submitter_id
             query = query.filter(Task.submitter_id != "__system_canary__")
             if status:
                 query = query.filter(Task.status == status)
-            if submitter_id:
-                query = query.filter(Task.submitter_id == submitter_id)
+            if effective_owner:
+                query = query.filter((Task.owner_user_id == effective_owner) | ((Task.owner_user_id == None) & (Task.submitter_id == effective_owner)))
             tasks = query.order_by(Task.created_at.desc()).limit(limit).all()
             
             return [
@@ -762,8 +1483,8 @@ async def list_tasks(status: Optional[str] = None, limit: int = 50, submitter_id
     else:
         tasks = list(MOCK_TASKS.values())
         tasks = [t for t in tasks if t.get("submitter_id") != "__system_canary__"]
-        if submitter_id:
-            tasks = [t for t in tasks if t.get("submitter_id") == submitter_id]
+        if effective_owner:
+            tasks = [t for t in tasks if (t.get("owner_user_id") or t.get("submitter_id")) == effective_owner]
         if status:
             tasks = [t for t in tasks if t.get("status") == status]
         return [{"task_id": t["task_id"], "status": t.get("status", "pending"),
@@ -782,8 +1503,10 @@ def sanitize_provider_profile(prof: dict | None) -> dict:
     return clean_prof
 
 @app.get("/api/seeders")
-async def list_seeders():
-    '''List registered seeders'''
+async def list_seeders(request: Request):
+    '''List registered seeders with sanitized shared hardware & latency telemetry (zero private model/prompt leaks).'''
+    principal = getattr(request.state, "principal", None)
+    uid = principal.user_id if principal else None
     if DB_AVAILABLE:
         db = get_db()
         try:
@@ -794,22 +1517,41 @@ async def list_seeders():
                     "tier": s.tier,
                     "status": s.status,
                     "state": manager.seeder_info.get(s.node_id, {}).get("state", "offline") if s.node_id in manager.active_seeders else "offline",
-                    "profile": sanitize_provider_profile(manager.seeder_info.get(s.node_id, {}).get("profile", s.profile or {})),
+                    "profile": sanitize_shared_profile(sanitize_provider_profile(manager.seeder_info.get(s.node_id, {}).get("profile", s.profile or {}))),
                     "tasks_completed": s.tasks_completed,
                     "credits_earned": s.credits_earned,
                     "last_heartbeat": s.last_heartbeat.isoformat(),
-                    "control_age_seconds": manager.control_age(s.node_id)
+                    "control_age_seconds": manager.control_age(s.node_id),
+                    "latency_ms": manager.seeder_info.get(s.node_id, {}).get("latency_ms", s.latency_ms),
+                    "network_mode": manager.seeder_info.get(s.node_id, {}).get("network_mode"),
+                    "owner_is_self": bool(uid and s.owner_user_id == uid),
                 }
                 for s in seeders
             ]
         finally:
             db.close()
     else:
-        return [{**row, "control_age_seconds": manager.control_age(node_id)}
-                for node_id, row in MOCK_SEEDERS.items()]
+        return [
+            {
+                "node_id": node_id,
+                "tier": row.get("tier"),
+                "status": row.get("status"),
+                "state": manager.seeder_info.get(node_id, {}).get("state", "offline") if node_id in manager.active_seeders else "offline",
+                "profile": sanitize_shared_profile(sanitize_provider_profile(manager.seeder_info.get(node_id, {}).get("profile", row.get("profile") or {}))),
+                "tasks_completed": row.get("tasks_completed", 0),
+                "credits_earned": row.get("credits_earned", 0.0),
+                "last_heartbeat": row.get("last_heartbeat"),
+                "control_age_seconds": manager.control_age(node_id),
+                "latency_ms": manager.seeder_info.get(node_id, {}).get("latency_ms", row.get("latency_ms")),
+                "network_mode": manager.seeder_info.get(node_id, {}).get("network_mode"),
+                "owner_is_self": bool(uid and row.get("owner_user_id") == uid),
+            }
+            for node_id, row in MOCK_SEEDERS.items()
+        ]
 
 @app.delete("/api/seeders/{node_id}/credential")
-async def revoke_seeder(node_id: str):
+async def revoke_seeder(node_id: str, request: Request):
+    principal = _current_principal(request)
     if DB_AVAILABLE:
         db = get_db()
         try:
@@ -817,6 +1559,8 @@ async def revoke_seeder(node_id: str):
             credential = db.query(SeederCredential).filter(SeederCredential.node_id == node_id).first()
             if not seeder or not credential:
                 raise HTTPException(status_code=404, detail="Provider credential not found")
+            if not principal.is_operator and seeder.owner_user_id != principal.user_id:
+                raise HTTPException(status_code=403, detail="Only the node owner or operator can revoke this credential")
             seeder.status = "revoked"
             db.delete(credential)
             db.commit()
@@ -825,22 +1569,28 @@ async def revoke_seeder(node_id: str):
     else:
         if node_id not in MOCK_SEEDERS or node_id not in MOCK_SEEDER_CREDENTIALS:
             raise HTTPException(status_code=404, detail="Provider credential not found")
+        if not principal.is_operator and MOCK_SEEDERS[node_id].get("owner_user_id") != principal.user_id:
+            raise HTTPException(status_code=403, detail="Only the node owner or operator can revoke this credential")
         MOCK_SEEDER_CREDENTIALS.pop(node_id, None)
         MOCK_SEEDERS[node_id]["status"] = "revoked"
     connection = manager.active_seeders.get(node_id)
     if connection:
-        await connection.close(code=1008, reason="Provider credential revoked by operator")
+        await connection.close(code=1008, reason="Provider credential revoked by owner")
     return {"node_id": node_id, "status": "revoked"}
 
 @app.get("/api/stats")
-async def get_stats():
-    '''Get system statistics'''
+async def get_stats(request: Request):
+    '''Get tenant-scoped task statistics and shared seeder availability'''
+    principal = _current_principal(request)
     if DB_AVAILABLE:
         db = get_db()
         try:
-            total_tasks = db.query(Task).count()
-            pending = db.query(Task).filter(Task.status == "pending").count()
-            completed = db.query(Task).filter(Task.status == "completed").count()
+            q = db.query(Task).filter(Task.submitter_id != "__system_canary__")
+            if not principal.is_operator:
+                q = q.filter((Task.owner_user_id == principal.user_id) | ((Task.owner_user_id == None) & (Task.submitter_id == principal.user_id)))
+            total_tasks = q.count()
+            pending = q.filter(Task.status == "pending").count()
+            completed = q.filter(Task.status == "completed").count()
             total_seeders = db.query(Seeder).count()
             online_seeders = len(manager.active_seeders)
             
@@ -858,11 +1608,12 @@ async def get_stats():
         finally:
             db.close()
     else:
+        tasks = [t for t in MOCK_TASKS.values() if t.get("submitter_id") != "__system_canary__" and (principal.is_operator or (t.get("owner_user_id") or t.get("submitter_id")) == principal.user_id)]
         return {
             "tasks": {
-                "total": len(MOCK_TASKS),
-                "pending": len([t for t in MOCK_TASKS.values() if t["status"] == "pending"]),
-                "completed": len([t for t in MOCK_TASKS.values() if t["status"] == "completed"])
+                "total": len(tasks),
+                "pending": len([t for t in tasks if t["status"] == "pending"]),
+                "completed": len([t for t in tasks if t["status"] == "completed"])
             },
             "seeders": {
                 "total": len(MOCK_SEEDERS),
@@ -871,34 +1622,36 @@ async def get_stats():
         }
 
 @app.get("/api/history")
-async def task_history(submitter_id: str = "web-portal", limit: int = 100):
-    return await list_tasks(limit=min(max(limit, 1), 500), submitter_id=submitter_id)
+async def task_history(request: Request, submitter_id: str = "web-portal", limit: int = 100):
+    return await list_tasks(request=request, limit=min(max(limit, 1), 500), submitter_id=submitter_id)
 
 @app.get("/api/credits")
-async def credit_history(submitter_id: str = "web-portal", limit: int = 100):
+async def credit_history(request: Request, submitter_id: str = "web-portal", limit: int = 100):
+    principal = _current_principal(request)
+    account_id = submitter_id if principal.is_operator else principal.user_id
     if DB_AVAILABLE:
         db = get_db()
         try:
-            entries = db.query(CreditLedger).filter(CreditLedger.account_id == submitter_id).order_by(CreditLedger.created_at.desc()).limit(min(max(limit, 1), 500)).all()
+            entries = db.query(CreditLedger).filter(CreditLedger.account_id == account_id).order_by(CreditLedger.created_at.desc()).limit(min(max(limit, 1), 500)).all()
             if not entries:
-                grant = CreditLedger(account_id=submitter_id, entry_type="grant", amount=100,
+                grant = CreditLedger(account_id=account_id, entry_type="grant", amount=100,
                                      description="Initial demo credit grant")
                 db.add(grant)
                 db.commit()
                 entries = [grant]
-            balance = sum(row.amount for row in db.query(CreditLedger).filter(CreditLedger.account_id == submitter_id).all())
-            return {"account_id": submitter_id, "balance": balance, "entries": [
+            balance = sum(row.amount for row in db.query(CreditLedger).filter(CreditLedger.account_id == account_id).all())
+            return {"account_id": account_id, "balance": balance, "entries": [
                 {"id": row.id, "entry_type": row.entry_type, "amount": row.amount, "task_id": row.task_id,
                  "description": row.description, "created_at": row.created_at.isoformat()} for row in entries]}
         finally:
             db.close()
-    rows = [row for row in MOCK_CREDIT_LEDGER if row["account_id"] == submitter_id]
+    rows = [row for row in MOCK_CREDIT_LEDGER if row["account_id"] == account_id]
     if not rows:
-        row = {"account_id": submitter_id, "entry_type": "grant", "amount": 100, "task_id": None,
+        row = {"account_id": account_id, "entry_type": "grant", "amount": 100, "task_id": None,
                "description": "Initial demo credit grant", "created_at": datetime.utcnow().isoformat()}
         MOCK_CREDIT_LEDGER.append(row)
         rows = [row]
-    return {"account_id": submitter_id, "balance": sum(row["amount"] for row in rows),
+    return {"account_id": account_id, "balance": sum(row["amount"] for row in rows),
             "entries": list(reversed(rows[-min(max(limit, 1), 500):]))}
 
 def credential_hash(node_id):
@@ -1229,6 +1982,9 @@ async def handle_seeder_message(node_id: str, data: dict):
         if data.get("profile"):
             incoming_profile = sanitize_provider_profile(data["profile"])
             manager.seeder_info[node_id]["profile"] = incoming_profile
+        latency_val = data.get("latency_ms") if isinstance(data.get("latency_ms"), (int, float)) else (data.get("profile") or {}).get("latency_ms")
+        if isinstance(latency_val, (int, float)):
+            manager.seeder_info[node_id]["latency_ms"] = round(float(latency_val), 1)
         # Update heartbeat
         if DB_AVAILABLE:
             db = get_db()
@@ -1237,6 +1993,8 @@ async def handle_seeder_message(node_id: str, data: dict):
                 if seeder:
                     seeder.last_heartbeat = datetime.utcnow()
                     seeder.status = data.get("state", "online")
+                    if isinstance(latency_val, (int, float)):
+                        seeder.latency_ms = round(float(latency_val), 1)
                     if data.get("profile"):
                         profile = dict(data["profile"])
                         seeder.profile = profile
@@ -1245,6 +2003,8 @@ async def handle_seeder_message(node_id: str, data: dict):
                 db.close()
         elif node_id in MOCK_SEEDERS:
             MOCK_SEEDERS[node_id]["status"] = data.get("state", "online")
+            if isinstance(latency_val, (int, float)):
+                MOCK_SEEDERS[node_id]["latency_ms"] = round(float(latency_val), 1)
         await allocate_pending_tasks()
     
     elif msg_type == "status_update":
