@@ -1,9 +1,14 @@
 """Pinned Petals server adapter with an explicit, truthful readiness signal."""
 import json
+import os
 import signal
 import threading
 import time
 from pathlib import Path
+
+# Increase Hivemind time tolerance to handle minor clock skew
+# Default is 3 seconds; increase to 10 to be more forgiving
+os.environ.setdefault('HIVEMIND_TIME_TOLERANCE', '10')
 
 
 def emit(**state):
