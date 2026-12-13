@@ -2,6 +2,7 @@ from control_routes import candidates as route_candidates, proof as route_proof,
 from auth import (
     VALID_ROLES, REQUESTER_ROLES, WORKER_ROLES, ROLE_LABELS,
     hash_password, verify_password, create_access_token, decode_access_token,
+    decode_admin_token,
     generate_node_api_token, hash_token, seal_node_token, unseal_node_token,
     Principal, extract_bearer_token,
 )
@@ -491,6 +492,16 @@ def _resolve_principal(request: Request) -> Optional[Principal]:
     bearer = extract_bearer_token(auth_header)
     if not bearer:
         return None
+    admin_claims = decode_admin_token(bearer)
+    if admin_claims:
+        return Principal(
+            user_id="admin",
+            email=admin_claims.get("email", "admin@computetorrent.com"),
+            name=admin_claims.get("name", "Platform Administrator"),
+            role="admin",
+            is_operator=True,
+            auth_type="admin_jwt",
+        )
     claims = decode_access_token(bearer)
     if not claims:
         return None
@@ -519,6 +530,7 @@ _PUBLIC_API_PATHS = {
     "/api/public/stats",
     "/api/auth/register",
     "/api/auth/login",
+    "/api/admin/login",
     "/api/seeders/enroll",
     "/api/network/bootstrap",
     "/api/network/identity",
@@ -545,6 +557,7 @@ class ConnectionManager:
         self.active_seeders: Dict[str, WebSocket] = {}
         self.seeder_info: Dict[str, dict] = {}
         self.round_robin_cursor = 0
+        self.global_assignment_paused = False
     
     async def connect(self, node_id: str, websocket: WebSocket, network_mode: str = "LAN", client_ip: str = ""):
         old_socket = self.active_seeders.get(node_id)
@@ -560,7 +573,8 @@ class ConnectionManager:
         info["last_seen"] = time.monotonic()
         info["network_mode"] = network_mode
         info["client_ip"] = client_ip
-        info["state"] = "online"
+        info["last_ip"] = client_ip
+        info["state"] = "paused" if info.get("admin_paused") else "online"
         print(f"[OK] Seeder connected ({network_mode}): {node_id} from {client_ip}")
         return True
 
@@ -683,7 +697,17 @@ def _get_node_owner(node_id: str) -> Optional[str]:
 
 
 from distributed import install as install_distributed, sanitize_shared_profile, CATALOG as DISTRIBUTED_CATALOG
-install_distributed(app, manager, get_user_models=_list_user_models_for_owner, get_node_owner=_get_node_owner)
+from admin_routes import install_admin
+
+admin_hub = None
+
+
+def _emit_admin(level: str, category: str, message: str, *, node_id: Optional[str] = None, task_id: Optional[str] = None, details: Optional[dict] = None):
+    if admin_hub is not None:
+        admin_hub.emit(level, category, message, node_id=node_id, task_id=task_id, details=details)
+
+
+install_distributed(app, manager, get_user_models=_list_user_models_for_owner, get_node_owner=_get_node_owner, event_cb=_emit_admin)
 
 # Helper functions
 def get_db():
@@ -1870,10 +1894,12 @@ async def websocket_seeder(websocket: WebSocket):
             if not await manager.connect(node_id, websocket, network_mode=network_mode, client_ip=client_host):
                 return
             server_host = websocket.headers.get("host", "").strip()
+            paused_by_admin = bool(manager.seeder_info.get(node_id, {}).get("admin_paused"))
             manager.seeder_info[node_id].update(
-                profile=profile or {}, state="idle", busy=False,
-                network_mode=network_mode, client_ip=client_host, server_host=server_host
+                profile=profile or {}, state="paused" if paused_by_admin else "idle", busy=False,
+                network_mode=network_mode, client_ip=client_host, last_ip=client_host, server_host=server_host
             )
+            _emit_admin("INFO", "connection", f"Provider {node_id} connected ({network_mode} from {client_host})", node_id=node_id, details={"network_mode": network_mode, "client_ip": client_host})
             
             # Send ack
             await websocket.send_text(json.dumps({
@@ -1909,11 +1935,13 @@ async def websocket_seeder(websocket: WebSocket):
         pass
     except asyncio.TimeoutError:
         if node_id is None or manager.active_seeders.get(node_id) is websocket:
+            _emit_admin("WARNING", "connection", f"Provider {node_id or 'unknown'} heartbeat expired", node_id=node_id)
             await websocket.close(code=1013, reason="Provider heartbeat expired")
     except (ValueError, TypeError):
         await websocket.close(code=1008, reason="Invalid provider message")
     finally:
         if node_id and manager.disconnect(node_id, websocket):
+            _emit_admin("INFO", "connection", f"Provider {node_id} disconnected", node_id=node_id)
             if DB_AVAILABLE:
                 db = get_db()
                 try:
@@ -1965,7 +1993,9 @@ async def handle_seeder_message(node_id: str, data: dict):
         return
     if msg_type == "heartbeat":
         manager.seeder_info.setdefault(node_id, {})["last_seen"] = time.monotonic()
-        manager.seeder_info[node_id]["state"] = data.get("state", "online")
+        paused_by_admin = bool(manager.seeder_info.get(node_id, {}).get("admin_paused"))
+        effective_state = "paused" if paused_by_admin else data.get("state", "online")
+        manager.seeder_info[node_id]["state"] = effective_state
         if data.get("local_coordinator") is True and is_valid_lan_ipv4(data.get("host_lan_ip")):
             record_host_lan_state(
                 data["host_lan_ip"],
@@ -2005,6 +2035,17 @@ async def handle_seeder_message(node_id: str, data: dict):
             MOCK_SEEDERS[node_id]["status"] = data.get("state", "online")
             if isinstance(latency_val, (int, float)):
                 MOCK_SEEDERS[node_id]["latency_ms"] = round(float(latency_val), 1)
+        _emit_admin(
+            "DEBUG",
+            "heartbeat",
+            f"Heartbeat from {node_id} ({effective_state})",
+            node_id=node_id,
+            details={
+                "cpu_load_pct": (manager.seeder_info.get(node_id, {}).get("profile") or {}).get("cpu_load_pct"),
+                "free_ram_gb": (manager.seeder_info.get(node_id, {}).get("profile") or {}).get("free_ram_gb"),
+                "latency_ms": manager.seeder_info.get(node_id, {}).get("latency_ms"),
+            },
+        )
         await allocate_pending_tasks()
     
     elif msg_type == "status_update":
@@ -2065,6 +2106,14 @@ async def handle_seeder_message(node_id: str, data: dict):
                     cleanup_ids = [item["chunk_id"] for item in task["chunks"] if item.get("swarm")]
         if state in {"completed", "failed"}:
             manager.seeder_info.setdefault(node_id, {})["busy"] = False
+        _emit_admin(
+            "WARNING" if state == "failed" else "INFO",
+            "task",
+            f"Provider {node_id} reported task {task_id} status -> {state}",
+            node_id=node_id,
+            task_id=task_id,
+            details={"chunk_id": data.get("chunk_id"), "reason": data.get("reason")},
+        )
         for cleanup_id in cleanup_ids:
             await asyncio.to_thread(teardown_chunk_swarm, cleanup_id)
         if state == "failed":
@@ -2201,6 +2250,14 @@ async def handle_seeder_message(node_id: str, data: dict):
                 MOCK_SEEDERS[node_id]["status"] = "idle"
             accepted = True
         manager.seeder_info.setdefault(node_id, {})["busy"] = False
+        _emit_admin(
+            "INFO" if status == "verified" else "WARNING",
+            "verification",
+            f"Chunk {chunk_id} from {node_id} verification -> {status}",
+            node_id=node_id,
+            task_id=task_id,
+            details={"credits": credits if status == "verified" else 0},
+        )
         for provider_id in set(notices or [node_id]):
             await manager.send_to_seeder({"type": "verdict_notice", "task_id": task_id,
                 "chunk_id": chunk_id, "verdict": status, "credits_earned": credits if status == "verified" else 0}, provider_id)
@@ -2210,10 +2267,13 @@ async def handle_seeder_message(node_id: str, data: dict):
 
 async def allocate_pending_tasks():
     """Persist chunk leases, then dispatch one independent prompt per idle worker."""
+    if getattr(manager, "global_assignment_paused", False):
+        return
     available_seeders = manager.get_available_seeders()
     if not available_seeders:
         return
     idle = [sid for sid in available_seeders if manager.seeder_info.get(sid, {}).get("busy") is not True
+            and not manager.seeder_info.get(sid, {}).get("admin_paused")
             and manager.seeder_info.get(sid, {}).get("state") != "paused"
             and (DB_AVAILABLE or MOCK_SEEDERS.get(sid, {}).get("status") != "busy")]
     if not idle:
@@ -2292,6 +2352,7 @@ async def allocate_pending_tasks():
         manager.seeder_info.setdefault(seeder_id, {})["busy"] = True
         if seeder_id in MOCK_SEEDERS:
             MOCK_SEEDERS[seeder_id]["status"] = "busy"
+        _emit_admin("INFO", "task", f"Assigned chunk {assignment['chunk_id']} to {seeder_id}", node_id=seeder_id, task_id=assignment["task_id"])
         if not await manager.send_to_seeder(assignment, seeder_id):
             manager.seeder_info.setdefault(seeder_id, {})["busy"] = False
             if DB_AVAILABLE:
@@ -2318,6 +2379,23 @@ async def allocate_pending_tasks():
                     chunk["status"] = "pending"
                     chunk["failure_reason"] = "Provider disconnected before assignment delivery"
                     task["status"] = "pending"
+
+admin_hub = install_admin(
+    app,
+    {
+        "manager": manager,
+        "db_available": DB_AVAILABLE,
+        "get_db": get_db,
+        "Seeder": Seeder if DB_AVAILABLE else None,
+        "Task": Task if DB_AVAILABLE else None,
+        "mock_seeders": MOCK_SEEDERS,
+        "mock_tasks": MOCK_TASKS,
+        "sanitize_shared": sanitize_shared_profile,
+        "sanitize_profile": sanitize_provider_profile,
+        "allocate_pending_tasks": allocate_pending_tasks,
+        "get_distributed_controls": lambda: getattr(app.state, "distributed_controls", None),
+    },
+)
 
 if __name__ == "__main__":
     import uvicorn

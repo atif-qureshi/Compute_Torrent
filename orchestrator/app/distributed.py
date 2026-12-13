@@ -397,10 +397,17 @@ def sanitize_shared_profile(profile: dict) -> dict:
     return {k: profile[k] for k in _SAFE_PROFILE_KEYS if k in profile}
 
 
-def install(app, manager, get_user_models=None, get_node_owner=None):
+def install(app, manager, get_user_models=None, get_node_owner=None, event_cb=None):
     router = APIRouter(prefix="/api/distributed")
     store = Store(Path(os.getenv("COMPUTETORRENT_JOB_DATA", "runtime/distributed")) / "jobs.sqlite3")
     running = {}
+
+    def _emit(level, category, message, *, node_id=None, task_id=None, details=None):
+        if callable(event_cb):
+            try:
+                event_cb(level, category, message, node_id=node_id, task_id=task_id, details=details)
+            except Exception:
+                pass
 
     def _principal(request: Request):
         return getattr(request.state, "principal", None)
@@ -641,6 +648,7 @@ def install(app, manager, get_user_models=None, get_node_owner=None):
                        })
             job_wall_started = time.monotonic()
             store.save(job)
+            _emit("INFO", "block", f"Allocated {len(plan)} Petals layer stages for {job['spec']['model_id']}", task_id=job["id"], details={"plan": plan})
             for stage in plan:
                 manager.seeder_info[stage["node_id"]]["busy"] = True
             for stage in plan:
@@ -650,6 +658,7 @@ def install(app, manager, get_user_models=None, get_node_owner=None):
                 message = await assignment(stage, health)
                 ok = await manager.send_to_seeder(message, stage["node_id"])
                 job["stage_status"][stage["node_id"]] = {"status": "sent" if ok else "delivery_failed"}
+                _emit("INFO" if ok else "WARNING", "block", f"Assigned layers {stage['start']}-{stage['end'] - 1} to {stage['node_id']}", node_id=stage["node_id"], task_id=job["id"])
                 store.save(job)
             # Never interpret container startup as model readiness. The gateway
             # checks actual DHT layer coverage before opening inference sessions.
@@ -756,6 +765,9 @@ def install(app, manager, get_user_models=None, get_node_owner=None):
                         job["metrics"] = {**prev_metrics, **job["metrics"]}
                     if response["status"] == "completed":
                         job.pop("partial_result", None)
+                        _emit("INFO", "task", f"Distributed job {job['id'][:10]} completed ({job.get('metrics', {}).get('generated_tokens', 0)} tokens)", task_id=job["id"])
+                    else:
+                        _emit("ERROR", "task", f"Distributed job {job['id'][:10]} failed: {job.get('error') or 'gateway failure'}", task_id=job["id"])
                     for st in job.get("plan") or []:
                         nid = st["node_id"]
                         cur_p = manager.seeder_info.get(nid, {}).get("profile", {}).get("petals", {})
@@ -773,6 +785,8 @@ def install(app, manager, get_user_models=None, get_node_owner=None):
                         # completed inference into a failed inference.
                         job.setdefault('optimizer', {})['calibration_error'] = str(calibration_error)[:300]
                     break
+                if response.get("status") != job.get("status"):
+                    _emit("INFO", "block" if response.get("status") in {"connecting_layers", "downloading_model"} else "task", f"Job {job['id'][:10]} phase -> {response.get('status')}", task_id=job["id"])
                 job["status"] = response["status"]
                 job["progress"] = response.get("progress", 0)
                 if response.get("partial_result") is not None:
@@ -810,8 +824,10 @@ def install(app, manager, get_user_models=None, get_node_owner=None):
                 raise RuntimeError("Model download or inference exceeded 60 minutes. Check the coordinator Hugging Face cache and gateway log, then retry after the checkpoint has downloaded.")
         except asyncio.CancelledError:
             job.update(status="cancelled", error="Stopped by operator")
+            _emit("WARNING", "task", f"Distributed job {job['id'][:10]} cancelled", task_id=job["id"])
         except Exception as exc:
             job.update(status="failed", error=str(exc)[:1000])
+            _emit("ERROR", "task", f"Distributed job {job['id'][:10]} failed: {str(exc)[:300]}", task_id=job["id"])
         finally:
             try:
                 await asyncio.to_thread(gateway, "/cancel", {"id": job["id"]})
@@ -837,6 +853,8 @@ def install(app, manager, get_user_models=None, get_node_owner=None):
     @router.post("/jobs", status_code=202)
     async def submit(upload: Upload, request: Request):
         await reconcile_stale_sessions()
+        if getattr(manager, "global_assignment_paused", False):
+            raise HTTPException(409, "Task assignment is currently paused by the administrator")
         principal = _principal(request)
         if principal and principal.role not in {"requester", "full_node", "operator"}:
             raise HTTPException(403, "Model Requester or Full Node role is required to submit inference jobs")
@@ -863,8 +881,55 @@ def install(app, manager, get_user_models=None, get_node_owner=None):
             "created_at": time.time(),
         }
         store.save(job)
+        _emit("INFO", "task", f"Queued distributed job {job['id'][:10]} ({spec['model_id']})", task_id=job["id"])
         running[job["id"]] = asyncio.create_task(run(job, extra_catalog=extra_catalog))
         return job
+
+    async def retry_job(job_id: str):
+        await reconcile_stale_sessions()
+        if getattr(manager, "global_assignment_paused", False):
+            raise HTTPException(409, "Task assignment is currently paused by the administrator")
+        if running:
+            raise HTTPException(409, "One distributed job at a time is supported; wait for the active job to finish before retrying")
+        old = store.get(job_id)
+        if old.get("status") not in {"failed", "cancelled"}:
+            raise HTTPException(409, f"Only failed or cancelled distributed jobs can be retried (current state: {old.get('status')})")
+        old_spec = dict(old.get("spec") or {})
+        clean_spec = {
+            k: old_spec[k]
+            for k in ("model_id", "revision", "prompt", "max_new_tokens", "min_peers", "max_peers", "benchmark")
+            if k in old_spec
+        }
+        # Allow retrying pinned SHAs or main cleanly
+        if old_spec.get("model_id") in CATALOG and not clean_spec.get("revision"):
+            clean_spec["revision"] = "main"
+        extra_catalog = {}
+        if callable(get_user_models) and old.get("owner_user_id"):
+            class _OwnerProxy:
+                user_id = old["owner_user_id"]
+            extra_catalog = _user_catalog(_OwnerProxy())
+        combined_catalog = {**CATALOG, **extra_catalog}
+        try:
+            spec = parse_manifest(clean_spec, "json", extra_catalog=extra_catalog)
+            preflight = {n: {**i, "profile": {k: v for k, v in i.get("profile", {}).items()
+                                            if k != "petals_capacity"}}
+                         for n, i in manager.seeder_info.items() if n in manager.active_seeders}
+            baseline_placement({**spec, **combined_catalog[spec["model_id"]]}, preflight)
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
+        new_job = {
+            "id": uuid.uuid4().hex,
+            "owner_user_id": old.get("owner_user_id") or "web-portal",
+            "spec": spec,
+            "status": "queued",
+            "created_at": time.time(),
+            "retried_from": job_id,
+        }
+        store.save(new_job)
+        running[new_job["id"]] = asyncio.create_task(run(new_job, extra_catalog=extra_catalog))
+        return new_job
+
+    app.state.distributed_controls = {"store": store, "running": running, "retry_job": retry_job}
 
     @router.delete("/jobs/{id}")
     async def cancel(id: str, request: Request):

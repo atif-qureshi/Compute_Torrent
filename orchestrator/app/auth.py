@@ -18,11 +18,14 @@ ROLE_LABELS = {
     "worker": "Worker Node",
     "full_node": "Full Node",
     "operator": "Workspace Operator",
+    "admin": "Platform Administrator",
 }
 
 PBKDF2_ITERATIONS = 200_000
 JWT_TTL_SECONDS = 60 * 60 * 24 * 7  # 7 days
+ADMIN_JWT_TTL_SECONDS = 60 * 60 * 12  # 12 hours
 _FALLBACK_SECRET = secrets.token_hex(32)
+_REVOKED_ADMIN_JTIS: set[str] = set()
 
 
 def _jwt_secret() -> bytes:
@@ -182,3 +185,73 @@ def extract_bearer_token(authorization: Optional[str]) -> str:
     if not authorization.startswith("Bearer "):
         return ""
     return authorization[7:].strip()
+
+
+def revoke_admin_jti(jti: Optional[str]) -> None:
+    if jti and isinstance(jti, str):
+        if len(_REVOKED_ADMIN_JTIS) > 10_000:
+            _REVOKED_ADMIN_JTIS.clear()
+        _REVOKED_ADMIN_JTIS.add(jti)
+
+
+def is_admin_jti_revoked(jti: Optional[str]) -> bool:
+    return bool(jti and jti in _REVOKED_ADMIN_JTIS)
+
+
+def create_admin_token(
+    email: str,
+    name: str = "Platform Administrator",
+    scope: str = "admin",
+    ttl_seconds: int = ADMIN_JWT_TTL_SECONDS,
+) -> tuple[str, int]:
+    now = int(time.time())
+    exp = now + ttl_seconds
+    header = {"alg": "HS256", "typ": "JWT"}
+    payload = {
+        "sub": "admin",
+        "email": email,
+        "name": name,
+        "role": "admin",
+        "scope": scope,
+        "aud": "computetorrent-admin",
+        "iat": now,
+        "exp": exp,
+        "jti": secrets.token_hex(16),
+    }
+    signing_input = (
+        _b64url_encode(json.dumps(header, separators=(",", ":")).encode("utf-8"))
+        + "."
+        + _b64url_encode(json.dumps(payload, separators=(",", ":")).encode("utf-8"))
+    )
+    sig = hmac.new(_jwt_secret(), signing_input.encode("ascii"), hashlib.sha256).digest()
+    return f"{signing_input}.{_b64url_encode(sig)}", exp
+
+
+def decode_admin_token(token: str, *, allow_ws_read: bool = False) -> Optional[dict]:
+    if not token or not isinstance(token, str):
+        return None
+    parts = token.strip().split(".")
+    if len(parts) != 3:
+        return None
+    signing_input = f"{parts[0]}.{parts[1]}"
+    try:
+        presented_sig = _b64url_decode(parts[2])
+        expected_sig = hmac.new(_jwt_secret(), signing_input.encode("ascii"), hashlib.sha256).digest()
+        if not hmac.compare_digest(presented_sig, expected_sig):
+            return None
+        payload = json.loads(_b64url_decode(parts[1]).decode("utf-8"))
+        if not isinstance(payload, dict):
+            return None
+        if payload.get("role") != "admin" or payload.get("aud") != "computetorrent-admin":
+            return None
+        scope = payload.get("scope")
+        allowed_scopes = {"admin", "ws-read"} if allow_ws_read else {"admin"}
+        if scope not in allowed_scopes:
+            return None
+        if int(payload.get("exp", 0)) < int(time.time()):
+            return None
+        if is_admin_jti_revoked(payload.get("jti")):
+            return None
+        return payload
+    except Exception:
+        return None

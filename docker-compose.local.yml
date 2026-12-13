@@ -44,7 +44,10 @@ services:
       COMPUTETORRENT_PROVIDER_UPDATE_DIR: /data/provider-updates
       COMPUTETORRENT_PROVIDER_ENDPOINTS: ${COMPUTETORRENT_PROVIDER_ENDPOINTS:-[]}
       COMPUTETORRENT_PETALS_NETWORK_POLICY: ${COMPUTETORRENT_PETALS_NETWORK_POLICY:-auto}
-      COMPUTETORRENT_CORS_ORIGINS: ${COMPUTETORRENT_CORS_ORIGINS:-http://localhost:3000,http://127.0.0.1:3000,http://localhost:3001,http://127.0.0.1:3001}
+      COMPUTETORRENT_CORS_ORIGINS: ${COMPUTETORRENT_CORS_ORIGINS:-http://localhost:3000,http://127.0.0.1:3000,http://localhost:3001,http://127.0.0.1:3001,http://localhost:3002,http://127.0.0.1:3002}
+      COMPUTETORRENT_ADMIN_EMAIL: ${COMPUTETORRENT_ADMIN_EMAIL:-admin@computetorrent.com}
+      COMPUTETORRENT_ADMIN_PASSWORD: ${COMPUTETORRENT_ADMIN_PASSWORD:?Set COMPUTETORRENT_ADMIN_PASSWORD in .env}
+      COMPUTETORRENT_ADMIN_PASSWORD_HASH: ${COMPUTETORRENT_ADMIN_PASSWORD_HASH:-}
     volumes:
       - ./runtime/swarm:/data
       - ./runtime/provider-updates:/data/provider-updates:ro
@@ -147,6 +150,33 @@ services:
     volumes:
       - ./runtime:/app/runtime:ro
       - ./ComputeTorrent-Provider-Installer.zip:/app/ComputeTorrent-Provider-Installer.zip:ro
+    networks:
+      - computetorrent
+    restart: unless-stopped
+
+  # Admin Dashboard (Next.js)
+  admin-dashboard:
+    image: admin-dashboard
+    build:
+      context: ./admin-dashboard
+      dockerfile: Dockerfile
+    container_name: computetorrent-admin
+    depends_on:
+      - orchestrator
+    environment:
+      COMPUTETORRENT_ORCHESTRATOR_API_URL: http://orchestrator:8001/api
+      COMPUTETORRENT_ORCHESTRATOR_WS_URL: ${COMPUTETORRENT_ADMIN_PUBLIC_WS_URL:-}
+      COMPUTETORRENT_ORCHESTRATOR_PUBLIC_PORT: ${COMPUTETORRENT_ORCHESTRATOR_PUBLIC_PORT:-8001}
+      COMPUTETORRENT_ADMIN_SESSION_SECRET: ${COMPUTETORRENT_ADMIN_SESSION_SECRET:-${COMPUTETORRENT_SESSION_SECRET:?Set COMPUTETORRENT_SESSION_SECRET in .env}}
+      COMPUTETORRENT_COOKIE_SECURE: ${COMPUTETORRENT_COOKIE_SECURE:-false}
+    ports:
+      - "${COMPUTETORRENT_ADMIN_BIND_IP:-0.0.0.0}:${COMPUTETORRENT_ADMIN_PORT:-3002}:3002"
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3002/api/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 30s
+      timeout: 5s
+      start_period: 20s
+      retries: 3
     networks:
       - computetorrent
     restart: unless-stopped
