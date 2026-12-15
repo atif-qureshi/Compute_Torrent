@@ -10,6 +10,17 @@ interface Stage {
   allocation_basis?: string
   allocation_weight?: number
   transport?: string
+  sharded?: boolean
+  expected_shards?: string[]
+  expected_bytes?: number
+}
+
+function formatBytes(bytes?: number | null): string {
+  if (bytes == null || !Number.isFinite(bytes) || bytes < 0) return '—'
+  if (bytes >= 1024 ** 3) return `${(bytes / 1024 ** 3).toFixed(2)} GB`
+  if (bytes >= 1024 ** 2) return `${(bytes / 1024 ** 2).toFixed(1)} MB`
+  if (bytes >= 1024) return `${(bytes / 1024).toFixed(0)} KB`
+  return `${bytes} B`
 }
 
 interface LayerPipelineVisualizerProps {
@@ -121,6 +132,22 @@ export default function LayerPipelineVisualizer({
           const currentStageStatus = statusInfo.status || (jobStatus === 'completed' ? 'serving' : jobStatus || 'pending')
           const transport = statusInfo.transport || stage.transport || 'Direct LAN'
           const count = stage.end - stage.start
+          const prog = statusInfo.progress || {}
+          const isSharded = Boolean(prog.sharded ?? stage.sharded)
+          const shardList: string[] = Array.isArray(prog.expected_shards)
+            ? prog.expected_shards
+            : Array.isArray(stage.expected_shards)
+              ? stage.expected_shards
+              : []
+          const totalBytes = prog.total_bytes ?? stage.expected_bytes ?? null
+          const dlBytes = prog.downloaded_bytes ?? null
+          const cachedBytes = prog.cached_bytes ?? 0
+          const fromCache = Boolean(prog.from_cache)
+          const pct = typeof prog.percent === 'number'
+            ? Math.max(0, Math.min(100, prog.percent))
+            : currentStageStatus === 'serving' || jobStatus === 'completed'
+              ? 100
+              : null
 
           return (
             <div
@@ -157,6 +184,49 @@ export default function LayerPipelineVisualizer({
                   {transport === 'wss' ? '🌐 WSS Relay' : '🏠 Direct LAN'}
                 </span>
               </div>
+
+              {(totalBytes != null || dlBytes != null || shardList.length > 0) && (
+                <div style={{ display: 'flex', flexDirection: 'column', gap: '4px', fontSize: '11px' }}>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', color: '#cbd5e1' }}>
+                    <span>
+                      {dlBytes != null ? formatBytes(dlBytes) : '0 B'}
+                      {totalBytes != null ? ` / ${formatBytes(totalBytes)}` : ''}
+                      {pct != null ? ` (${pct}%)` : ''}
+                    </span>
+                    <span style={{ color: fromCache ? '#6ee7b7' : '#94a3b8' }}>
+                      {fromCache
+                        ? 'Cached'
+                        : cachedBytes > 0
+                          ? `Cached ${formatBytes(cachedBytes)}`
+                          : isSharded && shardList.length > 0
+                            ? `${shardList.length} shard${shardList.length === 1 ? '' : 's'}`
+                            : shardList.length === 1
+                              ? 'Unsharded'
+                              : ''}
+                    </span>
+                  </div>
+                  {pct != null && (
+                    <div
+                      style={{
+                        height: '5px',
+                        width: '100%',
+                        borderRadius: '999px',
+                        backgroundColor: 'rgba(255, 255, 255, 0.08)',
+                        overflow: 'hidden',
+                      }}
+                    >
+                      <div
+                        style={{
+                          height: '100%',
+                          width: `${pct}%`,
+                          backgroundColor: fromCache || pct === 100 ? '#10b981' : color.bar,
+                          transition: 'width 0.3s ease',
+                        }}
+                      />
+                    </div>
+                  )}
+                </div>
+              )}
 
               {stage.capacity_layers != null && (
                 <div style={{ fontSize: '11px', color: '#64748b' }}>

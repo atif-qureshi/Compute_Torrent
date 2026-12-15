@@ -117,7 +117,16 @@ def resolve_revision(spec, extra_catalog: Optional[Dict[str, dict]] = None):
     st_sizes = [int(s["size"]) for s in siblings if isinstance(s, dict) and str(s.get("rfilename", "")).endswith(".safetensors") and isinstance(s.get("size"), int)]
     bin_sizes = [int(s["size"]) for s in siblings if isinstance(s, dict) and str(s.get("rfilename", "")).endswith(".bin") and isinstance(s.get("size"), int)]
     weights_bytes = sum(st_sizes) if st_sizes else sum(bin_sizes)
-    return {**spec, "revision": sha, **model_meta, "weights_bytes": weights_bytes}
+    shard_manifest = None
+    try:
+        from shard_metadata import fetch_shard_manifest
+        shard_manifest = fetch_shard_manifest(hf_repo, sha, siblings)
+    except Exception:
+        shard_manifest = None
+    result = {**spec, "revision": sha, **model_meta, "weights_bytes": weights_bytes}
+    if shard_manifest is not None:
+        result["shard_manifest"] = shard_manifest
+    return result
 
 
 
@@ -303,6 +312,7 @@ def placement(spec, peers, *, calibration=None, policy=None, diagnostics=None):
                                       baseline_plan=baseline)
             note.update(evidence, predicted_plan_valid=True, requested_policy=policy)
             if (policy == 'auto' and baseline is not None
+                    and 'baseline_estimated_per_token_seconds' in evidence
                     and evidence['estimated_per_token_seconds'] >= evidence['baseline_estimated_per_token_seconds']):
                 note.update(algorithm='baseline',candidate_algorithm=evidence['algorithm'],
                             fallback_reason='Sun candidate does not improve the baseline under the same measured cost model')
@@ -599,9 +609,21 @@ def install(app, manager, get_user_models=None, get_node_owner=None, event_cb=No
         relay_leases = {}
         lease_ids = set()
         async def assignment(stage, health):
+            stage_payload = dict(stage)
+            manifest = job.get("spec", {}).get("shard_manifest")
+            if isinstance(manifest, dict):
+                try:
+                    from shard_metadata import stage_shard_info
+                    shard_info = stage_shard_info(manifest, stage["start"], stage["end"])
+                    if shard_info.get("expected_bytes", 0) > 0:
+                        stage_payload.update(shard_info)
+                        stage.update(shard_info)
+                except Exception:
+                    pass
             message = {"type": "petals_start", "job_id": job["id"],
-                "spec": {"model_id": job["spec"]["model_id"], "revision": job["spec"]["revision"]},
-                "stage": dict(stage), "prefix": job["prefix"], "bootstrap": health["bootstrap"]}
+                "spec": {"model_id": job["spec"]["model_id"], "revision": job["spec"]["revision"],
+                         "weights_bytes": int(job["spec"].get("weights_bytes") or 0)},
+                "stage": stage_payload, "prefix": job["prefix"], "bootstrap": health["bootstrap"]}
             policy = os.getenv("COMPUTETORRENT_PETALS_NETWORK_POLICY", "auto")
             if health.get("relay_enabled"):
                 if manager.seeder_info[stage["node_id"]].get("profile", {}).get("petals_relay_protocol") != 1:

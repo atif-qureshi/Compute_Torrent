@@ -58,16 +58,25 @@ def sun_plan(spec, peers, capacity_fn, native_fn, calibration, now=None, baselin
         compute=record.get('estimated_block_seconds',1/float(native['inference_rps']))
         if type(compute) not in (int,float) or not math.isfinite(compute) or compute<=0:
             raise CalibrationUnavailable(f'{node}: invalid calibrated compute cost')
+        prefill_block=record.get('estimated_prefill_block_seconds')
+        prefill_rtt=record.get('estimated_prefill_round_trip_seconds')
+        has_prefill=(type(prefill_block) in (int,float) and math.isfinite(prefill_block) and prefill_block>0
+                     and type(prefill_rtt) in (int,float) and math.isfinite(prefill_rtt) and prefill_rtt>=0)
         servers.append(Server(node,budget,int(native['block_bytes']),int(native['cache_bytes_per_block']),
-                              compute,{'coordinator':float(latency)},cap))
+                              compute,{'coordinator':float(latency)},cap,
+                              prefill_seconds=float(prefill_block) if has_prefill else None,
+                              prefill_latency={'coordinator':float(prefill_rtt)} if has_prefill else None))
         devices[node],capacities[node],evidence[node]=device,cap,record
     if len({(s.block_bytes,s.cache_bytes) for s in servers})>1:
         raise CalibrationUnavailable('Worker block/cache byte measurements are incompatible')
     if len(servers)<spec.get('min_peers',2):
         raise Infeasible('Insufficient measured Sun candidates')
     placement=cg_block_placement(servers,spec['layers'],1,['coordinator'])
-    parameters=dict(output_tokens=spec.get('max_new_tokens',32),waiting=True,
-                    min_nodes=spec.get('min_peers',2),max_nodes=spec.get('max_peers',8))
+    use_prefill=all(s.prefill_seconds is not None and s.prefill_latency is not None and 'coordinator' in s.prefill_latency for s in servers)
+    output_tokens=spec.get('max_new_tokens',32)
+    parameters=dict(output_tokens=output_tokens,waiting=True,
+                    min_nodes=spec.get('min_peers',2),max_nodes=spec.get('max_peers',8),
+                    include_prefill=use_prefill)
     constrained=False
     try:
         route=shortest_route(servers,placement,spec['layers'],'coordinator',**parameters)
@@ -80,22 +89,45 @@ def sun_plan(spec, peers, capacity_fn, native_fn, calibration, now=None, baselin
                capacity_layers=capacities[s.node_id],allocation_weight=1/next(p.amortized_seconds for p in placement if p.node_id==s.node_id),
                allocation_basis='sun_cg_bp_ws_rr_single_request',
                proposed_host_start=s.host_start,proposed_host_end=s.host_end) for s in route.stages]
+    by_id={server.node_id:server for server in servers}
+    comm_per_token=sum(by_id[s.node_id].latency['coordinator'] for s in route.stages)
+    compute_per_token=sum(by_id[s.node_id].decode_seconds*(s.end-s.start) for s in route.stages)
+    per_node_memory={
+        s.node_id:dict(
+            block_bytes=(s.end-s.start)*by_id[s.node_id].block_bytes,
+            cache_bytes=(s.end-s.start)*by_id[s.node_id].cache_bytes,
+            budget_bytes=by_id[s.node_id].memory_bytes,
+            utilization=round(((s.end-s.start)*(by_id[s.node_id].block_bytes+by_id[s.node_id].cache_bytes))/by_id[s.node_id].memory_bytes,4),
+        )
+        for s in route.stages
+    }
     diagnostics=dict(algorithm='sun_cg_bp_ws_rr_single_request',target_requests=1,
-                     topology='client-centric',objective='estimated_decode_latency',
+                     topology='client-centric',
+                     objective='estimated_total_per_token_latency_eq8' if use_prefill else 'estimated_decode_latency',
                      reference_placement=[asdict(p) for p in placement],
                      selected_route=[asdict(s) for s in route.stages],
                      estimated_per_token_seconds=route.per_token_seconds,
                      estimated_generation_seconds=route.completion_estimate_seconds,
+                     estimated_throughput_tokens_per_sec=round(1.0/route.per_token_seconds,4) if route.per_token_seconds>0 else None,
+                     communication_seconds_per_token=round(comm_per_token,6),
+                     compute_seconds_per_token=round(compute_per_token,6),
+                     wait_seconds=round(route.wait_seconds,6),
+                     memory_utilization_by_node=per_node_memory,
                      participant_constraint_extension=constrained,
+                     include_prefill_eq8=use_prefill,
                      materialization='processed ranges only; no persistent replica pool',
                      latency_source='observed stage-RPC residual or positive linear fit',
                      paper_performance_guarantee_claimed=False,
                      calibration=evidence)
     if baseline_plan is not None:
-        by_id={server.node_id:server for server in servers}
-        diagnostics['baseline_estimated_per_token_seconds']=sum(
-            by_id[stage['node_id']].edge_seconds('coordinator',stage['end']-stage['start'])
-            for stage in baseline_plan)
+        if all(stage['node_id'] in by_id for stage in baseline_plan):
+            diagnostics['baseline_estimated_per_token_seconds']=sum(
+                by_id[stage['node_id']].edge_seconds('coordinator',stage['end']-stage['start'],output_tokens,use_prefill)
+                for stage in baseline_plan)
+            diagnostics['baseline_communication_seconds_per_token']=round(
+                sum(by_id[stage['node_id']].latency['coordinator'] for stage in baseline_plan),6)
+            diagnostics['baseline_compute_seconds_per_token']=round(
+                sum(by_id[stage['node_id']].decode_seconds*(stage['end']-stage['start']) for stage in baseline_plan),6)
     return plan,diagnostics
 
 
@@ -154,4 +186,26 @@ def record_calibration(job,peers,native_fn,now=None,previous_records=None):
                           observed_p95_rpc_seconds=observed,native_inference_rps=native['inference_rps'],
                           blocks=stage['end']-stage['start'],sample_count=len(seconds),measured_at=now,
                           transport=transport,job_id=job['id'],observations=observations)
+        prefill_rows=[r for r in samples if r.get('node_id')==node and r.get('phase')=='prefill'
+                      and r.get('blocks')==stage['end']-stage['start']]
+        prefill_seconds=[r.get('seconds') for r in prefill_rows]
+        if prefill_seconds and all(type(t) in (int,float) and math.isfinite(t) and t>0 for t in prefill_seconds):
+            prefill_obs=sorted(prefill_seconds)[math.ceil(.95*len(prefill_seconds))-1]
+            prev_prefill=[row for row in old.get('prefill_observations',[]) if isinstance(row,dict)
+                and type(row.get('measured_at')) in (int,float) and 0<=now-row['measured_at']<=900
+                and row.get('transport')==transport
+                and type(row.get('blocks')) is int and row['blocks']>0
+                and type(row.get('rpc_seconds')) in (int,float) and math.isfinite(row['rpc_seconds']) and row['rpc_seconds']>0]
+            prev_prefill=(prev_prefill+[dict(blocks=stage['end']-stage['start'],rpc_seconds=prefill_obs,
+                          measured_at=now,transport=transport)])[-8:]
+            results[key]['prefill_observations']=prev_prefill
+            results[key]['observed_p95_prefill_rpc_seconds']=prefill_obs
+            p_groups={}
+            for row in prev_prefill:p_groups.setdefault(row['blocks'],[]).append(row['rpc_seconds'])
+            if len(p_groups)>=2:
+                pxs=sorted(p_groups);pys=[statistics.median(p_groups[x]) for x in pxs]
+                pslope,pintercept=statistics.linear_regression(pxs,pys)
+                if pslope>0 and pintercept>=0 and all(abs((pintercept+pslope*x)-y)<=.2*y for x,y in zip(pxs,pys)):
+                    results[key]['estimated_prefill_block_seconds']=pslope
+                    results[key]['estimated_prefill_round_trip_seconds']=pintercept
     return results

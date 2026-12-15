@@ -55,6 +55,50 @@ def command(args, timeout=20):
     return result.stdout.strip()
 
 
+def compute_stage_progress(
+    *,
+    phase: str,
+    downloaded_bytes: int,
+    expected_bytes: int,
+    weights_bytes: int = 0,
+    cached_bytes: int = 0,
+    speed_bps: int = 0,
+    expected_shards=None,
+    sharded: bool = False,
+    log_tail=None,
+):
+    """Build backward-compatible per-stage download progress from actual bytes."""
+    total = int(expected_bytes) if int(expected_bytes or 0) > 0 else int(weights_bytes or 0)
+    dl = max(0, int(downloaded_bytes or 0))
+    cached = max(0, min(dl, int(cached_bytes or 0)))
+    if phase == "serving":
+        pct = 100
+        if total > 0 and dl < total:
+            dl = total
+    elif total > 0:
+        pct = min(99, max(0, int((dl * 100) / total))) if dl > 0 else 0
+    else:
+        pct = None
+    from_cache = bool(total > 0 and cached >= total)
+    payload = {
+        "phase": phase,
+        "downloaded_bytes": dl,
+        "total_bytes": total or None,
+        "percent": pct,
+        "speed_bps": max(0, int(speed_bps or 0)),
+        "log_tail": list(log_tail or []),
+        "updated_at": int(time.time()),
+    }
+    if expected_shards:
+        payload["expected_shards"] = list(expected_shards)
+    if sharded:
+        payload["sharded"] = True
+    if cached > 0 or from_cache:
+        payload["cached_bytes"] = cached
+        payload["from_cache"] = from_cache
+    return payload
+
+
 class PetalsControl:
     def __init__(self, root, host_port=31330):
         self.root = Path(root) / "petals"
@@ -336,50 +380,108 @@ class PetalsControl:
             except OSError:
                 log_tail = []
         status_name = result.get("status")
-        if status_name in {"loading", "starting"}:
+        if status_name in {"loading", "starting", "serving"}:
             weights_bytes = 0
+            expected_bytes = 0
+            expected_shards = []
+            expected_shard_sizes = {}
+            sharded = False
             model_id = None
             req_file = folder / "request.json"
             if req_file.is_file():
                 try:
                     req_data = json.loads(req_file.read_text(encoding="utf-8"))
                     spec = req_data.get("spec") or {}
+                    stage_data = req_data.get("stage") or {}
                     model_id = spec.get("model_id")
                     weights_bytes = int(spec.get("weights_bytes") or 0)
+                    expected_bytes = int(stage_data.get("expected_bytes") or 0)
+                    raw_shards = stage_data.get("expected_shards")
+                    if isinstance(raw_shards, list):
+                        expected_shards = [str(s) for s in raw_shards if isinstance(s, str) and s]
+                    raw_sizes = stage_data.get("expected_shard_sizes")
+                    if isinstance(raw_sizes, dict):
+                        expected_shard_sizes = {str(k): int(v) for k, v in raw_sizes.items() if isinstance(k, str) and int(v or 0) > 0}
+                    sharded = bool(stage_data.get("sharded"))
                 except Exception:
                     pass
-            probe = self._dl_probe if isinstance(getattr(self, "_dl_probe", None), dict) and self._dl_probe.get("job_id") == self.job_id else {"job_id": self.job_id, "ts": 0.0, "bytes": 0, "speed_bps": 0}
+            probe = self._dl_probe if isinstance(getattr(self, "_dl_probe", None), dict) and self._dl_probe.get("job_id") == self.job_id else {
+                "job_id": self.job_id, "ts": 0.0, "bytes": 0, "speed_bps": 0, "cached_bytes": None
+            }
             now_mono = time.monotonic()
-            if model_id and self.container and now_mono - probe.get("ts", 0.0) >= 6.0:
+            should_probe = (status_name in {"loading", "starting"} and now_mono - probe.get("ts", 0.0) >= 6.0) or (
+                status_name == "serving" and probe.get("cached_bytes") is None
+            )
+            if model_id and self.container and should_probe:
                 slug = "models--" + str(model_id).replace("/", "--")
-                py_probe = (
-                    "import pathlib; "
-                    f"s={slug!r}; "
-                    "print(sum(f.stat().st_size for r in ('/cache/petals','/cache/huggingface/hub') "
-                    "for d in [pathlib.Path(r)/s/'blobs'] if d.is_dir() "
-                    "for f in d.iterdir() if f.is_file()))"
-                )
+                if expected_shards:
+                    # Measure only the assigned shard files (following HF symlinks to blobs)
+                    # and fall back to checking partial .incomplete blobs belonging to the repo.
+                    py_probe = (
+                        "import pathlib; "
+                        f"s={slug!r}; names={expected_shards!r}; seen=set(); total=0; "
+                        "for r in ('/cache/huggingface/hub','/cache/petals'):\n"
+                        "  sn=pathlib.Path(r)/s/'snapshots'\n"
+                        "  if sn.is_dir():\n"
+                        "    for name in names:\n"
+                        "      for f in sn.glob('*/'+name):\n"
+                        "        try:\n"
+                        "          rp=str(f.resolve())\n"
+                        "          if rp not in seen:\n"
+                        "            seen.add(rp); total+=f.stat().st_size\n"
+                        "        except OSError: pass\n"
+                        "if total==0:\n"
+                        "  for r in ('/cache/huggingface/hub','/cache/petals'):\n"
+                        "    bd=pathlib.Path(r)/s/'blobs'\n"
+                        "    if bd.is_dir():\n"
+                        "      for f in bd.iterdir():\n"
+                        "        try:\n"
+                        "          if f.is_file(): total+=f.stat().st_size\n"
+                        "        except OSError: pass\n"
+                        "print(total)"
+                    )
+                else:
+                    py_probe = (
+                        "import pathlib; "
+                        f"s={slug!r}; "
+                        "print(sum(f.stat().st_size for r in ('/cache/petals','/cache/huggingface/hub') "
+                        "for d in [pathlib.Path(r)/s/'blobs'] if d.is_dir() "
+                        "for f in d.iterdir() if f.is_file()))"
+                    )
                 try:
                     out = command(["docker", "exec", self.container, "python", "-c", py_probe], timeout=4)
                     new_bytes = int((out or "0").strip().splitlines()[-1])
+                    if expected_bytes > 0 and expected_shards:
+                        new_bytes = min(new_bytes, expected_bytes)
+                    initial_cached = probe.get("cached_bytes")
+                    if initial_cached is None:
+                        initial_cached = new_bytes
                     dt = max(now_mono - probe["ts"], 1.0) if probe.get("ts") else 0.0
                     speed_bps = max(0, int((new_bytes - probe.get("bytes", 0)) / dt)) if dt > 0 and probe.get("ts") else 0
-                    probe = {"job_id": self.job_id, "ts": now_mono, "bytes": new_bytes, "speed_bps": speed_bps}
+                    probe = {
+                        "job_id": self.job_id,
+                        "ts": now_mono,
+                        "bytes": new_bytes,
+                        "speed_bps": speed_bps,
+                        "cached_bytes": initial_cached,
+                    }
                     self._dl_probe = probe
                 except Exception:
                     probe["ts"] = now_mono
                     self._dl_probe = probe
             dl_bytes = int(probe.get("bytes") or 0)
-            pct = min(99, max(1, int(dl_bytes * 100 / weights_bytes))) if weights_bytes > 0 and dl_bytes > 0 else (0 if weights_bytes > 0 else None)
-            result["progress"] = {
-                "phase": status_name,
-                "downloaded_bytes": dl_bytes,
-                "total_bytes": weights_bytes or None,
-                "percent": pct,
-                "speed_bps": int(probe.get("speed_bps") or 0),
-                "log_tail": log_tail,
-                "updated_at": int(time.time()),
-            }
+            cached_bytes = int(probe.get("cached_bytes") or 0)
+            result["progress"] = compute_stage_progress(
+                phase=status_name,
+                downloaded_bytes=dl_bytes,
+                expected_bytes=expected_bytes,
+                weights_bytes=weights_bytes,
+                cached_bytes=cached_bytes,
+                speed_bps=int(probe.get("speed_bps") or 0),
+                expected_shards=expected_shards,
+                sharded=sharded,
+                log_tail=log_tail,
+            )
         elif log_tail:
             result["progress"] = {
                 "phase": status_name,

@@ -137,25 +137,52 @@ def choose_underprovisioned_interval(
     block_throughput: list[float],
     max_layers: int,
 ) -> tuple[int, int]:
-    """Choose a contiguous interval containing the weakest-served blocks.
+    """Choose a contiguous interval containing the narrowest bottlenecks.
 
-    This follows the Petals paper's server load-balancing objective: a joining
-    server should improve the slowest part of the model, and its block range
-    must remain contiguous to avoid extra pipeline hops.
+    Follows Petals (Borzunov et al., NeurIPS 2023, Appendix D, Equation 1):
+
+        start = arg min_{i} sorted([t_i, t_{i+1}, ..., t_{i+K-1}])
+
+    comparing sorted throughput vectors lexicographically and breaking ties
+    in favor of the leftmost start index. Because overall pipeline throughput
+    is bounded by the minimum block throughput, sorting prioritizes covering
+    all zero/lowest-throughput bottlenecks before considering higher values.
     """
     if total_layers < 1 or max_layers < 1:
         raise LayerPlanError("total_layers and max_layers must be positive")
     if len(block_throughput) != total_layers:
         raise LayerPlanError("block_throughput must contain one score per model layer")
     width = min(total_layers, max_layers)
-    # A low/zero throughput score means a block is absent or underprovisioned.
     return min(
         ((start, start + width) for start in range(total_layers - width + 1)),
         key=lambda interval: (
-            sum(max(0.0, float(value)) for value in block_throughput[interval[0]:interval[1]]) / width,
+            tuple(sorted(max(0.0, float(value)) for value in block_throughput[interval[0]:interval[1]])),
             interval[0],
         ),
     )
+
+
+def should_rebalance(
+    current_throughput: float,
+    candidate_throughput: float,
+    *,
+    min_improvement_ratio: float = 0.20,
+) -> bool:
+    """Return True if switching blocks clears Petals' Appendix D threshold.
+
+    Petals uses p = 20% (min_improvement_ratio=0.20) to prevent oscillations
+    and excessive KV-cache resets while still closing gaps promptly when
+    servers leave or fail (current_throughput == 0).
+    """
+    if min_improvement_ratio < 0.0:
+        raise LayerPlanError("min_improvement_ratio must be non-negative")
+    current = max(0.0, float(current_throughput))
+    candidate = max(0.0, float(candidate_throughput))
+    if candidate <= 0.0:
+        return False
+    if current == 0.0:
+        return True
+    return candidate >= current * (1.0 + min_improvement_ratio)
 
 
 def choose_low_latency_chain(
