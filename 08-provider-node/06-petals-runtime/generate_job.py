@@ -196,7 +196,7 @@ def _execute(job, progress, managers):
             initial_peers=job["bootstrap"],
             dht_prefix=job["prefix"],
             torch_dtype=torch.float32,
-            allowed_servers=[s["peer_id"] for s in job["plan"]],
+            allowed_servers=job.get("allowed_servers") or [s["peer_id"] for s in job["plan"]],
             max_retries=2,
             request_timeout=60,
             show_route=True,

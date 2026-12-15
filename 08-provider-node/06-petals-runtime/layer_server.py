@@ -51,7 +51,9 @@ def serve(request):
             reachable_via_relay=request.get("transport") == "wss", use_relay=True, use_auto_relay=True,
             skip_reachability_check=True,
             auto_nat=True, nat_port_map=False, startup_timeout=45,
-            inference_max_length=512, attn_cache_tokens=1024, num_handlers=2,
+            inference_max_length=int(request.get("inference_max_length") or 512),
+            attn_cache_tokens=int(request.get("attn_cache_tokens") or 1024),
+            num_handlers=int(request.get("num_handlers") or 2),
             max_disk_space=8 * 1024**3, throughput="auto", balance_quality=0,
             update_period=10,
         )

@@ -107,13 +107,15 @@ class PetalsControl:
         if not 1024 <= self.host_port <= 65535:
             raise ValueError("Petals host port must be between 1024 and 65535")
         self.job_id = None
+        self.pool_id = None
+        self.persistent = False
+        self.pool_spec = None
         self.container = None
         self.phase = "idle"
         self.failure_status = None
         self.assignment = {}
         self._dl_probe = {}
         self.capacity_job_id = None
-        self._dl_probe = {}
 
     def _validated_image_id(self, device):
         expected = runtime_digest(device)
@@ -194,12 +196,68 @@ class PetalsControl:
             except Exception:
                 pass
 
+    def _is_container_running(self):
+        if not self.container:
+            return False
+        try:
+            running = command(["docker", "inspect", self.container, "--format", "{{.State.Running}}"], timeout=4)
+            return running.lower() == "true"
+        except Exception:
+            return False
+
+    def ensure_pool(self, data, coordinator_url, cpu_limit, memory_gb):
+        """Idempotently ensure a persistent model-pool container is running."""
+        pool_id = data.get("pool_id", "")
+        if not re.fullmatch(r"[a-f0-9]{16}", pool_id):
+            raise ValueError("Invalid persistent pool ID")
+        spec, stage = data.get("spec", {}), data.get("stage", {})
+        expected_prefix = "ct-pool-" + pool_id
+        if data.get("prefix") != expected_prefix:
+            raise ValueError("Invalid persistent pool DHT namespace")
+        pool_sig = (
+            pool_id,
+            spec.get("model_id"),
+            spec.get("revision"),
+            stage.get("start"),
+            stage.get("end"),
+            stage.get("device"),
+            expected_prefix,
+        )
+        if (
+            self.persistent
+            and self.pool_spec == pool_sig
+            and self.failure_status is None
+            and self._is_container_running()
+        ):
+            folder = self.root / f"pool-{pool_id}"
+            if folder.is_dir():
+                (folder / "lease").write_text(str(time.time()))
+            return {"status": "reused", "pool_id": pool_id, "container": self.container}
+        self.stop(force=True)
+        self.job_id = data.get("job_id") or ("pool-" + pool_id)
+        self.pool_id = pool_id
+        self.persistent = True
+        self.pool_spec = pool_sig
+        self.phase = "preparing_runtime"
+        self.assignment = {key: stage.get(key) for key in ("start", "end")}
+        try:
+            self._start(data, coordinator_url, cpu_limit, memory_gb, persistent=True, pool_id=pool_id)
+        except Exception as exc:
+            self.fail_job(self.job_id, str(exc))
+            raise
+        return {"status": "started", "pool_id": pool_id, "container": self.container}
+
     def start(self, data, coordinator_url, cpu_limit, memory_gb):
+        if data.get("persistent"):
+            return self.ensure_pool(data, coordinator_url, cpu_limit, memory_gb)
         job_id = data.get("job_id", "")
         if not re.fullmatch(r"[a-f0-9]{32}", job_id):
             raise ValueError("Invalid layer job ID")
-        self.stop()
+        self.stop(force=True)
         self.job_id = job_id
+        self.pool_id = None
+        self.persistent = False
+        self.pool_spec = None
         self.phase = "preparing_runtime"
         self.assignment = {key: data.get("stage", {}).get(key) for key in ("start", "end")}
         try:
@@ -208,20 +266,25 @@ class PetalsControl:
             self.fail_job(job_id, str(exc))
             raise
 
-    def _start(self, data, coordinator_url, cpu_limit, memory_gb):
+    def _start(self, data, coordinator_url, cpu_limit, memory_gb, *, persistent=False, pool_id=None):
         job_id = data["job_id"]
         spec, stage = data.get("spec", {}), data.get("stage", {})
         if not spec.get("model_id"):
             raise ValueError("model_id is required")
         if stage.get("device") not in {"cpu", "cuda"} or not 0 <= stage.get("start", -1) < stage.get("end", -1):
             raise ValueError("Invalid block assignment")
-        if data.get("prefix") != "ct-" + job_id:
+        expected_prefix = ("ct-pool-" + pool_id) if persistent else ("ct-" + job_id)
+        if data.get("prefix") != expected_prefix:
             raise ValueError("Invalid job namespace")
         if not isinstance(data.get("bootstrap"), list) or not data["bootstrap"]:
             raise ValueError("Missing DHT bootstrap")
         node_suffix = hashlib.sha256(stage["node_id"].encode()).hexdigest()[:8]
-        self.container = "ct-layer-" + job_id[:10] + "-" + node_suffix
-        folder = self.root / job_id
+        if persistent:
+            self.container = "ct-pool-" + pool_id[:10] + "-" + node_suffix
+            folder = self.root / f"pool-{pool_id}"
+        else:
+            self.container = "ct-layer-" + job_id[:10] + "-" + node_suffix
+            folder = self.root / job_id
         folder.mkdir(exist_ok=True)
         parsed_coordinator = urlsplit(coordinator_url)
         coordinator_host = parsed_coordinator.hostname
@@ -346,7 +409,7 @@ class PetalsControl:
             return {"status": "idle"}
         if self.failure_status:
             return dict(self.failure_status)
-        folder = self.root / self.job_id
+        folder = self.root / (f"pool-{self.pool_id}" if self.persistent and self.pool_id else self.job_id)
         if renew:
             (folder / "lease").write_text(str(time.time()))
         if self.phase in {"preparing_runtime", "starting_container"}:
@@ -491,14 +554,22 @@ class PetalsControl:
             }
         return result
 
-    def stop(self, job_id=None):
-        if job_id and self.job_id != job_id:
+    def stop(self, job_id=None, *, pool_id=None, force=False):
+        if self.persistent and not force:
+            if pool_id is not None:
+                if self.pool_id != pool_id:
+                    return
+            elif job_id is not None:
+                # Individual request completion must never kill a shared persistent pool.
+                return
+        elif job_id and self.job_id != job_id:
             return
         if self.container:
             try:
-                if self.job_id:
+                state_folder = f"pool-{self.pool_id}" if self.persistent and self.pool_id else self.job_id
+                if state_folder:
                     log = command(["docker", "logs", "--tail", "80", self.container], timeout=8)
-                    (self.root / self.job_id / "container.log").write_text(log[-16000:], encoding="utf-8")
+                    (self.root / state_folder / "container.log").write_text(log[-16000:], encoding="utf-8")
             except Exception:
                 pass
             try:
@@ -506,6 +577,9 @@ class PetalsControl:
             except Exception:
                 pass
         self.container = self.job_id = None
+        self.pool_id = None
+        self.persistent = False
+        self.pool_spec = None
         self.phase = "idle"
         self.failure_status = None
         self.assignment = {}

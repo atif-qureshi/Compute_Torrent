@@ -29,49 +29,58 @@ def calibration_key(spec, node, info, device):
     return hashlib.sha256(json.dumps(value,sort_keys=True).encode()).hexdigest()
 
 
-def sun_plan(spec, peers, capacity_fn, native_fn, calibration, now=None, baseline_plan=None):
+def prepare_sun_servers(spec, peers, capacity_fn, native_fn, calibration, now=None):
+    """Build validated Sun Server models from live peer telemetry and calibration."""
     now = time.time() if now is None else now
     servers, devices, capacities, evidence = [], {}, {}, {}
-    for node,info in peers.items():
-        cap,device = capacity_fn(spec,info)
-        if cap<=0:
+    for node, info in peers.items():
+        cap, device = capacity_fn(spec, info)
+        if cap <= 0:
             continue
-        native = native_fn(spec,info)
+        native = native_fn(spec, info)
         if not native:
             raise CalibrationUnavailable(f'{node}: matching fresh native block measurement is missing')
-        key = calibration_key(spec,node,info,device)
+        key = calibration_key(spec, node, info, device)
         record = calibration.get(key)
         measured_at = record.get('measured_at') if isinstance(record, dict) else None
-        if type(measured_at) not in (int,float) or not math.isfinite(measured_at) or not 0 <= now-measured_at <= 900:
+        if type(measured_at) not in (int, float) or not math.isfinite(measured_at) or not 0 <= now - measured_at <= 900:
             raise CalibrationUnavailable(f'{node}: fresh model-activation link calibration is missing')
         latency = record.get('estimated_round_trip_seconds')
-        if (type(latency) not in (int,float) or not math.isfinite(latency) or latency<0
-                or record.get('source') not in {'gateway-stage-rpc-residual-v1','gateway-stage-linear-fit-v1'}
-                or record.get('transport') not in {'direct','wss'}):
+        if (type(latency) not in (int, float) or not math.isfinite(latency) or latency < 0
+                or record.get('source') not in {'gateway-stage-rpc-residual-v1', 'gateway-stage-linear-fit-v1'}
+                or record.get('transport') not in {'direct', 'wss'}):
             raise CalibrationUnavailable(f'{node}: invalid activation calibration')
-        profile=info['profile']
-        memory=(float(profile.get('gpu_free_mib',0))*2**20 if device=='cuda' else
-                min(float(profile.get('free_ram_gb',0)),float(profile.get('memory_limit_gb',0)))*2**30)
-        budget=int(min(float(native['available_bytes']),memory)-float(native['reserve_bytes']))
-        if budget<=0:
+        profile = info['profile']
+        memory = (float(profile.get('gpu_free_mib', 0)) * 2**20 if device == 'cuda' else
+                  min(float(profile.get('free_ram_gb', 0)), float(profile.get('memory_limit_gb', 0))) * 2**30)
+        budget = int(min(float(native['available_bytes']), memory) - float(native['reserve_bytes']))
+        if budget <= 0:
             continue
-        compute=record.get('estimated_block_seconds',1/float(native['inference_rps']))
-        if type(compute) not in (int,float) or not math.isfinite(compute) or compute<=0:
+        compute = record.get('estimated_block_seconds', 1 / float(native['inference_rps']))
+        if type(compute) not in (int, float) or not math.isfinite(compute) or compute <= 0:
             raise CalibrationUnavailable(f'{node}: invalid calibrated compute cost')
-        prefill_block=record.get('estimated_prefill_block_seconds')
-        prefill_rtt=record.get('estimated_prefill_round_trip_seconds')
-        has_prefill=(type(prefill_block) in (int,float) and math.isfinite(prefill_block) and prefill_block>0
-                     and type(prefill_rtt) in (int,float) and math.isfinite(prefill_rtt) and prefill_rtt>=0)
-        servers.append(Server(node,budget,int(native['block_bytes']),int(native['cache_bytes_per_block']),
-                              compute,{'coordinator':float(latency)},cap,
+        prefill_block = record.get('estimated_prefill_block_seconds')
+        prefill_rtt = record.get('estimated_prefill_round_trip_seconds')
+        has_prefill = (type(prefill_block) in (int, float) and math.isfinite(prefill_block) and prefill_block > 0
+                       and type(prefill_rtt) in (int, float) and math.isfinite(prefill_rtt) and prefill_rtt >= 0)
+        servers.append(Server(node, budget, int(native['block_bytes']), int(native['cache_bytes_per_block']),
+                              compute, {'coordinator': float(latency)}, cap,
                               prefill_seconds=float(prefill_block) if has_prefill else None,
-                              prefill_latency={'coordinator':float(prefill_rtt)} if has_prefill else None))
-        devices[node],capacities[node],evidence[node]=device,cap,record
-    if len({(s.block_bytes,s.cache_bytes) for s in servers})>1:
+                              prefill_latency={'coordinator': float(prefill_rtt)} if has_prefill else None))
+        devices[node], capacities[node], evidence[node] = device, cap, record
+    if len({(s.block_bytes, s.cache_bytes) for s in servers}) > 1:
         raise CalibrationUnavailable('Worker block/cache byte measurements are incompatible')
-    if len(servers)<spec.get('min_peers',2):
+    if len(servers) < spec.get('min_peers', 2):
         raise Infeasible('Insufficient measured Sun candidates')
-    placement=cg_block_placement(servers,spec['layers'],1,['coordinator'])
+    return servers, devices, capacities, evidence
+
+
+def sun_plan(spec, peers, capacity_fn, native_fn, calibration, now=None, baseline_plan=None, *, target_requests=1):
+    now = time.time() if now is None else now
+    servers, devices, capacities, evidence = prepare_sun_servers(
+        spec, peers, capacity_fn, native_fn, calibration, now=now
+    )
+    placement=cg_block_placement(servers,spec['layers'],max(1,int(target_requests)),['coordinator'])
     use_prefill=all(s.prefill_seconds is not None and s.prefill_latency is not None and 'coordinator' in s.prefill_latency for s in servers)
     output_tokens=spec.get('max_new_tokens',32)
     parameters=dict(output_tokens=output_tokens,waiting=True,

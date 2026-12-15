@@ -25,6 +25,7 @@ from sun_optimizer import (
 from sun_runtime import CalibrationUnavailable, calibration_key, record_calibration, sun_plan
 
 from shard_metadata import build_shard_manifest, extract_layer_index, stage_shard_info
+from request_scheduler import RequestScheduler
 
 spec = importlib.util.spec_from_file_location("layer_planner", ROOT / "05-allocator-churn" / "layer_planner.py")
 layer_planner = importlib.util.module_from_spec(spec)
@@ -313,6 +314,126 @@ class ShardMetadataAndProgressTests(unittest.TestCase):
         self.assertEqual(legacy["total_bytes"], 10000)
         self.assertEqual(legacy["percent"], 25)
         self.assertNotIn("expected_shards", legacy)
+
+
+class RequestSchedulerTests(unittest.TestCase):
+    def _servers(self):
+        # 4 layers, block=10, cache=2, memory=64 -> with 4 blocks (40 bytes), 24 bytes free = 3 concurrent 4-block sessions!
+        return [
+            Server("p1", 64, 10, 2, 0.01, {"coordinator": 0.02}),
+            Server("p2", 64, 10, 2, 0.02, {"coordinator": 0.02}),
+        ]
+
+    def test_phase1_ephemeral_queues_conflicting_peers_and_allows_disjoint_peers(self):
+        sched = RequestScheduler(execution_mode="ephemeral")
+        servers = self._servers()
+        pool = ("bigscience/bloom-560m", "a" * 40)
+
+        # Request 1 reserves p1
+        ok1, _, wait1 = sched.try_reserve(
+            request_id="req1",
+            pool_key=pool,
+            plan=[{"node_id": "p1", "start": 0, "end": 4}],
+            servers=[servers[0]],
+            layers=4,
+            output_tokens=16,
+            now=100.0,
+        )
+        self.assertTrue(ok1)
+        self.assertEqual(wait1, 0.0)
+
+        # Request 2 on disjoint peer p2 runs concurrently!
+        ok2, _, _ = sched.try_reserve(
+            request_id="req2",
+            pool_key=pool,
+            plan=[{"node_id": "p2", "start": 0, "end": 4}],
+            servers=[servers[1]],
+            layers=4,
+            output_tokens=16,
+            now=100.0,
+        )
+        self.assertTrue(ok2)
+
+        # Request 3 needing busy p1 is rejected from immediate reserve & queued with wait > 0
+        ok3, _, wait3 = sched.try_reserve(
+            request_id="req3",
+            pool_key=pool,
+            plan=[{"node_id": "p1", "start": 0, "end": 4}],
+            servers=[servers[0]],
+            layers=4,
+            output_tokens=16,
+            now=100.0,
+        )
+        self.assertFalse(ok3)
+        self.assertGreater(wait3, 0.0)
+        pos = sched.enqueue({"job": {"id": "req3"}, "extra_catalog": {}})
+        self.assertEqual(pos, 1)
+
+        # Duplicate reservation on active request is rejected
+        with self.assertRaises(ValueError):
+            sched.try_reserve(
+                request_id="req1",
+                pool_key=pool,
+                plan=[{"node_id": "p1", "start": 0, "end": 4}],
+            )
+
+        # Release req1 -> req3 can now be popped & reserved
+        sched.release("req1")
+        popped = sched.pop_queued()
+        self.assertEqual(popped["job"]["id"], "req3")
+        ok3_retry, _, _ = sched.try_reserve(
+            request_id="req3",
+            pool_key=pool,
+            plan=[{"node_id": "p1", "start": 0, "end": 4}],
+            servers=[servers[0]],
+            layers=4,
+            output_tokens=16,
+            now=105.0,
+        )
+        self.assertTrue(ok3_retry)
+
+    def test_phase2_persistent_shares_kv_cache_up_to_memory_budget_and_enforces_limit(self):
+        sched = RequestScheduler(execution_mode="persistent")
+        # 4 layers, block=10, cache=2, memory=56 -> 4*10=40 block bytes, 16 bytes free = max 2 concurrent 4-block sessions
+        srv = [Server("p1", 56, 10, 2, 0.01, {"coordinator": 0.02})]
+        pool = ("bigscience/bloom-560m", "a" * 40)
+
+        ok1, r1, _ = sched.try_reserve(
+            request_id="r1", pool_key=pool, plan=[{"node_id": "p1", "start": 0, "end": 4}],
+            servers=srv, layers=4, output_tokens=10, target_requests=2, now=0.0,
+        )
+        ok2, r2, _ = sched.try_reserve(
+            request_id="r2", pool_key=pool, plan=[{"node_id": "p1", "start": 0, "end": 4}],
+            servers=srv, layers=4, output_tokens=10, target_requests=2, now=0.0,
+        )
+        self.assertTrue(ok1 and ok2)
+        self.assertIsNotNone(r1)
+        self.assertIsNotNone(r2)
+
+        # 3rd concurrent request exceeds KV-cache budget -> WS-RR reports wait > 0 and does NOT over-allocate!
+        ok3, r3, wait3 = sched.try_reserve(
+            request_id="r3", pool_key=pool, plan=[{"node_id": "p1", "start": 0, "end": 4}],
+            servers=srv, layers=4, output_tokens=10, target_requests=2, now=0.0,
+        )
+        self.assertFalse(ok3)
+        self.assertGreater(wait3, 0.0)
+        self.assertEqual(sched.snapshot()["active_count"], 2)
+
+        # Complete r1 -> r3 is admitted immediately
+        sched.release("r1")
+        ok3_after, _, _ = sched.try_reserve(
+            request_id="r3", pool_key=pool, plan=[{"node_id": "p1", "start": 0, "end": 4}],
+            servers=srv, layers=4, output_tokens=10, target_requests=2, now=1.0,
+        )
+        self.assertTrue(ok3_after)
+
+    def test_cancel_queued_removes_only_target_request(self):
+        sched = RequestScheduler(execution_mode="ephemeral")
+        sched.enqueue({"job": {"id": "q1"}})
+        sched.enqueue({"job": {"id": "q2"}})
+        removed = sched.cancel_queued("q1")
+        self.assertEqual(removed["job"]["id"], "q1")
+        self.assertEqual(sched.snapshot()["queued_request_ids"], ["q2"])
 
 
 if __name__ == "__main__":

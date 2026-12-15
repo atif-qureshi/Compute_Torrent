@@ -294,7 +294,7 @@ def baseline_placement(spec, peers):
     return plan
 
 
-def placement(spec, peers, *, calibration=None, policy=None, diagnostics=None):
+def placement(spec, peers, *, calibration=None, policy=None, diagnostics=None, target_requests=1):
     """Auto uses Sun only with valid native and activation-path measurements."""
     from sun_runtime import sun_plan, CalibrationUnavailable
     from sun_optimizer import Infeasible
@@ -309,7 +309,7 @@ def placement(spec, peers, *, calibration=None, policy=None, diagnostics=None):
             except ValueError:
                 baseline = None
             plan, evidence = sun_plan(spec, peers, provider_capacity, native_capacity, calibration,
-                                      baseline_plan=baseline)
+                                      baseline_plan=baseline, target_requests=target_requests)
             note.update(evidence, predicted_plan_valid=True, requested_policy=policy)
             if (policy == 'auto' and baseline is not None
                     and 'baseline_estimated_per_token_seconds' in evidence
@@ -408,9 +408,23 @@ def sanitize_shared_profile(profile: dict) -> dict:
 
 
 def install(app, manager, get_user_models=None, get_node_owner=None, event_cb=None):
+    from fault_tolerance import FailureDetectionManager, RecoveryPolicy, find_replica_for_stage
+    from model_pool_manager import ModelPoolManager, is_pool_prefix
+    from request_scheduler import RequestScheduler
+
     router = APIRouter(prefix="/api/distributed")
     store = Store(Path(os.getenv("COMPUTETORRENT_JOB_DATA", "runtime/distributed")) / "jobs.sqlite3")
     running = {}
+    scheduler = RequestScheduler()
+    pool_manager = ModelPoolManager(
+        idle_ttl_seconds=float(os.getenv("COMPUTETORRENT_POOL_IDLE_TTL", "300"))
+    )
+    failure_detector = FailureDetectionManager()
+    recovery_policy = RecoveryPolicy(
+        max_retries=int(os.getenv("COMPUTETORRENT_MAX_RECOVERY_RETRIES", "3")),
+        base_backoff_seconds=float(os.getenv("COMPUTETORRENT_RECOVERY_BACKOFF_SECONDS", "0.5")),
+    )
+    dispatch_lock = asyncio.Lock()
 
     def _emit(level, category, message, *, node_id=None, task_id=None, details=None):
         if callable(event_cb):
@@ -472,13 +486,20 @@ def install(app, manager, get_user_models=None, get_node_owner=None, event_cb=No
         now = time.monotonic()
         for node, info in list(manager.seeder_info.items()):
             if node not in manager.active_seeders:
+                failure_detector.record_disconnect(node, reason="not_in_active_seeders")
                 continue
+            failure_detector.record_heartbeat(node)
             profile = info.get("profile", {})
             petals_state = profile.get("petals") if isinstance(profile, dict) else None
             if not isinstance(petals_state, dict):
                 continue
             stale_job_id = petals_state.get("job_id")
+            petals_pool_id = petals_state.get("pool_id")
+            petals_prefix = petals_state.get("prefix")
             petals_status = str(petals_state.get("status") or "").lower()
+            if petals_state.get("persistent") or is_pool_prefix(petals_prefix):
+                if petals_pool_id and pool_manager.has_active_pool(petals_pool_id):
+                    continue
             if not stale_job_id or stale_job_id in running or petals_status not in {"accepted", "loading", "serving"}:
                 continue
             try:
@@ -535,7 +556,14 @@ def install(app, manager, get_user_models=None, get_node_owner=None, event_cb=No
                 "layer_reason": reason,
                 "runtime_installed": bool(profile.get("petals_image_ready")),
             })
-        return {**state, "providers": providers, "required_network_revision": PETALS_NETWORK_REVISION}
+        return {
+            **state,
+            "providers": providers,
+            "required_network_revision": PETALS_NETWORK_REVISION,
+            "scheduler": scheduler.snapshot(),
+            "pools": pool_manager.snapshot(),
+            "peer_health": failure_detector.snapshot(),
+        }
 
     def _owns_job(principal, job_obj: dict) -> bool:
         if not principal:
@@ -603,11 +631,12 @@ def install(app, manager, get_user_models=None, get_node_owner=None, event_cb=No
                 if info.get("capacity_reservation") == job["id"]:
                     info.pop("capacity_reservation", None)
 
-    async def run(job, extra_catalog=None):
+    async def run(job, extra_catalog=None, preplanned=None):
         assigned_sessions = {}
         reserved_nodes = set()
         relay_leases = {}
         lease_ids = set()
+        reserved_in_scheduler = preplanned is not None
         async def assignment(stage, health):
             stage_payload = dict(stage)
             manifest = job.get("spec", {}).get("shard_manifest")
@@ -624,6 +653,14 @@ def install(app, manager, get_user_models=None, get_node_owner=None, event_cb=No
                 "spec": {"model_id": job["spec"]["model_id"], "revision": job["spec"]["revision"],
                          "weights_bytes": int(job["spec"].get("weights_bytes") or 0)},
                 "stage": stage_payload, "prefix": job["prefix"], "bootstrap": health["bootstrap"]}
+            if job.get("persistent"):
+                message["persistent"] = True
+                message["pool_id"] = job.get("pool_id")
+                spec_tokens = int(job["spec"].get("max_new_tokens") or 32)
+                target_r = int(job.get("optimizer", {}).get("target_requests") or 1)
+                # Align Petals server KV cache with Sun |R| * (prompt + output)
+                message["attn_cache_tokens"] = max(1024, target_r * (256 + spec_tokens))
+                message["num_handlers"] = max(2, min(16, target_r * 2))
             policy = os.getenv("COMPUTETORRENT_PETALS_NETWORK_POLICY", "auto")
             if health.get("relay_enabled"):
                 if manager.seeder_info[stage["node_id"]].get("profile", {}).get("petals_relay_protocol") != 1:
@@ -638,7 +675,8 @@ def install(app, manager, get_user_models=None, get_node_owner=None, event_cb=No
         try:
             job.update(status="resolving")
             store.save(job)
-            job["spec"] = await asyncio.to_thread(resolve_revision, job["spec"], extra_catalog)
+            if preplanned is None:
+                job["spec"] = await asyncio.to_thread(resolve_revision, job["spec"], extra_catalog)
             health = await asyncio.to_thread(gateway, "/health")
             if health.get("status") != "ready" or not health.get("bootstrap"):
                 raise RuntimeError("Petals DHT gateway is not ready")
@@ -653,34 +691,72 @@ def install(app, manager, get_user_models=None, get_node_owner=None, event_cb=No
                             for m in health["bootstrap"]
                         ],
                     }
-            peers = {n: i for n, i in manager.seeder_info.items() if n in manager.active_seeders}
-            await profile_capacity(job, peers)
-            peers = {n: i for n, i in manager.seeder_info.items() if n in manager.active_seeders}
-            decision = {}
-            plan = placement(job["spec"], peers, calibration=store.calibrations(), diagnostics=decision)
+            if preplanned is not None:
+                plan, decision = preplanned
+            else:
+                peers = {n: i for n, i in manager.seeder_info.items() if n in manager.active_seeders}
+                await profile_capacity(job, peers)
+                peers = {n: i for n, i in manager.seeder_info.items() if n in manager.active_seeders}
+                decision = {}
+                plan = placement(job["spec"], peers, calibration=store.calibrations(), diagnostics=decision)
+                pool_key = (job["spec"]["model_id"], job["spec"]["revision"])
+                admitted, _, _ = scheduler.try_reserve(
+                    request_id=job["id"],
+                    pool_key=pool_key,
+                    plan=plan,
+                    output_tokens=int(job["spec"].get("max_new_tokens") or 32),
+                )
+                if not admitted:
+                    raise RuntimeError("Peer resources became unavailable before reservation")
+                reserved_in_scheduler = True
+            is_persistent = bool(job.get("persistent"))
+            pool_id = job.get("pool_id")
             job['optimizer'] = decision
-            job.update(plan=plan, status="loading", prefix="ct-" + job["id"],
-                       stage_status={stage["node_id"]: {"status": "assigning"} for stage in plan},
-                       metrics={
-                           "provider_count": len(plan),
-                           "max_new_tokens": int(job["spec"].get("max_new_tokens") or 32),
-                           "weights_bytes": int(job["spec"].get("weights_bytes") or 0) or None,
-                           "elapsed_seconds": 0.0,
-                           "capacity_inference_rps_total": round(sum(float((job.get("capacity_measurements", {}).get(s["node_id"]) or {}).get("inference_rps") or 0) for s in plan), 2) or None,
-                       })
+            job.update(
+                plan=plan,
+                status="loading",
+                prefix=job.get("prefix") or ("ct-" + job["id"]),
+                stage_status={stage["node_id"]: {"status": "assigning"} for stage in plan},
+                metrics={
+                    "provider_count": len(plan),
+                    "max_new_tokens": int(job["spec"].get("max_new_tokens") or 32),
+                    "weights_bytes": int(job["spec"].get("weights_bytes") or 0) or None,
+                    "elapsed_seconds": 0.0,
+                    "capacity_inference_rps_total": round(sum(float((job.get("capacity_measurements", {}).get(s["node_id"]) or {}).get("inference_rps") or 0) for s in plan), 2) or None,
+                },
+            )
             job_wall_started = time.monotonic()
             store.save(job)
             _emit("INFO", "block", f"Allocated {len(plan)} Petals layer stages for {job['spec']['model_id']}", task_id=job["id"], details={"plan": plan})
+            existing_pool = pool_manager.get(pool_id) if (is_persistent and pool_id) else None
+            if not is_persistent:
+                for stage in plan:
+                    manager.seeder_info[stage["node_id"]]["busy"] = True
             for stage in plan:
-                manager.seeder_info[stage["node_id"]]["busy"] = True
-            for stage in plan:
-                assigned_sessions[stage["node_id"]] = manager.active_seeders.get(stage["node_id"])
-                reserved_nodes.add(stage["node_id"])
-                manager.seeder_info[stage["node_id"]]["busy"] = True
+                nid = stage["node_id"]
+                assigned_sessions[nid] = manager.active_seeders.get(nid)
+                reserved_nodes.add(nid)
+                if not is_persistent:
+                    manager.seeder_info[nid]["busy"] = True
+                existing_stage = existing_pool.stages.get(nid) if existing_pool else None
+                if (
+                    is_persistent
+                    and existing_stage is not None
+                    and existing_stage.status == "serving"
+                    and existing_stage.peer_id
+                ):
+                    job["stage_status"][nid] = {
+                        "status": "serving",
+                        "peer_id": existing_stage.peer_id,
+                        "transport": existing_stage.transport,
+                        "reused_pool": True,
+                    }
+                    store.save(job)
+                    continue
                 message = await assignment(stage, health)
-                ok = await manager.send_to_seeder(message, stage["node_id"])
-                job["stage_status"][stage["node_id"]] = {"status": "sent" if ok else "delivery_failed"}
-                _emit("INFO" if ok else "WARNING", "block", f"Assigned layers {stage['start']}-{stage['end'] - 1} to {stage['node_id']}", node_id=stage["node_id"], task_id=job["id"])
+                ok = await manager.send_to_seeder(message, nid)
+                job["stage_status"][nid] = {"status": "sent" if ok else "delivery_failed"}
+                _emit("INFO" if ok else "WARNING", "block", f"Assigned layers {stage['start']}-{stage['end'] - 1} to {nid}", node_id=nid, task_id=job["id"])
                 store.save(job)
             # Never interpret container startup as model readiness. The gateway
             # checks actual DHT layer coverage before opening inference sessions.
@@ -727,9 +803,18 @@ def install(app, manager, get_user_models=None, get_node_owner=None, event_cb=No
                         else:
                             raise RuntimeError(f"Layer provider {disconnected_id} disconnected and no alternative provider is available to host layers {stage['start']}-{stage['end']}. Reconnect providers and resubmit.")
 
+                    existing_stage = existing_pool.stages.get(stage["node_id"]) if existing_pool else None
+                    if (
+                        is_persistent
+                        and existing_stage is not None
+                        and existing_stage.status == "serving"
+                        and existing_stage.peer_id
+                    ):
+                        ready.append({**stage, "peer_id": existing_stage.peer_id, "transport": existing_stage.transport})
+                        continue
                     p = manager.seeder_info[stage["node_id"]].get("profile", {}).get("petals", {})
                     lp = manager.seeder_info[stage["node_id"]].get("layer_progress")
-                    if p.get("job_id") == job["id"]:
+                    if p.get("job_id") == job["id"] or (is_persistent and pool_id and p.get("pool_id") == pool_id):
                         merged_p = {**p, **({"progress": lp} if isinstance(lp, dict) and lp and "progress" not in p else {})}
                         job["stage_status"][stage["node_id"]] = merged_p
                         if merged_p.get("error"):
@@ -737,6 +822,13 @@ def install(app, manager, get_user_models=None, get_node_owner=None, event_cb=No
                         if merged_p.get("peer_id") and merged_p.get("status") == "serving" and merged_p.get("network_revision") == PETALS_NETWORK_REVISION:
                             job["stage_status"][stage["node_id"]] = {**merged_p, "status": "serving"}
                             transport = merged_p.get("transport", "direct")
+                            if is_persistent and pool_id:
+                                pool_manager.mark_stage_serving(
+                                    pool_id,
+                                    stage["node_id"],
+                                    peer_id=merged_p["peer_id"],
+                                    transport=transport,
+                                )
                             ready.append({**stage, "peer_id": merged_p["peer_id"], "transport": transport})
 
                 if reassigned:
@@ -768,82 +860,169 @@ def install(app, manager, get_user_models=None, get_node_owner=None, event_cb=No
                         {"id": lease["id"], "peer_id": stage["peer_id"]})
                     if proof.get("status") != "verified" or proof.get("peer_id") != stage["peer_id"]:
                         raise RuntimeError("Gateway could not verify the relayed worker identity")
-            job["status"] = "downloading_model"
-            store.save(job)
-            await asyncio.to_thread(gateway, "/jobs", job)
-            deadline = time.monotonic() + 3600
-            while time.monotonic() < deadline:
-                missing = [stage["node_id"] for stage in job["plan"]
-                           if (stage["node_id"] not in manager.active_seeders
-                               or manager.active_seeders[stage["node_id"]] is not assigned_sessions[stage["node_id"]])]
-                if missing:
-                    raise RuntimeError("Layer provider disconnected during inference: " + ", ".join(missing)
-                                       + ". Session state cannot migrate safely; resubmit to restart.")
-                response = await asyncio.to_thread(gateway, "/jobs/" + job["id"])
-                if response["status"] in {"completed", "failed"}:
-                    prev_metrics = {k: v for k, v in (job.get("metrics") or {}).items() if k in {"capacity_inference_rps_total", "weights_bytes"}}
-                    job.update(response)
-                    if isinstance(job.get("metrics"), dict) and prev_metrics:
-                        job["metrics"] = {**prev_metrics, **job["metrics"]}
-                    if response["status"] == "completed":
-                        job.pop("partial_result", None)
-                        _emit("INFO", "task", f"Distributed job {job['id'][:10]} completed ({job.get('metrics', {}).get('generated_tokens', 0)} tokens)", task_id=job["id"])
-                    else:
-                        _emit("ERROR", "task", f"Distributed job {job['id'][:10]} failed: {job.get('error') or 'gateway failure'}", task_id=job["id"])
+            while True:
+                job["status"] = "downloading_model"
+                if is_persistent and pool_id:
+                    job["allowed_servers"] = sorted(
+                        set([s["peer_id"] for s in job["plan"]] + pool_manager.allowed_peer_ids(pool_id))
+                    )
+                store.save(job)
+                await asyncio.to_thread(gateway, "/jobs", job)
+                deadline = time.monotonic() + 3600
+                failed_mid_node = None
+                mid_error = None
+                while time.monotonic() < deadline:
+                    missing = [stage["node_id"] for stage in job["plan"]
+                               if (stage["node_id"] not in manager.active_seeders
+                                   or manager.active_seeders[stage["node_id"]] is not assigned_sessions[stage["node_id"]])]
+                    if missing:
+                        failed_mid_node = missing[0]
+                        failure_detector.record_disconnect(failed_mid_node, reason="disconnected_during_inference")
+                        if is_persistent:
+                            for mid in missing:
+                                pool_manager.mark_peer_disconnected(mid)
+                        mid_error = (
+                            "Layer provider disconnected during inference: " + ", ".join(missing)
+                        )
+                        break
+                    response = await asyncio.to_thread(gateway, "/jobs/" + job["id"])
+                    if response["status"] in {"completed", "failed"}:
+                        if response["status"] == "failed" and recovery_policy.is_recoverable(str(response.get("error") or "")):
+                            mid_error = str(response.get("error") or "gateway failure")
+                            break
+                        prev_metrics = {k: v for k, v in (job.get("metrics") or {}).items() if k in {"capacity_inference_rps_total", "weights_bytes"}}
+                        job.update(response)
+                        if isinstance(job.get("metrics"), dict) and prev_metrics:
+                            job["metrics"] = {**prev_metrics, **job["metrics"]}
+                        if response["status"] == "completed":
+                            job.pop("partial_result", None)
+                            _emit("INFO", "task", f"Distributed job {job['id'][:10]} completed ({job.get('metrics', {}).get('generated_tokens', 0)} tokens)", task_id=job["id"])
+                        else:
+                            _emit("ERROR", "task", f"Distributed job {job['id'][:10]} failed: {job.get('error') or 'gateway failure'}", task_id=job["id"])
+                        for st in job.get("plan") or []:
+                            nid = st["node_id"]
+                            cur_p = manager.seeder_info.get(nid, {}).get("profile", {}).get("petals", {})
+                            cur_lp = manager.seeder_info.get(nid, {}).get("layer_progress")
+                            if cur_p.get("job_id") == job["id"]:
+                                job.setdefault("stage_status", {})[nid] = {**cur_p, **({"progress": cur_lp} if isinstance(cur_lp, dict) and cur_lp and "progress" not in cur_p else {})}
+                        if isinstance(response.get("gateway_log_tail"), list):
+                            job["gateway_log_tail"] = response["gateway_log_tail"]
+                        from sun_runtime import record_calibration
+                        try:
+                            store.save_calibrations(record_calibration(job,
+                                {n:i for n,i in manager.seeder_info.items() if n in manager.active_seeders}, native_capacity, previous_records=store.calibrations()))
+                        except Exception as calibration_error:
+                            # Optional performance telemetry cannot turn a completed
+                            # completed inference into a failed inference.
+                            job.setdefault('optimizer', {})['calibration_error'] = str(calibration_error)[:300]
+                        break
+                    if response.get("status") != job.get("status"):
+                        _emit("INFO", "block" if response.get("status") in {"connecting_layers", "downloading_model"} else "task", f"Job {job['id'][:10]} phase -> {response.get('status')}", task_id=job["id"])
+                    job["status"] = response["status"]
+                    job["progress"] = response.get("progress", 0)
+                    if response.get("partial_result") is not None:
+                        job["partial_result"] = response["partial_result"]
+                    if isinstance(response.get("gateway_log_tail"), list):
+                        job["gateway_log_tail"] = response["gateway_log_tail"]
+                    live_metrics = {
+                        key: response[key]
+                        for key in (
+                            "downloaded_bytes", "total_bytes", "percent", "speed_bps",
+                            "generated_tokens", "max_new_tokens", "model_load_seconds",
+                            "distributed_generation_seconds", "throughput_tokens_per_sec",
+                            "latency_per_token_ms", "prefill_latency_seconds",
+                            "token_confidence_pct", "perplexity", "finite_logits_pct",
+                        )
+                        if key in response and response[key] is not None
+                    }
+                    live_metrics["elapsed_seconds"] = round(time.monotonic() - job_wall_started, 1)
+                    job.setdefault("metrics", {}).update(live_metrics)
+                    stage_map = {**job.get("stage_status", {})}
                     for st in job.get("plan") or []:
                         nid = st["node_id"]
                         cur_p = manager.seeder_info.get(nid, {}).get("profile", {}).get("petals", {})
                         cur_lp = manager.seeder_info.get(nid, {}).get("layer_progress")
                         if cur_p.get("job_id") == job["id"]:
-                            job.setdefault("stage_status", {})[nid] = {**cur_p, **({"progress": cur_lp} if isinstance(cur_lp, dict) and cur_lp and "progress" not in cur_p else {})}
-                    if isinstance(response.get("gateway_log_tail"), list):
-                        job["gateway_log_tail"] = response["gateway_log_tail"]
-                    from sun_runtime import record_calibration
-                    try:
-                        store.save_calibrations(record_calibration(job,
-                            {n:i for n,i in manager.seeder_info.items() if n in manager.active_seeders}, native_capacity, previous_records=store.calibrations()))
-                    except Exception as calibration_error:
-                        # Optional performance telemetry cannot turn a completed
-                        # completed inference into a failed inference.
-                        job.setdefault('optimizer', {})['calibration_error'] = str(calibration_error)[:300]
+                            stage_map[nid] = {**cur_p, **({"progress": cur_lp} if isinstance(cur_lp, dict) and cur_lp and "progress" not in cur_p else {})}
+                    stage_map["coordinator"] = {
+                        "status": response.get("status", "running"),
+                        **{k: response[k] for k in ("downloaded_bytes", "total_bytes", "percent", "speed_bps", "elapsed_seconds", "generated_tokens", "max_new_tokens") if k in response},
+                    }
+                    job["stage_status"] = stage_map
+                    store.save(job)
+                    await asyncio.sleep(2)
+                else:
+                    raise RuntimeError("Model download or inference exceeded 60 minutes. Check the coordinator Hugging Face cache and gateway log, then retry after the checkpoint has downloaded.")
+
+                if mid_error is None:
                     break
-                if response.get("status") != job.get("status"):
-                    _emit("INFO", "block" if response.get("status") in {"connecting_layers", "downloading_model"} else "task", f"Job {job['id'][:10]} phase -> {response.get('status')}", task_id=job["id"])
-                job["status"] = response["status"]
-                job["progress"] = response.get("progress", 0)
-                if response.get("partial_result") is not None:
-                    job["partial_result"] = response["partial_result"]
-                if isinstance(response.get("gateway_log_tail"), list):
-                    job["gateway_log_tail"] = response["gateway_log_tail"]
-                live_metrics = {
-                    key: response[key]
-                    for key in (
-                        "downloaded_bytes", "total_bytes", "percent", "speed_bps",
-                        "generated_tokens", "max_new_tokens", "model_load_seconds",
-                        "distributed_generation_seconds", "throughput_tokens_per_sec",
-                        "latency_per_token_ms", "prefill_latency_seconds",
-                        "token_confidence_pct", "perplexity", "finite_logits_pct",
-                    )
-                    if key in response and response[key] is not None
-                }
-                live_metrics["elapsed_seconds"] = round(time.monotonic() - job_wall_started, 1)
-                job.setdefault("metrics", {}).update(live_metrics)
-                stage_map = {**job.get("stage_status", {})}
-                for st in job.get("plan") or []:
-                    nid = st["node_id"]
-                    cur_p = manager.seeder_info.get(nid, {}).get("profile", {}).get("petals", {})
-                    cur_lp = manager.seeder_info.get(nid, {}).get("layer_progress")
-                    if cur_p.get("job_id") == job["id"]:
-                        stage_map[nid] = {**cur_p, **({"progress": cur_lp} if isinstance(cur_lp, dict) and cur_lp and "progress" not in cur_p else {})}
-                stage_map["coordinator"] = {
-                    "status": response.get("status", "running"),
-                    **{k: response[k] for k in ("downloaded_bytes", "total_bytes", "percent", "speed_bps", "elapsed_seconds", "generated_tokens", "max_new_tokens") if k in response},
-                }
-                job["stage_status"] = stage_map
+
+                should_retry, backoff, retry_reason = recovery_policy.begin_attempt(
+                    job["id"], failed_node_id=failed_mid_node, error_message=mid_error
+                )
+                if not should_retry:
+                    raise RuntimeError(f"{mid_error}. Recovery stopped ({retry_reason}); resubmit to restart.")
+
+                job["status"] = "recovering"
                 store.save(job)
-                await asyncio.sleep(2)
-            else:
-                raise RuntimeError("Model download or inference exceeded 60 minutes. Check the coordinator Hugging Face cache and gateway log, then retry after the checkpoint has downloaded.")
+                _emit("WARNING", "block", f"Recovering job {job['id'][:10]} after {mid_error} (backoff {backoff:.1f}s)", task_id=job["id"])
+                await asyncio.sleep(backoff)
+
+                if failed_mid_node:
+                    failed_stage = next((s for s in job["plan"] if s["node_id"] == failed_mid_node), None)
+                    if failed_stage is None:
+                        raise RuntimeError(mid_error)
+                    pool_obj = pool_manager.get(pool_id) if (is_persistent and pool_id) else None
+                    rep = find_replica_for_stage(
+                        pool_obj,
+                        failed_mid_node,
+                        failed_stage["start"],
+                        failed_stage["end"],
+                        peers_info={n: info for n, info in manager.seeder_info.items() if n in manager.active_seeders},
+                        health_mgr=failure_detector,
+                        capacity_fn=provider_capacity,
+                        spec=job["spec"],
+                        excluded_nodes=recovery_policy.excluded_nodes(job["id"]) | {s["node_id"] for s in job["plan"] if s["node_id"] != failed_mid_node},
+                    )
+                    if rep is None:
+                        raise RuntimeError(f"{mid_error}. No healthy replica or replacement provider is available.")
+                    rep_nid = rep["node_id"]
+                    if not rep.get("reused_replica"):
+                        assigned_sessions[rep_nid] = manager.active_seeders[rep_nid]
+                        reserved_nodes.add(rep_nid)
+                        if not is_persistent:
+                            manager.seeder_info[rep_nid]["busy"] = True
+                        msg = await assignment(rep, health)
+                        ok = await manager.send_to_seeder(msg, rep_nid)
+                        if not ok:
+                            raise RuntimeError(f"Replacement provider {rep_nid} failed during recovery dispatch")
+                        # Wait briefly for replacement stage to report serving
+                        rep_deadline = time.monotonic() + 300
+                        while time.monotonic() < rep_deadline:
+                            p = manager.seeder_info.get(rep_nid, {}).get("profile", {}).get("petals", {})
+                            if p.get("peer_id") and p.get("status") == "serving":
+                                rep["peer_id"] = p["peer_id"]
+                                rep["transport"] = p.get("transport", "direct")
+                                break
+                            await asyncio.sleep(1)
+                        else:
+                            raise RuntimeError(f"Replacement provider {rep_nid} did not become ready during recovery")
+                    if is_persistent and pool_id:
+                        pool_manager.replace_failed_stage(
+                            pool_id, failed_mid_node, rep_nid, failed_stage["start"], failed_stage["end"],
+                            device=rep["device"], peer_id=rep["peer_id"], transport=rep["transport"],
+                        )
+                    job["plan"] = [
+                        {**s, **rep} if s["node_id"] == failed_mid_node else s
+                        for s in job["plan"]
+                    ]
+                    job.setdefault("optimizer", {}).setdefault("execution_deviations", []).append({
+                        "reason": "mid_inference_recovery",
+                        "from_node": failed_mid_node,
+                        "to_node": rep_nid,
+                        "reused_replica": bool(rep.get("reused_replica")),
+                    })
+                    store.save(job)
         except asyncio.CancelledError:
             job.update(status="cancelled", error="Stopped by operator")
             _emit("WARNING", "task", f"Distributed job {job['id'][:10]} cancelled", task_id=job["id"])
@@ -855,22 +1034,194 @@ def install(app, manager, get_user_models=None, get_node_owner=None, event_cb=No
                 await asyncio.to_thread(gateway, "/cancel", {"id": job["id"]})
             except Exception:
                 pass
-            for node in reserved_nodes:
-                await manager.send_to_seeder({"type": "petals_stop", "job_id": job["id"]}, node)
-                # Do not clear a different connection's subsequent reservation.
-                if manager.active_seeders.get(node) is not assigned_sessions.get(node):
-                    continue
-                manager.seeder_info.get(node, {})["busy"] = False
-                profile = manager.seeder_info.get(node, {}).get("profile", {})
-                if profile.get("petals", {}).get("job_id") == job["id"]:
-                    profile["petals"] = {"status": "idle"}
-            for route_id in lease_ids:
-                try:
-                    await asyncio.to_thread(gateway, "/routes/revoke", {"id": route_id})
-                except Exception:
-                    pass  # Broker expiry is an independent upper bound.
+            if not job.get("persistent"):
+                for node in reserved_nodes:
+                    await manager.send_to_seeder({"type": "petals_stop", "job_id": job["id"]}, node)
+                    # Do not clear a different connection's subsequent reservation.
+                    if manager.active_seeders.get(node) is not assigned_sessions.get(node):
+                        continue
+                    manager.seeder_info.get(node, {})["busy"] = False
+                    profile = manager.seeder_info.get(node, {}).get("profile", {})
+                    if profile.get("petals", {}).get("job_id") == job["id"]:
+                        profile["petals"] = {"status": "idle"}
+                for route_id in lease_ids:
+                    try:
+                        await asyncio.to_thread(gateway, "/routes/revoke", {"id": route_id})
+                    except Exception:
+                        pass  # Broker expiry is an independent upper bound.
+            else:
+                if job.get("pool_id"):
+                    pool_manager.release_session(job["pool_id"], job["id"])
             store.save(job)
             running.pop(job["id"], None)
+            recovery_policy.clear(job["id"])
+            if reserved_in_scheduler:
+                scheduler.release(job["id"])
+            asyncio.create_task(_drain_queue())
+
+    def _preflight_peers(combined_catalog, spec):
+        # When checking whether a newly submitted job can *ever* fit on the
+        # connected cluster, ignore transient busy flags if other jobs are active
+        # so the scheduler can queue the request until peers free up.
+        has_active = scheduler.snapshot()["active_count"] > 0 or bool(running)
+        return {
+            n: {
+                **i,
+                **({"busy": False, "state": "idle"} if has_active and i.get("state") == "busy" else {}),
+                "profile": {k: v for k, v in i.get("profile", {}).items() if k != "petals_capacity"},
+            }
+            for n, i in manager.seeder_info.items()
+            if n in manager.active_seeders
+        }
+
+    async def _prepare_job_inputs(job, extra_catalog=None):
+        """Resolve revision and profile unmeasured peers OUTSIDE dispatch_lock."""
+        resolved_spec = await asyncio.to_thread(resolve_revision, job["spec"], extra_catalog)
+        peers = {n: i for n, i in manager.seeder_info.items() if n in manager.active_seeders}
+        if scheduler.execution_mode == "ephemeral":
+            active_set = scheduler.active_nodes()
+            peers = {
+                n: i for n, i in peers.items()
+                if n not in active_set and not i.get("busy") and i.get("state") not in {"paused", "offline", "busy"}
+            }
+        await profile_capacity({**job, "spec": resolved_spec}, peers)
+        return resolved_spec
+
+    async def _try_dispatch_job(job, extra_catalog=None, *, resolved_spec=None):
+        """Fast atomic planning, Sun KV-cache reservation, pool acquisition, and dispatch under dispatch_lock."""
+        from sun_runtime import prepare_sun_servers, CalibrationUnavailable
+        from sun_optimizer import Infeasible, suggest_request_target
+
+        if resolved_spec is None:
+            resolved_spec = job["spec"]
+        peers = {n: i for n, i in manager.seeder_info.items() if n in manager.active_seeders}
+        if scheduler.execution_mode == "ephemeral":
+            active_set = scheduler.active_nodes()
+            peers = {
+                n: i for n, i in peers.items()
+                if n not in active_set and not i.get("busy") and i.get("state") not in {"paused", "offline", "busy"}
+            }
+
+        sun_servers = None
+        target_r = 1
+        try:
+            sun_servers, _, _, _ = prepare_sun_servers(
+                resolved_spec, peers, provider_capacity, native_capacity, store.calibrations()
+            )
+            suggested = suggest_request_target(sun_servers, resolved_spec["layers"], [max(1, len(running) + 1)])
+            if suggested:
+                target_r = suggested
+        except (CalibrationUnavailable, Infeasible, ValueError):
+            sun_servers = None
+
+        decision = {}
+        try:
+            plan = placement(
+                resolved_spec,
+                peers,
+                calibration=store.calibrations(),
+                diagnostics=decision,
+                target_requests=target_r,
+            )
+        except ValueError:
+            return False, 1.0
+
+        pool_key = (resolved_spec["model_id"], resolved_spec["revision"])
+        admitted, _, est_wait = scheduler.try_reserve(
+            request_id=job["id"],
+            pool_key=pool_key,
+            plan=plan,
+            servers=sun_servers,
+            layers=resolved_spec.get("layers"),
+            output_tokens=int(resolved_spec.get("max_new_tokens") or 32),
+            target_requests=target_r,
+        )
+        if not admitted:
+            return False, est_wait
+
+        if scheduler.execution_mode == "persistent":
+            try:
+                pool, _reused = pool_manager.get_or_create_pool(
+                    model_id=resolved_spec["model_id"],
+                    revision=resolved_spec["revision"],
+                    layers=resolved_spec["layers"],
+                    plan=plan,
+                    target_requests=target_r,
+                )
+                pool_manager.acquire_session(pool.pool_id, job["id"])
+                job["persistent"] = True
+                job["pool_id"] = pool.pool_id
+                job["prefix"] = pool.dht_prefix
+            except Exception:
+                scheduler.release(job["id"])
+                return False, 1.0
+
+        job["spec"] = resolved_spec
+        if scheduler.execution_mode == "ephemeral":
+            for st in plan:
+                if st["node_id"] in manager.seeder_info:
+                    manager.seeder_info[st["node_id"]]["busy"] = True
+        job.pop("queue_position", None)
+        job.pop("estimated_wait_seconds", None)
+        running[job["id"]] = asyncio.create_task(run(job, extra_catalog=extra_catalog, preplanned=(plan, decision)))
+        return True, 0.0
+
+    async def _drain_queue():
+        while True:
+            async with dispatch_lock:
+                item = scheduler.pop_queued()
+                if item is None:
+                    break
+                queued_job = item["job"]
+                if queued_job.get("status") == "cancelled":
+                    continue
+            # Prepare/profile outside dispatch_lock
+            try:
+                resolved_spec = item.get("resolved_spec") or await _prepare_job_inputs(queued_job, item.get("extra_catalog"))
+                item["resolved_spec"] = resolved_spec
+            except Exception as exc:
+                queued_job.update(status="failed", error=str(exc)[:1000])
+                store.save(queued_job)
+                continue
+            async with dispatch_lock:
+                if queued_job.get("status") == "cancelled":
+                    continue
+                try:
+                    dispatched, est_wait = await _try_dispatch_job(
+                        queued_job, item.get("extra_catalog"), resolved_spec=resolved_spec
+                    )
+                except Exception as exc:
+                    queued_job.update(status="failed", error=str(exc)[:1000])
+                    store.save(queued_job)
+                    continue
+                if not dispatched:
+                    queued_job["estimated_wait_seconds"] = est_wait
+                    store.save(queued_job)
+                    scheduler.requeue_front(item)
+                    break
+
+    async def _submit_or_queue(job, extra_catalog):
+        try:
+            resolved_spec = await _prepare_job_inputs(job, extra_catalog)
+        except Exception as exc:
+            job.update(status="failed", error=str(exc)[:1000])
+            store.save(job)
+            return job
+        async with dispatch_lock:
+            try:
+                dispatched, est_wait = await _try_dispatch_job(
+                    job, extra_catalog, resolved_spec=resolved_spec
+                )
+            except Exception as exc:
+                job.update(status="failed", error=str(exc)[:1000])
+                store.save(job)
+                return job
+            if not dispatched:
+                pos = scheduler.enqueue({"job": job, "extra_catalog": extra_catalog, "resolved_spec": resolved_spec})
+                job.update(status="queued", queue_position=pos, estimated_wait_seconds=est_wait)
+                store.save(job)
+                _emit("INFO", "task", f"Queued distributed job {job['id'][:10]} (position #{pos}, est. wait {est_wait:.1f}s)", task_id=job["id"])
+            return job
 
     @router.post("/jobs", status_code=202)
     async def submit(upload: Upload, request: Request):
@@ -880,17 +1231,11 @@ def install(app, manager, get_user_models=None, get_node_owner=None, event_cb=No
         principal = _principal(request)
         if principal and principal.role not in {"requester", "full_node", "operator"}:
             raise HTTPException(403, "Model Requester or Full Node role is required to submit inference jobs")
-        if running:
-            raise HTTPException(409, "One distributed job at a time is supported by this small-model workspace")
         extra_catalog = _user_catalog(principal)
         combined_catalog = {**CATALOG, **extra_catalog}
         try:
             spec = parse_manifest(upload.content, upload.format, extra_catalog=extra_catalog)
-            # Recheck fresh telemetry before profiling; a previously exhausted
-            # native memory sample must not prevent the next measurement.
-            preflight = {n: {**i, "profile": {k: v for k, v in i.get("profile", {}).items()
-                                            if k != "petals_capacity"}}
-                         for n, i in manager.seeder_info.items() if n in manager.active_seeders}
+            preflight = _preflight_peers(combined_catalog, spec)
             baseline_placement({**spec, **combined_catalog[spec["model_id"]]}, preflight)
         except ValueError as exc:
             print(f"[SUBMIT_ERROR] 422: {exc}", flush=True)
@@ -903,16 +1248,13 @@ def install(app, manager, get_user_models=None, get_node_owner=None, event_cb=No
             "created_at": time.time(),
         }
         store.save(job)
-        _emit("INFO", "task", f"Queued distributed job {job['id'][:10]} ({spec['model_id']})", task_id=job["id"])
-        running[job["id"]] = asyncio.create_task(run(job, extra_catalog=extra_catalog))
-        return job
+        _emit("INFO", "task", f"Accepted distributed job {job['id'][:10]} ({spec['model_id']})", task_id=job["id"])
+        return await _submit_or_queue(job, extra_catalog)
 
     async def retry_job(job_id: str):
         await reconcile_stale_sessions()
         if getattr(manager, "global_assignment_paused", False):
             raise HTTPException(409, "Task assignment is currently paused by the administrator")
-        if running:
-            raise HTTPException(409, "One distributed job at a time is supported; wait for the active job to finish before retrying")
         old = store.get(job_id)
         if old.get("status") not in {"failed", "cancelled"}:
             raise HTTPException(409, f"Only failed or cancelled distributed jobs can be retried (current state: {old.get('status')})")
@@ -933,9 +1275,7 @@ def install(app, manager, get_user_models=None, get_node_owner=None, event_cb=No
         combined_catalog = {**CATALOG, **extra_catalog}
         try:
             spec = parse_manifest(clean_spec, "json", extra_catalog=extra_catalog)
-            preflight = {n: {**i, "profile": {k: v for k, v in i.get("profile", {}).items()
-                                            if k != "petals_capacity"}}
-                         for n, i in manager.seeder_info.items() if n in manager.active_seeders}
+            preflight = _preflight_peers(combined_catalog, spec)
             baseline_placement({**spec, **combined_catalog[spec["model_id"]]}, preflight)
         except ValueError as exc:
             raise HTTPException(422, str(exc)) from exc
@@ -948,10 +1288,17 @@ def install(app, manager, get_user_models=None, get_node_owner=None, event_cb=No
             "retried_from": job_id,
         }
         store.save(new_job)
-        running[new_job["id"]] = asyncio.create_task(run(new_job, extra_catalog=extra_catalog))
-        return new_job
+        return await _submit_or_queue(new_job, extra_catalog)
 
-    app.state.distributed_controls = {"store": store, "running": running, "retry_job": retry_job}
+    app.state.distributed_controls = {
+        "store": store,
+        "running": running,
+        "retry_job": retry_job,
+        "scheduler": scheduler,
+        "pool_manager": pool_manager,
+        "failure_detector": failure_detector,
+        "recovery_policy": recovery_policy,
+    }
 
     @router.delete("/jobs/{id}")
     async def cancel(id: str, request: Request):
@@ -959,9 +1306,26 @@ def install(app, manager, get_user_models=None, get_node_owner=None, event_cb=No
         job = store.get(id)
         if not _owns_job(principal, job):
             raise HTTPException(404, "Unknown distributed job")
+        removed = scheduler.cancel_queued(id)
+        if removed is not None:
+            removed["job"].update(status="cancelled", error="Stopped by operator")
+            store.save(removed["job"])
+            _emit("WARNING", "task", f"Cancelled queued job {id[:10]}", task_id=id)
+            return {"id": id, "status": "cancelled"}
         if id in running:
             running[id].cancel()
         return {"id": id, "status": "cancelling" if id in running else job["status"]}
+
+    async def _cleanup_idle_pools():
+        sender = getattr(manager, "send_to_seeder", None)
+        for pool in pool_manager.expired_idle_pools():
+            for nid in list(pool.stages.keys()):
+                if callable(sender):
+                    try:
+                        await sender({"type": "petals_stop", "pool_id": pool.pool_id, "job_id": "pool-" + pool.pool_id}, nid)
+                    except Exception:
+                        pass
+            pool_manager.remove_pool(pool.pool_id)
 
     @app.on_event("startup")
     async def startup_reconciler():
@@ -971,6 +1335,7 @@ def install(app, manager, get_user_models=None, get_node_owner=None, event_cb=No
             while True:
                 try:
                     await reconcile_stale_sessions()
+                    await _cleanup_idle_pools()
                 except Exception:
                     pass
                 await asyncio.sleep(5)

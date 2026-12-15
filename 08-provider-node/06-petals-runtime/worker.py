@@ -44,7 +44,12 @@ def main():
     ):
         raise ValueError("Invalid announced provider addresses")
     state = {"job_id": request["job_id"], "status": "connecting", "start": stage["start"],
-             "end": stage["end"], "network_revision": 2, "bootstrap": request["bootstrap"]}
+             "end": stage["end"], "network_revision": 2, "bootstrap": request["bootstrap"],
+             "prefix": request.get("prefix")}
+    if request.get("persistent"):
+        state["persistent"] = True
+        if request.get("pool_id"):
+            state["pool_id"] = request["pool_id"]
     def save():
         state["updated_at"] = time.time()
         path = Path("/state/status.tmp")

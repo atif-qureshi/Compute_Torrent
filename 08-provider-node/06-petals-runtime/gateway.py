@@ -14,8 +14,8 @@ ROOT = Path(os.getenv("PETALS_JOB_DIR", "/jobs"))
 ROOT.mkdir(parents=True, exist_ok=True)
 TOKEN = os.environ["COMPUTETORRENT_API_TOKEN"]
 LOCK = threading.Lock()
-process = None
-active_id = None
+MAX_CONCURRENT_JOBS = max(1, int(os.getenv("PETALS_MAX_CONCURRENT_JOBS", "4")))
+processes = {}
 bootstrap = []
 dht = None
 relay_broker = None
@@ -96,7 +96,6 @@ class Handler(BaseHTTPRequestHandler):
         self.handle_request()
 
     def handle_request(self):
-        global process, active_id
         if not TOKEN or not hmac.compare_digest(self.headers.get("Authorization", ""), "Bearer " + TOKEN):
             return self.reply(401, {"detail": "Authentication required"})
         try:
@@ -128,12 +127,15 @@ class Handler(BaseHTTPRequestHandler):
                         payload["gateway_log_tail"] = tail_job_log(id)
                     return self.reply(200, payload)
                 with LOCK:
-                    if id == active_id and process and process.poll() is None:
+                    proc = processes.get(id)
+                    if proc and proc.poll() is None:
                         progress = ROOT / (id + ".progress.json")
                         payload = json.loads(progress.read_text()) if progress.exists() else {"status": "running"}
                         if isinstance(payload, dict):
                             payload["gateway_log_tail"] = tail_job_log(id)
                         return self.reply(200, payload)
+                    if proc is not None and proc.poll() is not None:
+                        processes.pop(id, None)
                 return self.reply(200, {"status": "failed", "error": "Runtime exited or restarted before producing a result; see gateway job log", "gateway_log_tail": tail_job_log(id)})
             length = int(self.headers.get("Content-Length", 0))
             if self.command != "POST" or not 0 < length <= 131072:
@@ -164,31 +166,37 @@ class Handler(BaseHTTPRequestHandler):
                     return self.reply(200, relay_call(probe_route(data.get("id"), data["peer_id"])))
                 return self.reply(400, {"detail": "Invalid route request"})
             if self.path == "/cancel":
+                target_id = data.get("id")
                 with LOCK:
-                    if active_id == data.get("id") and process and process.poll() is None:
-                        process.terminate()
+                    proc = processes.pop(target_id, None)
+                    if proc and proc.poll() is None:
+                        proc.terminate()
                         try:
-                            process.wait(timeout=10)
+                            proc.wait(timeout=10)
                         except subprocess.TimeoutExpired:
-                            process.kill()
-                            process.wait()
+                            proc.kill()
+                            proc.wait()
                 return self.reply(200, {"status": "stopped"})
             if self.path != "/jobs" or not re.fullmatch(r"[a-f0-9]{32}", data.get("id", "")):
                 return self.reply(400, {"detail": "Invalid job"})
+            job_id = data["id"]
             with LOCK:
-                if process and process.poll() is None:
-                    return self.reply(409, {"detail": "Gateway is busy"})
-                active_id = data["id"]
+                for k in [jid for jid, p in processes.items() if p.poll() is not None]:
+                    processes.pop(k, None)
+                if job_id in processes:
+                    return self.reply(409, {"detail": "Job is already running on gateway"})
+                if len(processes) >= MAX_CONCURRENT_JOBS:
+                    return self.reply(409, {"detail": "Gateway concurrency limit reached"})
                 # The inference child runs in this container. Connect it to the
                 # local DHT listener; Docker Desktop may not hairpin via the
                 # coordinator's published LAN address.
                 data["bootstrap"] = [re.sub(r"^/ip4/[^/]+/tcp/31331", "/ip4/127.0.0.1/tcp/31331", peer)
                                      for peer in bootstrap]
-                request = ROOT / (active_id + ".request.json")
+                request = ROOT / (job_id + ".request.json")
                 request.write_text(json.dumps(data))
-                (ROOT / (active_id + ".progress.json")).write_text(json.dumps({"status": "downloading_model", "progress": 0}))
-                with (ROOT / (active_id + ".log")).open("w") as log:
-                    process = subprocess.Popen([sys.executable, "/app/generate_job.py", str(request)], stdout=log, stderr=log)
+                (ROOT / (job_id + ".progress.json")).write_text(json.dumps({"status": "downloading_model", "progress": 0}))
+                with (ROOT / (job_id + ".log")).open("w") as log:
+                    processes[job_id] = subprocess.Popen([sys.executable, "/app/generate_job.py", str(request)], stdout=log, stderr=log)
             return self.reply(202, {"status": "running"})
         except Exception as exc:
             return self.reply(500, {"detail": str(exc)[:500]})
@@ -229,8 +237,11 @@ def main():
     try:
         ThreadingHTTPServer(("0.0.0.0", 8002), Handler).serve_forever()
     finally:
-        if process and process.poll() is None:
-            process.terminate()
+        with LOCK:
+            for proc in processes.values():
+                if proc.poll() is None:
+                    proc.terminate()
+            processes.clear()
         if relay_broker is not None:
             relay_call(relay_broker.close())
             relay_loop.call_soon_threadsafe(relay_loop.stop)
