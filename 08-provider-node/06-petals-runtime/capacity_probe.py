@@ -24,7 +24,16 @@ def measure(request):
     if device not in {"cpu", "cuda"}:
         raise ValueError("Unsupported capacity-probe device")
     torch.set_num_threads(max(1, int(request["cpu_limit"])))
-    config = AutoDistributedConfig.from_pretrained(spec["model_id"], revision=spec["revision"])
+    # Prefer the coordinator-resolved immutable revision, but don't let transient
+    # Hub metadata/config lookup outages masquerade as lack of provider capacity.
+    model_id = spec.get("source_identifier") or spec["model_id"]
+    try:
+        config = AutoDistributedConfig.from_pretrained(model_id, revision=spec["revision"])
+    except Exception as exc:
+        raise RuntimeError(
+            f"Could not load Petals model configuration for {model_id}@{spec['revision']}: "
+            f"{type(exc).__name__}: {exc}. Check Hugging Face connectivity, model access, and revision."
+        ) from exc
     block = get_block_size(config, "memory", dtype=torch.float32, quant_type=QuantType.NONE)
     cache = int(2 * config.hidden_size * 1024 * 4 / config.num_key_value_groups)
     rps = measure_compute_rps(config, torch.device(device), torch.float32,

@@ -17,6 +17,7 @@ export default function PrivateModels() {
   const [quantization, setQuantization] = useState('float32')
   const [description, setDescription] = useState('')
   const [file, setFile] = useState<File | null>(null)
+  const [configFile, setConfigFile] = useState<File | null>(null)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
   const [editing, setEditing] = useState<any>(null)
@@ -24,6 +25,92 @@ export default function PrivateModels() {
   const [editLayers, setEditLayers] = useState(24)
   const [editHidden, setEditHidden] = useState(1024)
   const [editDesc, setEditDesc] = useState('')
+  const [fileInfo, setFileInfo] = useState('')
+
+  async function handleFile(file: File | null) {
+    if (file && /\.json$/i.test(file.name)) {
+      setConfigFile(file)
+      setFileInfo('')
+      try {
+        const parsed = JSON.parse(await file.text())
+        const values = parsed && typeof parsed === 'object' ? (parsed.config && typeof parsed.config === 'object' ? { ...parsed, ...parsed.config } : parsed) : null
+        if (!values || Array.isArray(values)) throw new Error('Expected JSON object')
+        const pick = (...keys: string[]) => keys.map((key) => values[key]).find((value) => value !== undefined && value !== null)
+        const displayName = pick('name', 'display_name', 'model_name')
+        const identifier = pick('source_identifier', 'model_id', 'repo_id', 'repository', 'model_identifier')
+        const type = pick('model_type', 'format', 'runtime')
+        const layerCount = pick('layers', 'num_hidden_layers', 'n_layer', 'num_layers', 'block_count')
+        const width = pick('hidden_size', 'n_embd', 'd_model', 'embedding_length')
+        const quant = pick('quantization', 'dtype', 'torch_dtype')
+        const notes = pick('description', 'notes')
+        if (typeof displayName === 'string') setName(displayName)
+        if (typeof identifier === 'string') setSourceId(identifier)
+        if (typeof type === 'string' && ['gguf', 'petals_hf', 'custom'].includes(type.toLowerCase())) setModelType(type.toLowerCase() as any)
+        if (layerCount !== undefined && Number.isFinite(Number(layerCount))) setLayers(Number(layerCount))
+        if (width !== undefined && Number.isFinite(Number(width))) setHiddenSize(Number(width))
+        if (typeof quant === 'string') setQuantization(quant)
+        if (typeof notes === 'string') setDescription(notes)
+        setFileInfo('JSON fields loaded into the form. Review any fields not included in the file before saving.')
+      } catch { setFileInfo('Could not parse this JSON file. Upload a valid model JSON object.') }
+      return
+    }
+    setFile(file)
+    setFileInfo('')
+    if (!file) return
+    const base = file.name.replace(/\.[^.]+$/, '')
+    if (!name.trim()) setName(base.replace(/[_-]+/g, ' '))
+    if (!sourceId.trim()) setSourceId(file.name)
+    if (/\.gguf$/i.test(file.name)) {
+      setModelType('gguf')
+      try {
+        const bytes = new Uint8Array(await file.slice(0, Math.min(file.size, 1024 * 1024)).arrayBuffer())
+        const view = new DataView(bytes.buffer)
+        if (new TextDecoder().decode(bytes.slice(0, 4)) !== 'GGUF') throw new Error('Invalid GGUF header')
+        const version = view.getUint32(4, true)
+        let offset = 8
+        const tensors = view.getBigUint64(offset, true); offset += 8
+        const metadataCount = Number(view.getBigUint64(offset, true)); offset += 8
+        const readString = () => {
+          const length = Number(view.getBigUint64(offset, true)); offset += 8
+          const value = new TextDecoder().decode(bytes.slice(offset, offset + length)); offset += length
+          return value
+        }
+        const values: Record<string, any> = {}
+        for (let i = 0; i < metadataCount; i++) {
+          const key = readString(), type = view.getUint32(offset, true); offset += 4
+          const readValue = (t: number): any => {
+            if (t === 8) return readString()
+            if (t === 9) { const n = Number(view.getBigUint64(offset, true)); offset += 8; const itemType = view.getUint32(offset, true); offset += 4; return Array.from({length: Math.min(n, 128)}, () => readValue(itemType)) }
+            if (t === 0) { const v = view.getUint8(offset); offset += 1; return v }
+            if (t === 1) { const v = view.getInt8(offset); offset += 1; return v }
+            if (t === 2) { const v = view.getUint16(offset, true); offset += 2; return v }
+            if (t === 3) { const v = view.getInt16(offset, true); offset += 2; return v }
+            if (t === 4) { const v = view.getUint32(offset, true); offset += 4; return v }
+            if (t === 5) { const v = view.getInt32(offset, true); offset += 4; return v }
+            if (t === 6) { const v = view.getFloat32(offset, true); offset += 4; return v }
+            if (t === 7) { const v = view.getUint8(offset) !== 0; offset += 1; return v }
+            if (t === 10) { const v = Number(view.getBigUint64(offset, true)); offset += 8; return v }
+            if (t === 11) { const v = Number(view.getBigInt64(offset, true)); offset += 8; return v }
+            if (t === 12) { const v = view.getFloat64(offset, true); offset += 8; return v }
+            throw new Error('Unknown GGUF metadata type')
+          }
+          values[key] = readValue(type)
+        }
+        const arch = values['general.architecture']
+        const count = arch && values[`${arch}.block_count`]
+        const width = arch && values[`${arch}.embedding_length`]
+        if (count) setLayers(Number(count))
+        if (width) setHiddenSize(Number(width))
+        if (values['general.quantization_version']) setQuantization(`GGUF Q${values['general.quantization_version']}`)
+        setFileInfo(`Read GGUF v${version}: ${count || 'unknown'} layers, ${width || 'unknown'} hidden size, ${tensors} tensors. File size: ${(file.size / 1073741824).toFixed(2)} GB.`)
+      } catch {
+        setFileInfo('GGUF selected. Its metadata could not be fully read from the header; please review the model fields.')
+      }
+    } else if (/\.bin$/i.test(file.name)) {
+      setModelType('petals_hf')
+      setFileInfo('Binary weights selected. Choose the matching config.json below to fill the model fields automatically.')
+    }
+  }
 
   const canManage = user?.role === 'requester' || user?.role === 'full_node' || user?.role === 'operator'
 
@@ -46,6 +133,7 @@ export default function PrivateModels() {
         form.append('quantization', quantization)
         form.append('description', description.trim())
         form.append('file', file)
+        if (configFile) form.append('config_file', configFile)
         const res = await fetch('/api/models/upload', { method: 'POST', body: form })
         const body = await res.json().catch(() => ({}))
         if (!res.ok) throw new Error(body.detail || 'Upload failed')
@@ -67,6 +155,7 @@ export default function PrivateModels() {
       setSourceId('')
       setDescription('')
       setFile(null)
+      setConfigFile(null)
       await refresh()
     } catch (err: any) {
       setError(err.message || 'Could not save private model')
@@ -246,14 +335,21 @@ export default function PrivateModels() {
               </label>
 
               <label className="field">
-                Optional artifact file (.gguf / .bin / .json)
+                Model artifact (.gguf / .bin)
                 <input
                   type="file"
+                  accept=".gguf,.bin,.safetensors"
                   disabled={!canManage || busy}
-                  onChange={(e) => setFile(e.target.files?.[0] || null)}
+                  onChange={(e) => void handleFile(e.target.files?.[0] || null)}
                 />
-                <small>Files are stored in your isolated account directory and never shared with other users.</small>
+                <small>Choose a GGUF or weight file. GGUF metadata and the filename fill available fields automatically.</small>
               </label>
+              <label className="field">
+                Model config (JSON)
+                <input type="file" accept=".json,application/json" disabled={!canManage || busy} onChange={(e) => void handleFile(e.target.files?.[0] || null)} />
+                <small>Upload config.json to fill model name, type, identifier, layers, hidden size, quantization, and notes when present.</small>
+              </label>
+              {fileInfo && <div className="selection-note" role="status">{fileInfo}</div>}
 
               <div className="form-grid" style={{ gap: 12 }}>
                 <label className="field">
