@@ -600,7 +600,10 @@ def install(app, manager, get_user_models=None, get_node_owner=None, event_cb=No
                 info.pop("capacity_response", None)
                 _, device = provider_capacity(job["spec"], info)
                 ok = await manager.send_to_seeder({"type": "petals_capacity", "job_id": job["id"],
-                    "spec": {k: job["spec"][k] for k in ("model_id", "revision")}, "device": device}, node)
+                    "spec": {
+                        "model_id": job["spec"].get("source_identifier") or job["spec"]["model_id"],
+                        "revision": job["spec"]["revision"],
+                    }, "device": device}, node)
                 if not ok:
                     raise RuntimeError("Provider disconnected before native capacity measurement")
             deadline = time.monotonic() + 3600
