@@ -167,7 +167,8 @@ def provider_capacity(spec, info, *, use_native=True):
 
 def native_capacity(spec, info):
     record = info.get("profile", {}).get("petals_capacity", {})
-    if (not isinstance(record, dict) or record.get("model_id") != spec.get("model_id")
+    expected_model_id = spec.get("source_identifier") or spec.get("model_id")
+    if (not isinstance(record, dict) or record.get("model_id") != expected_model_id
             or record.get("revision") != spec.get("revision") or record.get("source") != "petals-native-v1"
             or record.get("dtype") != "float32" or record.get("quant_type") != "none"):
         return None
