@@ -124,7 +124,6 @@ services:
       - "${COMPUTETORRENT_PORTAL_BIND_IP:-0.0.0.0}:3000:3000"
     volumes:
       - ./runtime:/app/runtime:ro
-      - ./ComputeTorrent-Provider-Installer.zip:/app/ComputeTorrent-Provider-Installer.zip:ro
     networks:
       - computetorrent
     restart: unless-stopped
@@ -149,7 +148,6 @@ services:
       - "${COMPUTETORRENT_WEBSITE_BIND_IP:-0.0.0.0}:3001:3000"
     volumes:
       - ./runtime:/app/runtime:ro
-      - ./ComputeTorrent-Provider-Installer.zip:/app/ComputeTorrent-Provider-Installer.zip:ro
     networks:
       - computetorrent
     restart: unless-stopped
