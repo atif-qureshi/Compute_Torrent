@@ -1,5 +1,6 @@
 """Local Petals job control. Provider credentials remain in the existing API."""
 import asyncio
+import itertools
 import json
 import math
 import os
@@ -373,6 +374,90 @@ def baseline_placement(spec, peers):
     return plan
 
 
+def shard_aware_placement(spec, peers):
+    """Place contiguous layer groups without assigning one file to two nodes.
+
+    Hugging Face/Petals downloads whole checkpoint shard files. We therefore
+    only cut the pipeline where the index proves the files on either side are
+    disjoint. Capacity still determines which providers can host each group;
+    this may produce uneven ranges or use fewer providers than are connected.
+    """
+    from shard_metadata import layer_aligned_boundaries
+
+    manifest = spec.get("shard_manifest") or {}
+    layers = int(spec["layers"])
+    boundaries = layer_aligned_boundaries(manifest, layers)
+    if len(boundaries) < 3:
+        if int(spec.get("min_peers", 1)) == 1:
+            for node, info in peers.items():
+                capacity, device = provider_capacity(spec, info)
+                if capacity >= layers:
+                    return [{"node_id": node, "start": 0, "end": layers, "device": device,
+                             "capacity_layers": capacity, "allocation_weight": 1.0,
+                             "allocation_basis": "shard_aware_capacity"}]
+        raise ValueError(
+            "This checkpoint has no safe layer-aligned shard split; using multiple providers would download a shard more than once"
+        )
+
+    candidates = []
+    for node, info in peers.items():
+        capacity, device = provider_capacity(spec, info)
+        if capacity <= 0:
+            continue
+        measured = native_capacity(spec, info)
+        weight = (float(measured["inference_rps"]) if measured else
+                  float(provider_weight(spec, info, capacity, device)))
+        candidates.append({"node_id": node, "capacity": capacity, "device": device,
+                           "weight": max(weight, 1e-9)})
+    candidates.sort(key=lambda item: (-item["weight"], -item["capacity"], item["node_id"]))
+    candidates = candidates[:int(spec.get("max_peers", 8))]
+    min_peers = int(spec.get("min_peers", 1))
+    max_stages = min(len(candidates), len(boundaries) - 1, int(spec.get("max_peers", 8)))
+
+    # Maximize safe provider participation first, then choose the most balanced
+    # capacity-weighted contiguous partition that fits every provider.
+    for stage_count in range(max_stages, min_peers - 1, -1):
+        best = None
+        for selected in itertools.combinations(candidates, stage_count):
+            total_weight = sum(item["weight"] for item in selected)
+            states = {0: (0.0, [])}
+            for stage_idx, provider in enumerate(selected):
+                next_states = {}
+                remaining_stages = stage_count - stage_idx - 1
+                for start_idx, (cost, ranges) in states.items():
+                    last_end_idx = len(boundaries) - 1 - remaining_stages
+                    for end_idx in range(start_idx + 1, last_end_idx + 1):
+                        start, end = boundaries[start_idx], boundaries[end_idx]
+                        count = end - start
+                        if count > provider["capacity"]:
+                            continue
+                        share_error = count / layers - provider["weight"] / total_weight
+                        candidate_cost = cost + share_error * share_error
+                        previous = next_states.get(end_idx)
+                        if previous is None or candidate_cost < previous[0]:
+                            next_states[end_idx] = (candidate_cost, ranges + [(start, end, provider)])
+                states = next_states
+                if not states:
+                    break
+            result = states.get(len(boundaries) - 1)
+            if result and (best is None or result[0] < best[0]):
+                best = result
+        if best is not None:
+            plan = []
+            for start, end, provider in best[1]:
+                plan.append({
+                    "node_id": provider["node_id"], "start": start, "end": end,
+                    "device": provider["device"], "capacity_layers": provider["capacity"],
+                    "allocation_weight": round(provider["weight"], 4),
+                    "allocation_basis": "shard_aware_capacity",
+                })
+            return plan
+
+    raise ValueError(
+        f"Layer-aligned shard groups cannot fit across {min_peers} or more providers; connect providers with more per-node capacity or use a checkpoint with smaller layer-aligned shards"
+    )
+
+
 def placement(spec, peers, *, calibration=None, policy=None, diagnostics=None, target_requests=1):
     """Auto uses Sun only with valid native and activation-path measurements."""
     from sun_runtime import sun_plan, CalibrationUnavailable
@@ -381,6 +466,19 @@ def placement(spec, peers, *, calibration=None, policy=None, diagnostics=None, t
     if policy not in {'auto', 'baseline', 'sun'}:
         raise ValueError('COMPUTETORRENT_PLANNER must be auto, baseline or sun')
     note = diagnostics if diagnostics is not None else {}
+    manifest = spec.get("shard_manifest")
+    if isinstance(manifest, dict) and manifest.get("sharded"):
+        plan = shard_aware_placement(spec, peers)
+        note.update(
+            algorithm="shard_aware_capacity",
+            requested_policy=policy,
+            shard_download_deduplication=True,
+            planned_provider_count=len(plan),
+            layer_ranges=[{"node_id": stage["node_id"], "start": stage["start"], "end": stage["end"]}
+                          for stage in plan],
+            explanation="Layer cuts keep every indexed weight shard on one provider; layer ranges may be uneven.",
+        )
+        return plan
     if policy != 'baseline' and calibration is not None:
         try:
             try:

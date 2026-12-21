@@ -155,3 +155,36 @@ def stage_shard_info(manifest: Optional[Dict[str, Any]], start: int, end: int) -
         "expected_shard_sizes": exact,
         "expected_bytes": sum(exact.values()),
     }
+
+
+def layer_aligned_boundaries(manifest: Optional[Dict[str, Any]], layers: int) -> List[int]:
+    """Boundaries that keep every weight file on one provider only.
+
+    A cut is safe when no checkpoint file contains tensors from layers on both
+    sides. Petals downloads files, so splitting at any other cut makes both
+    providers fetch the same complete shard.
+    """
+    layers = int(layers)
+    if layers <= 0:
+        return [0]
+    if not isinstance(manifest, dict) or not manifest.get("sharded"):
+        return list(range(layers + 1))
+    layer_shards = manifest.get("layer_shards") or {}
+    if not isinstance(layer_shards, dict):
+        return [0, layers]
+
+    files_by_layer = [set(layer_shards.get(str(idx), ())) for idx in range(layers)]
+    # Incomplete indexes cannot prove that a cut is safe.
+    if any(not files for files in files_by_layer):
+        return [0, layers]
+    prefix: List[set[str]] = [set()]
+    for files in files_by_layer:
+        prefix.append(prefix[-1] | files)
+    suffix: List[set[str]] = [set() for _ in range(layers + 1)]
+    for idx in range(layers - 1, -1, -1):
+        suffix[idx] = suffix[idx + 1] | files_by_layer[idx]
+
+    boundaries = [0]
+    boundaries.extend(cut for cut in range(1, layers) if prefix[cut].isdisjoint(suffix[cut]))
+    boundaries.append(layers)
+    return boundaries
