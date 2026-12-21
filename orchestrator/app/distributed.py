@@ -19,6 +19,7 @@ CATALOG = {
     "bigscience/bloomz-560m": {"layers": 24, "hidden_size": 1024, "label": "BLOOMZ 560M · Recommended Q&A"},
     "TinyLlama/TinyLlama-1.1B-Chat-v1.0": {"layers": 22, "hidden_size": 2048, "label": "TinyLlama 1.1B Chat · High accuracy"},
     "openlm-research/open_llama_3b_v2": {"layers": 26, "hidden_size": 3200, "label": "OpenLLaMA 3B v2 · Llama architecture"},
+    "HuggingFaceTB/SmolLM-1.7B": {"layers": 24, "hidden_size": 2048, "label": "SmolLM 1.7B · Llama · 2 safetensors shards"},
 }
 PETALS_NETWORK_REVISION = 2
 PETALS_CAPACITY_PROTOCOL = 2
