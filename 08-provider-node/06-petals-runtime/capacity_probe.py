@@ -20,6 +20,7 @@ def measure(request):
     from petals.server.block_utils import get_block_size
     from petals.server.throughput import measure_compute_rps
     from petals.utils.convert_block import QuantType
+    from model_adapter import inspect_distributed_config
     spec, device = request["spec"], request["device"]
     if device not in {"cpu", "cuda"}:
         raise ValueError("Unsupported capacity-probe device")
@@ -31,11 +32,16 @@ def measure(request):
         config = AutoDistributedConfig.from_pretrained(model_id, revision=spec["revision"])
     except Exception as exc:
         raise RuntimeError(
-            f"Could not load Petals model configuration for {model_id}@{spec['revision']}: "
-            f"{type(exc).__name__}: {exc}. Check Hugging Face connectivity, model access, and revision."
+            f"Petals config loading failed for model '{model_id}' at revision '{spec['revision']}': "
+            f"{type(exc).__name__}: {exc}. Check model access, config.json, revision, and Petals architecture support."
         ) from exc
+    try:
+        adapter_info = inspect_distributed_config(config)
+    except ValueError as exc:
+        raise RuntimeError(f"Petals architecture preflight failed for '{model_id}': {exc}") from exc
     block = get_block_size(config, "memory", dtype=torch.float32, quant_type=QuantType.NONE)
-    cache = int(2 * config.hidden_size * 1024 * 4 / config.num_key_value_groups)
+    cache = int(2 * adapter_info["num_attention_heads"] * adapter_info["head_dim"] * 1024 * 4
+                / adapter_info["num_key_value_groups"])
     rps = measure_compute_rps(config, torch.device(device), torch.float32,
         quant_type=QuantType.NONE, tensor_parallel_devices=(torch.device(device),),
         n_tokens=1, n_steps=16, inference=True)
@@ -59,8 +65,12 @@ def measure(request):
     return dict(model_id=spec["model_id"], revision=spec["revision"], device=device,
         dtype="float32", quant_type="none", block_bytes=block, cache_bytes_per_block=cache,
         available_bytes=available, reserve_bytes=reserve,
-        capacity_layers=max(0, min(config.num_hidden_layers, int((available - reserve) // (block + cache)))),
-        inference_rps=rps, measured_at=time.time(), source="petals-native-v1")
+        capacity_layers=max(0, min(adapter_info["num_hidden_layers"], int((available - reserve) // (block + cache)))),
+        inference_rps=rps, measured_at=time.time(), source="petals-native-v1",
+        adapter_id=adapter_info["adapter_id"], model_type=adapter_info["model_type"],
+        architecture_layers=adapter_info["num_hidden_layers"], architecture_hidden_size=adapter_info["hidden_size"],
+        attention_heads=adapter_info["num_attention_heads"], kv_groups=adapter_info["num_key_value_groups"],
+        kv_heads=adapter_info["num_key_value_heads"], head_dim=adapter_info["head_dim"])
 
 
 if __name__ == "__main__":

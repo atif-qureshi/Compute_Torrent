@@ -25,6 +25,6 @@ RUN pip install --no-cache-dir --no-build-isolation 'numpy<2' \
 ENV HF_HOME=/cache/huggingface PETALS_CACHE=/cache/petals PYTHONUNBUFFERED=1 HF_HUB_DISABLE_XET=1
 
 RUN pip install --no-cache-dir websockets==13.1
-COPY gateway.py generate_job.py worker.py bootstrap_probe.py layer_server.py relay_transport.py route_selection.py capacity_probe.py ./
+COPY gateway.py generate_job.py worker.py bootstrap_probe.py layer_server.py relay_transport.py route_selection.py capacity_probe.py model_adapter.py ./
 EXPOSE 8002 31330 31331
 CMD ["python", "/app/gateway.py"]

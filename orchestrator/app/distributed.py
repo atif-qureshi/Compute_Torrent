@@ -18,8 +18,10 @@ CATALOG = {
     "bigscience/bloom-560m": {"layers": 24, "hidden_size": 1024, "label": "BLOOM 560M · Base completion"},
     "bigscience/bloomz-560m": {"layers": 24, "hidden_size": 1024, "label": "BLOOMZ 560M · Recommended Q&A"},
     "TinyLlama/TinyLlama-1.1B-Chat-v1.0": {"layers": 22, "hidden_size": 2048, "label": "TinyLlama 1.1B Chat · High accuracy"},
+    "openlm-research/open_llama_3b_v2": {"layers": 26, "hidden_size": 3200, "label": "OpenLLaMA 3B v2 · Llama architecture"},
 }
 PETALS_NETWORK_REVISION = 2
+PETALS_CAPACITY_PROTOCOL = 2
 
 
 def parse_manifest(content, format="json", extra_catalog: Optional[Dict[str, dict]] = None):
@@ -96,6 +98,7 @@ def parse_manifest(content, format="json", extra_catalog: Optional[Dict[str, dic
 
 
 def resolve_revision(spec, extra_catalog: Optional[Dict[str, dict]] = None):
+    from model_architectures import inspect_hf_config
     combined_catalog = {**CATALOG, **(extra_catalog or {})}
     model_meta = combined_catalog[spec["model_id"]]
     hf_repo = model_meta.get("source_identifier") or spec["model_id"]
@@ -105,14 +108,33 @@ def resolve_revision(spec, extra_catalog: Optional[Dict[str, dict]] = None):
             metadata = json.load(response)
     except Exception as exc:
         if model_meta.get("is_private"):
-            # Allow private user models with custom/non-HF identifiers to resolve using user-configured specs
-            return {**spec, **model_meta, "weights_bytes": model_meta.get("weights_bytes") or 0}
+            config = model_meta.get("hf_config") or model_meta.get("model_config")
+            try:
+                architecture = inspect_hf_config(config)
+            except ValueError as config_error:
+                raise RuntimeError(f"Private model architecture preflight failed: {config_error}") from exc
+            return {**spec, **model_meta, **architecture, "weights_bytes": model_meta.get("weights_bytes") or 0}
         raise RuntimeError(f"Could not resolve model revision from Hugging Face: {exc}") from exc
     sha = metadata.get("sha", "")
     if not re.fullmatch(r"[a-f0-9]{40}", sha):
         if model_meta.get("is_private"):
-            return {**spec, **model_meta, "weights_bytes": model_meta.get("weights_bytes") or 0}
+            config = model_meta.get("hf_config") or model_meta.get("model_config")
+            try:
+                architecture = inspect_hf_config(config)
+            except ValueError as config_error:
+                raise RuntimeError(f"Private model architecture preflight failed: {config_error}") from config_error
+            return {**spec, **model_meta, **architecture, "weights_bytes": model_meta.get("weights_bytes") or 0}
         raise RuntimeError("Hugging Face returned no immutable model revision")
+    config_url = f"https://huggingface.co/{hf_repo}/resolve/{sha}/config.json"
+    try:
+        with urllib.request.urlopen(config_url, timeout=30) as response:
+            hf_config = json.load(response)
+    except Exception as exc:
+        raise RuntimeError(f"Could not read model config.json for {hf_repo}@{sha}: {exc}") from exc
+    try:
+        architecture = inspect_hf_config(hf_config)
+    except ValueError as exc:
+        raise RuntimeError(f"Model architecture preflight failed for {hf_repo}@{sha}: {exc}") from exc
     siblings = metadata.get("siblings") or []
     st_sizes = [int(s["size"]) for s in siblings if isinstance(s, dict) and str(s.get("rfilename", "")).endswith(".safetensors") and isinstance(s.get("size"), int)]
     bin_sizes = [int(s["size"]) for s in siblings if isinstance(s, dict) and str(s.get("rfilename", "")).endswith(".bin") and isinstance(s.get("size"), int)]
@@ -123,7 +145,7 @@ def resolve_revision(spec, extra_catalog: Optional[Dict[str, dict]] = None):
         shard_manifest = fetch_shard_manifest(hf_repo, sha, siblings)
     except Exception:
         shard_manifest = None
-    result = {**spec, "revision": sha, **model_meta, "weights_bytes": weights_bytes}
+    result = {**spec, "revision": sha, **model_meta, **architecture, "weights_bytes": weights_bytes}
     if shard_manifest is not None:
         result["shard_manifest"] = shard_manifest
     return result
@@ -136,7 +158,8 @@ def provider_capacity(spec, info, *, use_native=True):
     if (info.get("busy") or info.get("state") in {"paused", "offline", "busy"}
             or profile.get("petals_enabled") is not True or profile.get("docker_ok") is not True
             or profile.get("petals_protocol_version") != 1
-            or profile.get("petals_network_revision") != PETALS_NETWORK_REVISION):
+            or profile.get("petals_network_revision") != PETALS_NETWORK_REVISION
+            or profile.get("petals_capacity_protocol") != PETALS_CAPACITY_PROTOCOL):
         return 0, "cpu"
     try:
         values = [float(profile.get(key, 0)) for key in
@@ -166,12 +189,9 @@ def provider_capacity(spec, info, *, use_native=True):
 
 
 def native_capacity(spec, info):
-    record = info.get("profile", {}).get("petals_capacity", {})
-    expected_model_id = spec.get("source_identifier") or spec.get("model_id")
-    if (not isinstance(record, dict) or record.get("model_id") != expected_model_id
-            or record.get("revision") != spec.get("revision") or record.get("source") != "petals-native-v1"
-            or record.get("dtype") != "float32" or record.get("quant_type") != "none"):
+    if native_capacity_error(spec, info) is not None:
         return None
+    record = info.get("profile", {}).get("petals_capacity", {})
     try:
         profile = info.get("profile", {})
         expected_device = "cuda" if profile.get("petals_cuda_ready") and float(profile.get("gpu_free_mib", 0)) >= 2048 else "cpu"
@@ -188,6 +208,63 @@ def native_capacity(spec, info):
         return record
     except (KeyError, TypeError, ValueError):
         return None
+
+
+def native_capacity_error(spec, info):
+    """Explain why a provider's native capacity record cannot be trusted."""
+    record = info.get("profile", {}).get("petals_capacity")
+    if not isinstance(record, dict):
+        return "provider has not reported a native capacity record"
+    expected_model_id = spec.get("source_identifier") or spec.get("model_id")
+    if record.get("model_id") != expected_model_id:
+        return f"model ID mismatch (expected {expected_model_id!r}, received {record.get('model_id')!r})"
+    if record.get("revision") != spec.get("revision"):
+        return f"revision mismatch (expected {spec.get('revision')!r}, received {record.get('revision')!r})"
+    if record.get("source") != "petals-native-v1":
+        return f"unsupported measurement source {record.get('source')!r}"
+    if record.get("dtype") != "float32" or record.get("quant_type") != "none":
+        return f"unsupported measured dtype/quantization ({record.get('dtype')!r}/{record.get('quant_type')!r})"
+    if spec.get("adapter_id") and record.get("adapter_id") != spec["adapter_id"]:
+        return f"architecture adapter mismatch (expected {spec['adapter_id']!r}, received {record.get('adapter_id')!r})"
+    if spec.get("model_type") and record.get("model_type") != spec["model_type"]:
+        return f"architecture type mismatch (expected {spec['model_type']!r}, received {record.get('model_type')!r})"
+    for spec_key, record_key in (("layers", "architecture_layers"), ("hidden_size", "architecture_hidden_size"),
+                                 ("num_attention_heads", "attention_heads"), ("num_key_value_heads", "kv_heads"),
+                                 ("head_dim", "head_dim")):
+        expected = spec.get(spec_key)
+        actual = record.get(record_key)
+        if expected is not None and actual != expected:
+            return f"architecture field {record_key!r} mismatch (expected {expected!r}, received {actual!r})"
+    dimension_keys = ("architecture_layers", "architecture_hidden_size", "attention_heads", "kv_groups", "kv_heads", "head_dim")
+    if any(type(record.get(key)) is not int or record[key] <= 0 for key in dimension_keys):
+        return "measurement is missing positive architecture dimensions"
+    profile = info.get("profile", {})
+    try:
+        expected_device = "cuda" if profile.get("petals_cuda_ready") and float(profile.get("gpu_free_mib", 0)) >= 2048 else "cpu"
+    except (TypeError, ValueError, OverflowError):
+        return "provider GPU memory value is invalid"
+    if record.get("device") != expected_device:
+        return f"device mismatch (expected {expected_device!r}, received {record.get('device')!r})"
+    try:
+        age = time.time() - float(record["measured_at"])
+    except (KeyError, TypeError, ValueError):
+        return "measurement timestamp is missing or invalid"
+    if not -300 <= age <= 3600:
+        return f"measurement is stale or from the future (age {age:.1f}s; maximum age 3600s)"
+    required = ("block_bytes", "cache_bytes_per_block", "available_bytes", "reserve_bytes",
+                "capacity_layers", "inference_rps")
+    for key in required:
+        try:
+            value = float(record[key])
+        except (KeyError, TypeError, ValueError):
+            return f"measurement field {key!r} is missing or not numeric"
+        if not math.isfinite(value) or value < 0:
+            return f"measurement field {key!r} is negative or non-finite"
+    if float(record["block_bytes"]) <= 0:
+        return "measured block_bytes must be positive"
+    if float(record["inference_rps"]) <= 0:
+        return "measured inference_rps must be positive"
+    return None
 
 
 def provider_weight(spec, info, cap, device):
@@ -588,7 +665,7 @@ def install(app, manager, get_user_models=None, get_node_owner=None, event_cb=No
 
     async def profile_capacity(job, peers):
         targets = [n for n, info in peers.items()
-                   if info.get("profile", {}).get("petals_capacity_protocol") == 1
+                   if info.get("profile", {}).get("petals_capacity_protocol") == PETALS_CAPACITY_PROTOCOL
                    and provider_capacity(job["spec"], info, use_native=False)[0] > 0][:32]
         if not targets:
             return
@@ -620,7 +697,8 @@ def install(app, manager, get_user_models=None, get_node_owner=None, event_cb=No
                         raise RuntimeError("Provider capacity measurement failed: " + str(response["error"])[:500])
                     record = native_capacity(job["spec"], manager.seeder_info[node])
                     if record is None:
-                        raise RuntimeError("Provider returned invalid or mismatched native capacity data")
+                        detail = native_capacity_error(job["spec"], manager.seeder_info[node])
+                        raise RuntimeError("Provider native capacity rejected: " + (detail or "unknown validation failure"))
                     manager.seeder_info[node].update(state=response.get("state", "idle"), busy=False)
                     pending.remove(node)
                 if pending:

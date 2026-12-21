@@ -15,7 +15,7 @@ from urllib.parse import urlsplit
 CPU_IMAGE = "computetorrent-petals:local"
 CUDA_IMAGE = "computetorrent-petals:cuda-local"
 NETWORK_REVISION = 2
-PROVIDER_BUILD = "2026.11.08-ui4"
+PROVIDER_BUILD = "2026.12.21-llama-capacity2"
 DIGEST_LABEL = "computetorrent.runtime.digest"
 RUNTIME_DIR = (Path(__file__).resolve().parents[1] / "06-petals-runtime" if not getattr(sys, "frozen", False)
                else Path(sys._MEIPASS) / "petals-runtime")
@@ -26,7 +26,7 @@ if not RUNTIME_DIR.is_dir() and not getattr(sys, "frozen", False):
 
 def provider_identity():
     return {"petals_network_revision": NETWORK_REVISION, "petals_provider_build": PROVIDER_BUILD,
-            "petals_relay_protocol": 1, "petals_capacity_protocol": 1}
+            "petals_relay_protocol": 1, "petals_capacity_protocol": 2}
 
 
 @lru_cache(maxsize=2)
