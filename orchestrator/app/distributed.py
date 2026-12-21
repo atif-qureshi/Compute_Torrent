@@ -733,7 +733,11 @@ def install(app, manager, get_user_models=None, get_node_owner=None, event_cb=No
                 except Exception:
                     pass
             message = {"type": "petals_start", "job_id": job["id"],
-                "spec": {"model_id": job["spec"]["model_id"], "revision": job["spec"]["revision"],
+                # Private catalog IDs (mdl-...) are coordinator aliases, not
+                # Hugging Face model IDs. The provider runtime must receive the
+                # resolved source repository to load the selected layer blocks.
+                "spec": {"model_id": job["spec"].get("source_identifier") or job["spec"]["model_id"],
+                         "revision": job["spec"]["revision"],
                          "weights_bytes": int(job["spec"].get("weights_bytes") or 0)},
                 "stage": stage_payload, "prefix": job["prefix"], "bootstrap": health["bootstrap"]}
             if job.get("persistent"):
