@@ -468,7 +468,25 @@ def placement(spec, peers, *, calibration=None, policy=None, diagnostics=None, t
     note = diagnostics if diagnostics is not None else {}
     manifest = spec.get("shard_manifest")
     if isinstance(manifest, dict) and manifest.get("sharded"):
-        plan = shard_aware_placement(spec, peers)
+        try:
+            plan = shard_aware_placement(spec, peers)
+        except ValueError as shard_error:
+            # Some valid checkpoints place tensors for distant layers in the
+            # same large safetensors file. Refusing the run would make those
+            # models unusable; fall back to the ordinary capacity planner and
+            # expose why a shard may be downloaded by more than one provider.
+            plan = baseline_placement(spec, peers)
+            note.update(
+                algorithm="baseline_shard_overlap_fallback",
+                requested_policy=policy,
+                shard_download_deduplication=False,
+                shard_deduplication_reason=str(shard_error),
+                planned_provider_count=len(plan),
+                layer_ranges=[{"node_id": stage["node_id"], "start": stage["start"], "end": stage["end"]}
+                              for stage in plan],
+                explanation="No feasible exclusive shard split; using normal capacity-aware layers. Some weight files may be downloaded on multiple providers.",
+            )
+            return plan
         note.update(
             algorithm="shard_aware_capacity",
             requested_policy=policy,
