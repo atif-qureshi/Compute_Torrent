@@ -57,14 +57,23 @@ def inspect_hf_config(config: Any) -> dict:
             f"Petals adapter '{adapter.adapter_id}' does not support architecture(s) "
             f"{', '.join(architectures)}"
         )
+    # BLOOM's Transformers config uses the original names `n_layer` and
+    # `n_head`; Llama-style configs generally use `num_hidden_layers` and
+    # `num_attention_heads`. Normalize both forms before capacity planning.
+    layers_value = config.get("num_hidden_layers")
+    if layers_value is None:
+        layers_value = config.get("n_layer")
+    heads_value = config.get("num_attention_heads")
+    if heads_value is None:
+        heads_value = config.get("n_head")
     try:
-        layers = int(config.get("num_hidden_layers"))
+        layers = int(layers_value)
         hidden_size = int(config.get("hidden_size"))
     except (TypeError, ValueError) as exc:
-        raise ValueError("Model config must define integer num_hidden_layers and hidden_size") from exc
+        raise ValueError("Model config must define integer num_hidden_layers (or n_layer) and hidden_size") from exc
     if layers <= 0 or hidden_size <= 0:
         raise ValueError("Model config layer count and hidden size must be positive")
-    num_heads = config.get("num_attention_heads")
+    num_heads = heads_value
     num_kv_heads = config.get("num_key_value_heads", num_heads)
     try:
         num_heads, num_kv_heads = int(num_heads), int(num_kv_heads)
