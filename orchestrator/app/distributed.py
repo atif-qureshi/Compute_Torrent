@@ -602,6 +602,7 @@ def install(app, manager, get_user_models=None, get_node_owner=None, event_cb=No
         base_backoff_seconds=float(os.getenv("COMPUTETORRENT_RECOVERY_BACKOFF_SECONDS", "0.5")),
     )
     dispatch_lock = asyncio.Lock()
+    queue_drain_lock = asyncio.Lock()
 
     def _emit(level, category, message, *, node_id=None, task_id=None, details=None):
         if callable(event_cb):
@@ -1352,38 +1353,40 @@ def install(app, manager, get_user_models=None, get_node_owner=None, event_cb=No
         return True, 0.0
 
     async def _drain_queue():
-        while True:
-            async with dispatch_lock:
-                item = scheduler.pop_queued()
-                if item is None:
-                    break
-                queued_job = item["job"]
-                if queued_job.get("status") == "cancelled":
-                    continue
-            # Prepare/profile outside dispatch_lock
-            try:
-                resolved_spec = item.get("resolved_spec") or await _prepare_job_inputs(queued_job, item.get("extra_catalog"))
-                item["resolved_spec"] = resolved_spec
-            except Exception as exc:
-                queued_job.update(status="failed", error=str(exc)[:1000])
-                store.save(queued_job)
-                continue
-            async with dispatch_lock:
-                if queued_job.get("status") == "cancelled":
-                    continue
+        # The completion callback and periodic reconciler can both wake this.
+        async with queue_drain_lock:
+            while True:
+                async with dispatch_lock:
+                    item = scheduler.pop_queued()
+                    if item is None:
+                        break
+                    queued_job = item["job"]
+                    if queued_job.get("status") == "cancelled":
+                        continue
+                # Prepare/profile outside dispatch_lock
                 try:
-                    dispatched, est_wait = await _try_dispatch_job(
-                        queued_job, item.get("extra_catalog"), resolved_spec=resolved_spec
-                    )
+                    resolved_spec = item.get("resolved_spec") or await _prepare_job_inputs(queued_job, item.get("extra_catalog"))
+                    item["resolved_spec"] = resolved_spec
                 except Exception as exc:
                     queued_job.update(status="failed", error=str(exc)[:1000])
                     store.save(queued_job)
                     continue
-                if not dispatched:
-                    queued_job["estimated_wait_seconds"] = est_wait
-                    store.save(queued_job)
-                    scheduler.requeue_front(item)
-                    break
+                async with dispatch_lock:
+                    if queued_job.get("status") == "cancelled":
+                        continue
+                    try:
+                        dispatched, est_wait = await _try_dispatch_job(
+                            queued_job, item.get("extra_catalog"), resolved_spec=resolved_spec
+                        )
+                    except Exception as exc:
+                        queued_job.update(status="failed", error=str(exc)[:1000])
+                        store.save(queued_job)
+                        continue
+                    if not dispatched:
+                        queued_job["estimated_wait_seconds"] = est_wait
+                        store.save(queued_job)
+                        scheduler.requeue_front(item)
+                        break
 
     async def _submit_or_queue(job, extra_catalog):
         try:
@@ -1521,6 +1524,8 @@ def install(app, manager, get_user_models=None, get_node_owner=None, event_cb=No
                 try:
                     await reconcile_stale_sessions()
                     await _cleanup_idle_pools()
+                    if scheduler.snapshot()["queued_count"]:
+                        await _drain_queue()
                 except Exception:
                     pass
                 await asyncio.sleep(5)
