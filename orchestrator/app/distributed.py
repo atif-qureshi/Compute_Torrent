@@ -1253,16 +1253,49 @@ def install(app, manager, get_user_models=None, get_node_owner=None, event_cb=No
         return {
             n: {
                 **i,
-                **({"busy": False, "state": "idle"} if has_active and i.get("state") == "busy" else {}),
+                **({"busy": False, "state": "idle"} if has_active and (i.get("busy") or i.get("state") == "busy") else {}),
                 "profile": {k: v for k, v in i.get("profile", {}).items() if k != "petals_capacity"},
             }
             for n, i in manager.seeder_info.items()
             if n in manager.active_seeders
         }
 
+    def _cluster_peers_ignoring_busy():
+        """Return active connected peers treating transiently busy ones as available."""
+        active_set = scheduler.active_nodes()
+        return {
+            n: {
+                **i,
+                **({"busy": False, "state": "idle"} if (n in active_set or i.get("busy") or i.get("state") == "busy") else {}),
+            }
+            for n, i in manager.seeder_info.items()
+            if n in manager.active_seeders and i.get("state") not in {"paused", "offline"}
+        }
+
+    def _dispatch_wait_reason(peers_available, peers_total):
+        """Build a concise human-readable reason when a job must wait in queue."""
+        busy_count = sum(
+            1 for n, i in manager.seeder_info.items()
+            if n in manager.active_seeders and (n in scheduler.active_nodes() or i.get("busy") or i.get("state") == "busy")
+        )
+        paused_count = sum(
+            1 for n, i in manager.seeder_info.items()
+            if n in manager.active_seeders and i.get("state") == "paused"
+        )
+        return (
+            f"Waiting for busy provider(s) to finish "
+            f"(available={len(peers_available)}, busy={busy_count}, paused={paused_count}, connected={peers_total})"
+        )
+
     async def _prepare_job_inputs(job, extra_catalog=None):
         """Resolve revision and profile unmeasured peers OUTSIDE dispatch_lock."""
+        if job.get("status") == "queued":
+            job.update(status="resolving")
+            job.pop("queue_position", None)
+            job.pop("estimated_wait_seconds", None)
+            store.save(job)
         resolved_spec = await asyncio.to_thread(resolve_revision, job["spec"], extra_catalog)
+        job["spec"] = resolved_spec
         peers = {n: i for n, i in manager.seeder_info.items() if n in manager.active_seeders}
         if scheduler.execution_mode == "ephemeral":
             active_set = scheduler.active_nodes()
@@ -1270,7 +1303,7 @@ def install(app, manager, get_user_models=None, get_node_owner=None, event_cb=No
                 n: i for n, i in peers.items()
                 if n not in active_set and not i.get("busy") and i.get("state") not in {"paused", "offline", "busy"}
             }
-        await profile_capacity({**job, "spec": resolved_spec}, peers)
+        await profile_capacity(job, peers)
         return resolved_spec
 
     async def _try_dispatch_job(job, extra_catalog=None, *, resolved_spec=None):
@@ -1280,11 +1313,12 @@ def install(app, manager, get_user_models=None, get_node_owner=None, event_cb=No
 
         if resolved_spec is None:
             resolved_spec = job["spec"]
-        peers = {n: i for n, i in manager.seeder_info.items() if n in manager.active_seeders}
+        all_connected = {n: i for n, i in manager.seeder_info.items() if n in manager.active_seeders}
+        peers = all_connected
         if scheduler.execution_mode == "ephemeral":
             active_set = scheduler.active_nodes()
             peers = {
-                n: i for n, i in peers.items()
+                n: i for n, i in all_connected.items()
                 if n not in active_set and not i.get("busy") and i.get("state") not in {"paused", "offline", "busy"}
             }
 
@@ -1309,8 +1343,32 @@ def install(app, manager, get_user_models=None, get_node_owner=None, event_cb=No
                 diagnostics=decision,
                 target_requests=target_r,
             )
-        except ValueError:
-            return False, 1.0
+        except ValueError as exc:
+            # Only queue when the cluster *can* satisfy the job once busy peers free up.
+            # Otherwise fail fast with the exact planner reason instead of looping forever.
+            has_busy = (
+                scheduler.execution_mode == "ephemeral"
+                and any(
+                    n in scheduler.active_nodes() or i.get("busy") or i.get("state") == "busy"
+                    for n, i in all_connected.items()
+                )
+            )
+            if has_busy:
+                try:
+                    placement(
+                        resolved_spec,
+                        _cluster_peers_ignoring_busy(),
+                        calibration=store.calibrations(),
+                        diagnostics={},
+                        target_requests=target_r,
+                    )
+                except ValueError as infeasible_exc:
+                    raise ValueError(
+                        f"{infeasible_exc} (also unschedulable right now: {exc})"
+                    ) from infeasible_exc
+                job["queue_reason"] = _dispatch_wait_reason(peers, len(all_connected))
+                return False, 1.0
+            raise ValueError(str(exc)) from exc
 
         pool_key = (resolved_spec["model_id"], resolved_spec["revision"])
         admitted, _, est_wait = scheduler.try_reserve(
@@ -1323,6 +1381,7 @@ def install(app, manager, get_user_models=None, get_node_owner=None, event_cb=No
             target_requests=target_r,
         )
         if not admitted:
+            job["queue_reason"] = "Waiting for reserved peer/KV-cache capacity to free up"
             return False, est_wait
 
         if scheduler.execution_mode == "persistent":
@@ -1349,6 +1408,7 @@ def install(app, manager, get_user_models=None, get_node_owner=None, event_cb=No
                     manager.seeder_info[st["node_id"]]["busy"] = True
         job.pop("queue_position", None)
         job.pop("estimated_wait_seconds", None)
+        job.pop("queue_reason", None)
         running[job["id"]] = asyncio.create_task(run(job, extra_catalog=extra_catalog, preplanned=(plan, decision)))
         return True, 0.0
 
@@ -1369,7 +1429,11 @@ def install(app, manager, get_user_models=None, get_node_owner=None, event_cb=No
                     item["resolved_spec"] = resolved_spec
                 except Exception as exc:
                     queued_job.update(status="failed", error=str(exc)[:1000])
+                    queued_job.pop("queue_position", None)
+                    queued_job.pop("estimated_wait_seconds", None)
+                    queued_job.pop("queue_reason", None)
                     store.save(queued_job)
+                    _emit("ERROR", "task", f"Distributed job {queued_job['id'][:10]} failed: {str(exc)[:300]}", task_id=queued_job["id"])
                     continue
                 async with dispatch_lock:
                     if queued_job.get("status") == "cancelled":
@@ -1380,9 +1444,14 @@ def install(app, manager, get_user_models=None, get_node_owner=None, event_cb=No
                         )
                     except Exception as exc:
                         queued_job.update(status="failed", error=str(exc)[:1000])
+                        queued_job.pop("queue_position", None)
+                        queued_job.pop("estimated_wait_seconds", None)
+                        queued_job.pop("queue_reason", None)
                         store.save(queued_job)
+                        _emit("ERROR", "task", f"Distributed job {queued_job['id'][:10]} failed: {str(exc)[:300]}", task_id=queued_job["id"])
                         continue
                     if not dispatched:
+                        queued_job["status"] = "queued"
                         queued_job["estimated_wait_seconds"] = est_wait
                         store.save(queued_job)
                         scheduler.requeue_front(item)
@@ -1394,6 +1463,7 @@ def install(app, manager, get_user_models=None, get_node_owner=None, event_cb=No
         except Exception as exc:
             job.update(status="failed", error=str(exc)[:1000])
             store.save(job)
+            _emit("ERROR", "task", f"Distributed job {job['id'][:10]} failed: {str(exc)[:300]}", task_id=job["id"])
             return job
         async with dispatch_lock:
             try:
@@ -1403,12 +1473,15 @@ def install(app, manager, get_user_models=None, get_node_owner=None, event_cb=No
             except Exception as exc:
                 job.update(status="failed", error=str(exc)[:1000])
                 store.save(job)
+                _emit("ERROR", "task", f"Distributed job {job['id'][:10]} failed: {str(exc)[:300]}", task_id=job["id"])
                 return job
             if not dispatched:
                 pos = scheduler.enqueue({"job": job, "extra_catalog": extra_catalog, "resolved_spec": resolved_spec})
+                reason = job.get("queue_reason") or "Waiting for eligible providers to become available"
                 job.update(status="queued", queue_position=pos, estimated_wait_seconds=est_wait)
+                job.setdefault("gateway_log_tail", []).append(f"[scheduler] Queued at position #{pos}: {reason}")
                 store.save(job)
-                _emit("INFO", "task", f"Queued distributed job {job['id'][:10]} (position #{pos}, est. wait {est_wait:.1f}s)", task_id=job["id"])
+                _emit("INFO", "task", f"Queued distributed job {job['id'][:10]} (position #{pos}, est. wait {est_wait:.1f}s): {reason}", task_id=job["id"])
             return job
 
     @router.post("/jobs", status_code=202)
