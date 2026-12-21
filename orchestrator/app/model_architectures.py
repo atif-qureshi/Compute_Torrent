@@ -35,10 +35,18 @@ def inspect_hf_config(config: Any) -> dict:
     """Validate a Hugging Face config object and return normalized metadata."""
     if not isinstance(config, dict):
         raise ValueError("Model config must be a JSON object")
-    model_type = str(config.get("model_type") or "").strip().lower()
     architectures = config.get("architectures")
     if not isinstance(architectures, list) or not architectures or not all(isinstance(x, str) for x in architectures):
         raise ValueError("Model config is missing a valid architectures list")
+    model_type = str(config.get("model_type") or "").strip().lower()
+    # A few Llama-format checkpoints omit model_type even though they declare
+    # the standard LlamaForCausalLM architecture. Infer only when exactly one
+    # registered adapter matches; never guess among multiple model families.
+    if not model_type:
+        inferred = [name for name, candidate in ADAPTERS.items()
+                    if candidate.architecture_names.intersection(architectures)]
+        if len(inferred) == 1:
+            model_type = inferred[0]
     adapter = ADAPTERS.get(model_type)
     if adapter is None:
         supported = ", ".join(sorted(ADAPTERS))
