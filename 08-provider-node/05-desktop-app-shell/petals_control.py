@@ -15,7 +15,7 @@ from urllib.parse import urlsplit
 CPU_IMAGE = "computetorrent-petals:local"
 CUDA_IMAGE = "computetorrent-petals:cuda-local"
 NETWORK_REVISION = 2
-PROVIDER_BUILD = "2026.12.22-autoupdate2"
+PROVIDER_BUILD = "2026.12.22-autoupdate3"
 DIGEST_LABEL = "computetorrent.runtime.digest"
 RUNTIME_DIR = (Path(__file__).resolve().parents[1] / "06-petals-runtime" if not getattr(sys, "frozen", False)
                else Path(sys._MEIPASS) / "petals-runtime")
@@ -196,7 +196,8 @@ class PetalsControl:
                 "--security-opt", "no-new-privileges", "-e", f"OMP_NUM_THREADS={cpu_limit}",
                 "--mount", f"type=bind,source={folder.resolve()},target=/state",
                 "-v", "computetorrent-petals-cache:/cache",
-                "-v", f"{str((RUNTIME_DIR / 'layer_server.py').resolve())}:/app/layer_server.py:ro"]
+                "-v", f"{str((RUNTIME_DIR / 'layer_server.py').resolve())}:/app/layer_server.py:ro",
+                "-v", f"{str((RUNTIME_DIR / 'relay_transport.py').resolve())}:/app/relay_transport.py:ro"]
         if device == "cuda":
             args += ["--gpus", "device=0"]
         args += ["--entrypoint", "python", image, "/app/capacity_probe.py"]
@@ -390,7 +391,8 @@ class PetalsControl:
                 "-e", f"OMP_NUM_THREADS={cpu_limit}", "-p", f"{self.host_port}:31330", "--dns", "8.8.8.8", "--dns", "1.1.1.1",
                 "--mount", f"type=bind,source={folder.resolve()},target=/state",
                 "-v", "computetorrent-petals-cache:/cache",
-                "-v", f"{str((RUNTIME_DIR / 'layer_server.py').resolve())}:/app/layer_server.py:ro"]
+                "-v", f"{str((RUNTIME_DIR / 'layer_server.py').resolve())}:/app/layer_server.py:ro",
+                "-v", f"{str((RUNTIME_DIR / 'relay_transport.py').resolve())}:/app/relay_transport.py:ro"]
         if same_host:
             args += ["--add-host", "host.docker.internal:host-gateway"]
         if stage["device"] == "cuda":

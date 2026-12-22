@@ -16,8 +16,8 @@ from urllib.parse import urlsplit
 from websockets.legacy.client import Connect
 from websockets.legacy.server import serve
 
-CHUNK = 65536
-FRAME = CHUNK + 5
+CHUNK = 16384
+FRAME = 4 * 1024 * 1024
 OPEN, DATA, FIN, RESET, READY = range(5)
 
 
@@ -36,7 +36,7 @@ def relay_url(value):
 
 class Mux:
     """Bounded TCP multiplexing with explicit half-close and backpressure."""
-    def __init__(self, ws, target, *, initiator_even, max_streams=16, byte_limit=2**30):
+    def __init__(self, ws, target, *, initiator_even, max_streams=64, byte_limit=4 * 2**30):
         self.ws, self.target = ws, target
         self.parity = 0 if initiator_even else 1
         self.next_id = 2 if initiator_even else 1
@@ -120,9 +120,11 @@ class Mux:
                     raise ValueError("Relay quota or framing violation")
                 state = self.streams.get(sid)
                 if op == OPEN:
-                    if (sid % 2 == self.parity or state is not None
-                            or len(self.streams) >= self.max_streams):
-                        raise ValueError("Invalid or excessive relay stream")
+                    if sid % 2 == self.parity or state is not None:
+                        raise ValueError("Invalid relay stream")
+                    if len(self.streams) >= self.max_streams:
+                        await self.send(RESET, sid)
+                        continue
                     self.streams[sid] = dict(ready=asyncio.Event(), writer=None, local_fin=False, remote_fin=False)
                     self.task(self.open_remote(sid))
                 elif state is None:
@@ -216,7 +218,9 @@ class Broker:
         try:
             await ws.send(b"CT_RELAY_1")
             await asyncio.wait_for(route["mux"].run(), max(0, route["deadline"] - time.monotonic()))
-        except (Exception, asyncio.CancelledError):
+        except Exception as exc:
+            print(f"[RELAY] route={key[:10]} node={route.get('node_id')} closed: {type(exc).__name__}: {exc}", flush=True)
+        except asyncio.CancelledError:
             pass
         finally:
             await self.revoke(key)

@@ -570,6 +570,7 @@ def install_local_slice_hooks(stage_dir, layer_files):
 
 def serve(request):
     import hivemind
+    import torch
     try:
         _orig_dht_init = hivemind.DHT.__init__
 
@@ -582,10 +583,56 @@ def serve(request):
         pass
 
     from hivemind.proto.runtime_pb2 import CompressionType
+    from petals.server import server as petals_server_mod
     from petals.server.server import Server
     from petals.utils.convert_block import QuantType
 
     spec, stage = request["spec"], request["stage"]
+    is_wss = request.get("transport") == "wss"
+
+    # Keep at least one CPU core responsive for p2pd, DHT announcements, and WSS
+    # relay heartbeats during heavy float32 CPU forward passes.
+    if stage.get("device") == "cpu":
+        try:
+            avail_cpus = int(os.getenv("OMP_NUM_THREADS") or (os.cpu_count() or 2))
+            torch.set_num_threads(max(1, min(4, avail_cpus - 1 if avail_cpus > 1 else 1)))
+        except Exception:
+            pass
+
+    # Make ModuleAnnouncerThread resilient:
+    # 1) Over WSS relay, providers never talk directly to each other's EC2-only
+    #    127.0.0.1 relay ports, so skip _ping_next_servers() to avoid hangs.
+    # 2) Never let a transient DHT/relay error kill the announcer thread permanently.
+    try:
+        _announcer_cls = petals_server_mod.ModuleAnnouncerThread
+        if is_wss and not getattr(_announcer_cls, "_ct_wss_ping_patched", False):
+            def _skip_ping_next_servers(self):
+                return {}
+            _announcer_cls._ping_next_servers = _skip_ping_next_servers
+            _announcer_cls._ct_wss_ping_patched = True
+
+        if not getattr(_announcer_cls, "_ct_resilient_run_patched", False):
+            _orig_announcer_run = _announcer_cls.run
+
+            def _resilient_announcer_run(self):
+                while True:
+                    try:
+                        _orig_announcer_run(self)
+                        return
+                    except Exception as exc:
+                        _slice_log(
+                            f"DHT announcer recovered from transient error ({type(exc).__name__}: {exc}); retrying in 5s"
+                        )
+                        if self.server_info.state == petals_server_mod.ServerState.OFFLINE:
+                            return
+                        self.trigger.wait(5)
+                        self.trigger.clear()
+
+            _announcer_cls.run = _resilient_announcer_run
+            _announcer_cls._ct_resilient_run_patched = True
+    except Exception:
+        pass
+
     model_source = spec["model_id"]
     model_revision = spec["revision"]
 
@@ -638,14 +685,15 @@ def serve(request):
             torch_dtype="float32", quant_type=QuantType.NONE, compression=CompressionType.NONE,
             host_maddrs=["/ip4/0.0.0.0/tcp/31330"], announce_maddrs=request["advertise_maddrs"],
             # WSS mapped workers are DHT clients; direct LAN servers remain full peers.
-            reachable_via_relay=request.get("transport") == "wss", use_relay=True, use_auto_relay=True,
+            reachable_via_relay=is_wss, use_relay=True, use_auto_relay=True,
             skip_reachability_check=True,
             auto_nat=True, nat_port_map=False, startup_timeout=45,
             inference_max_length=int(request.get("inference_max_length") or 512),
             attn_cache_tokens=int(request.get("attn_cache_tokens") or 1024),
             num_handlers=int(request.get("num_handlers") or 2),
             max_disk_space=8 * 1024**3, throughput="auto", balance_quality=0,
-            update_period=10,
+            update_period=20, expiration=300,
+            request_timeout=300, step_timeout=300,
         )
         emit(status="loading", peer_id=str(server.dht.peer_id))
 

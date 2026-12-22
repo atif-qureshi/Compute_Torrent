@@ -1139,7 +1139,7 @@ def install(app, manager, get_user_models=None, get_node_owner=None, event_cb=No
                     if not lease:
                         raise RuntimeError("Provider reported an unassigned relay route")
                     proof = await asyncio.to_thread(gateway, "/routes/probe",
-                        {"id": lease["id"], "peer_id": stage["peer_id"]}, 40)
+                        {"id": lease["id"], "peer_id": stage["peer_id"]}, 95)
                     if proof.get("status") != "verified" or proof.get("peer_id") != stage["peer_id"]:
                         raise RuntimeError("Gateway could not verify the relayed worker identity")
             while True:

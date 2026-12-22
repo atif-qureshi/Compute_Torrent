@@ -24,10 +24,10 @@ relay_broker = None
 relay_loop = None
 
 
-def relay_call(coroutine):
+def relay_call(coroutine, timeout=90):
     if relay_loop is None:
         raise RuntimeError("Petals relay is not configured")
-    return asyncio.run_coroutine_threadsafe(coroutine, relay_loop).result(timeout=30)
+    return asyncio.run_coroutine_threadsafe(coroutine, relay_loop).result(timeout=timeout)
 
 
 def start_relay(endpoint=None):
@@ -68,7 +68,9 @@ async def probe_route(route_id, peer_id):
         raise ValueError("Provider relay is not connected")
     port = route["listener"].sockets[0].getsockname()[1]
     last_exc = None
-    for attempt in range(2):
+    for attempt in range(4):
+        if route["mux"] is None or route["mux"].closed:
+            raise ValueError("Provider relay disconnected during probe")
         peer = None
         try:
             peer = await P2P.create(
@@ -81,12 +83,17 @@ async def probe_route(route_id, peer_id):
             return {"status": "verified", "peer_id": peer_id, "route": "wss"}
         except Exception as exc:
             last_exc = exc
-            if attempt == 0:
-                await asyncio.sleep(1.0)
+            print(
+                f"[PROBE] attempt {attempt + 1}/4 failed for node={route.get('node_id')} "
+                f"port={port} peer={peer_id}: {exc}",
+                flush=True,
+            )
+            if attempt < 3:
+                await asyncio.sleep(2.0)
         finally:
             if peer is not None:
                 await peer.shutdown()
-    raise last_exc
+    raise RuntimeError(f"{last_exc} (node={route.get('node_id')}, port={port})")
 
 
 
@@ -197,7 +204,14 @@ class Handler(BaseHTTPRequestHandler):
                 for k in [jid for jid, p in processes.items() if p.poll() is not None]:
                     processes.pop(k, None)
                 if job_id in processes:
-                    return self.reply(409, {"detail": "Job is already running on gateway"})
+                    old_proc = processes[job_id]
+                    if old_proc.poll() is not None or (ROOT / (job_id + ".result.json")).exists():
+                        if old_proc.poll() is None:
+                            old_proc.terminate()
+                        processes.pop(job_id, None)
+                    else:
+                        return self.reply(409, {"detail": "Job is already running on gateway"})
+                (ROOT / (job_id + ".result.json")).unlink(missing_ok=True)
                 if len(processes) >= MAX_CONCURRENT_JOBS:
                     return self.reply(409, {"detail": "Gateway concurrency limit reached"})
                 # The inference child runs in this container. Connect it to the
@@ -208,7 +222,9 @@ class Handler(BaseHTTPRequestHandler):
                 request = ROOT / (job_id + ".request.json")
                 request.write_text(json.dumps(data))
                 (ROOT / (job_id + ".progress.json")).write_text(json.dumps({"status": "downloading_model", "progress": 0}))
-                with (ROOT / (job_id + ".log")).open("w") as log:
+                with (ROOT / (job_id + ".log")).open("a") as log:
+                    log.write(f"\n=== Gateway attempt started at {time.strftime('%Y-%m-%d %H:%M:%S')} ===\n")
+                    log.flush()
                     processes[job_id] = subprocess.Popen([sys.executable, "/app/generate_job.py", str(request)], stdout=log, stderr=log)
             return self.reply(202, {"status": "running"})
         except Exception as exc:

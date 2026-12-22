@@ -372,8 +372,12 @@ def _execute(job, progress, managers):
             dht_prefix=job["prefix"],
             torch_dtype=torch.float32,
             allowed_servers=job.get("allowed_servers") or [s["peer_id"] for s in job["plan"]],
-            max_retries=2,
-            request_timeout=60,
+            max_retries=4,
+            connect_timeout=30,
+            ping_timeout=10,
+            ban_timeout=5,
+            request_timeout=300,
+            use_server_to_server=False,
             show_route=True,
             trust_remote_code=False,
         )
@@ -400,17 +404,27 @@ def _execute(job, progress, managers):
     managers.append(remote.sequence_manager)
     stages = [remote[s["start"]:s["end"]] for s in job["plan"]]
     managers.extend(stage.sequence_manager for stage in stages)
-    deadline = time.monotonic() + 600
+    deadline = time.monotonic() + 180
+    last_connect_err = None
+    attempt_idx = 0
     while True:
         try:
             for layer_stage in stages:
                 layer_stage.sequence_manager.make_sequence(mode="min_latency")
             break
-        except Exception:
+        except Exception as exc:
+            attempt_idx += 1
+            last_connect_err = f"{type(exc).__name__}: {exc}"
+            elapsed = round(time.perf_counter() - started, 1)
+            if attempt_idx == 1 or attempt_idx % 4 == 0:
+                print(f"[connecting_layers] attempt={attempt_idx} elapsed={elapsed}s: {last_connect_err}", flush=True)
             if time.monotonic() > deadline:
-                raise RuntimeError("No complete Petals route after 10 minutes; model layers are unavailable")
+                raise RuntimeError(
+                    f"No complete Petals route after 3 minutes; model layers are unavailable ({last_connect_err[:300]})"
+                )
             _emit(progress, "connecting_layers", {
-                "elapsed_seconds": round(time.perf_counter() - started, 1),
+                "elapsed_seconds": elapsed,
+                "last_error": last_connect_err[:300],
             })
             time.sleep(5)
             for layer_stage in stages:
@@ -469,11 +483,18 @@ def _execute(job, progress, managers):
                     hidden = model.get_input_embeddings()(tokens)
                 step_rpc_sum = 0.0
                 for index, layer_stage in enumerate(stages):
+                    assignment = job['plan'][index]
                     rpc_started = time.perf_counter()
                     hidden = layer_stage(hidden)
                     rpc_elapsed = time.perf_counter() - rpc_started
+                    if step == 0 or step == 1 or (step + 1) % 8 == 0:
+                        phase_lbl = 'prefill' if step == 0 else f'decode step {step}'
+                        print(
+                            f"[stage {index}] {assignment['node_id']} layers {assignment['start']}-{assignment['end'] - 1} "
+                            f"{phase_lbl} ({int(tokens.shape[1])} tok) in {rpc_elapsed:.2f}s",
+                            flush=True,
+                        )
                     step_rpc_sum += rpc_elapsed
-                    assignment = job['plan'][index]
                     rpc_timings.append(dict(
                         node_id=assignment['node_id'],
                         phase='prefill' if step == 0 else 'decode',
