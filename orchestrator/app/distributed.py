@@ -1528,6 +1528,7 @@ def install(app, manager, get_user_models=None, get_node_owner=None, event_cb=No
                 calibration=store.calibrations(),
                 diagnostics=decision,
                 target_requests=target_r,
+                past_jobs=store.all(),
             )
         except ValueError as exc:
             # Only queue when the cluster *can* satisfy the job once busy peers free up.
@@ -1547,6 +1548,7 @@ def install(app, manager, get_user_models=None, get_node_owner=None, event_cb=No
                         calibration=store.calibrations(),
                         diagnostics={},
                         target_requests=target_r,
+                        past_jobs=store.all(),
                     )
                 except ValueError as infeasible_exc:
                     raise ValueError(
