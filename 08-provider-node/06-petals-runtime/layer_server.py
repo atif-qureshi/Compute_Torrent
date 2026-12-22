@@ -528,16 +528,31 @@ def install_local_slice_hooks(stage_dir, layer_files):
                 if _matches_stage(model_name):
                     from safetensors.torch import load_file
 
-                    block_match = re.search(r"(\d+)\.?$", str(block_prefix))
+                    prefix = str(block_prefix)
+
+                    def _strip_prefix(raw_dict):
+                        # Petals load_pretrained_block expects keys relative to block_prefix
+                        # (e.g. "self_attn.q_proj.weight", not "model.layers.18.self_attn.q_proj.weight").
+                        stripped = {
+                            (k[len(prefix):] if k.startswith(prefix) else k): v
+                            for k, v in raw_dict.items()
+                            if k.startswith(prefix)
+                        }
+                        if stripped:
+                            return stripped
+                        # Fallback: strip any leading "<prefix>.<layer_idx>." pattern if config prefix differs
+                        layer_re = re.compile(r"^(?:[^.]+\.)*?(?:layers|h|block|blocks)\.\d+\.")
+                        return {layer_re.sub("", k, count=1): v for k, v in raw_dict.items()}
+
+                    block_match = re.search(r"(\d+)\.?$", prefix)
                     if block_match:
                         layer_file = stage_dir / f"layer-{int(block_match.group(1)):05d}.safetensors"
                         if layer_file.is_file():
-                            return load_file(str(layer_file), device="cpu")
+                            return _strip_prefix(load_file(str(layer_file), device="cpu"))
                     index_path = stage_dir / "model.safetensors.index.json"
                     if index_path.is_file():
                         idx = json.loads(index_path.read_text(encoding="utf-8"))
                         wmap = idx.get("weight_map") or {}
-                        prefix = str(block_prefix)
                         files = sorted({fname for key, fname in wmap.items() if key.startswith(prefix)})
                         if files:
                             merged = {}
@@ -545,7 +560,7 @@ def install_local_slice_hooks(stage_dir, layer_files):
                                 part = load_file(str(stage_dir / fname), device="cpu")
                                 for k, v in part.items():
                                     if k.startswith(prefix):
-                                        merged[k] = v
+                                        merged[k[len(prefix):]] = v
                             if merged:
                                 return merged
                 return orig_load(model_name, block_prefix, *args, **kwargs)

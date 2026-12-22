@@ -8,6 +8,7 @@ import os
 import re
 import sqlite3
 import time
+import urllib.error
 import urllib.request
 import uuid
 from pathlib import Path
@@ -357,20 +358,24 @@ def baseline_placement(spec, peers):
         c = min(eligible, key=lambda c: (c["count"] / c["weight"], -c["capacity"]))
         c["count"] += 1
     
-    # 3. Create contiguous pipeline stages [start, end)
+    # 3. Create contiguous pipeline stages [start, end) in a stable deterministic
+    # order: place the highest-share provider first, then order remaining
+    # providers by node_id so similar-speed peers never swap layer ranges between
+    # runs and invalidate their local per-layer safetensors cache.
+    active_candidates = [item for item in candidates if item["count"] > 0]
+    max_count = max((item["count"] for item in active_candidates), default=0)
     plan, start = [], 0
-    for c in candidates:
-        if c["count"] > 0:
-            plan.append({
-                "node_id": c["node_id"],
-                "start": start,
-                "end": start + c["count"],
-                "device": c["device"],
-                "capacity_layers": c["capacity"],
-                "allocation_weight": round(c["weight"], 4),
-                "allocation_basis": "native_inference_rps" if candidates and all(measured.values()) else "estimated_memory_capacity"
-            })
-            start += c["count"]
+    for c in sorted(active_candidates, key=lambda x: (0 if x["count"] == max_count else 1, x["node_id"])):
+        plan.append({
+            "node_id": c["node_id"],
+            "start": start,
+            "end": start + c["count"],
+            "device": c["device"],
+            "capacity_layers": c["capacity"],
+            "allocation_weight": round(c["weight"], 4),
+            "allocation_basis": "native_inference_rps" if candidates and all(measured.values()) else "estimated_memory_capacity"
+        })
+        start += c["count"]
 
     return plan
 
@@ -662,8 +667,18 @@ def install(app, manager, get_user_models=None, get_node_owner=None, event_cb=No
         url = os.getenv("COMPUTETORRENT_PETALS_URL", "http://127.0.0.1:8002").rstrip("/") + path
         req = urllib.request.Request(url, data=json.dumps(body).encode() if body is not None else None,
             headers={"Authorization": "Bearer " + os.getenv("COMPUTETORRENT_API_TOKEN", ""), "Content-Type": "application/json"})
-        with urllib.request.urlopen(req, timeout=timeout) as response:
-            return json.load(response)
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as response:
+                return json.load(response)
+        except urllib.error.HTTPError as exc:
+            detail = ""
+            try:
+                raw = exc.read(2048).decode("utf-8", errors="replace").strip()
+                parsed = json.loads(raw) if raw.startswith("{") else None
+                detail = parsed.get("detail", raw) if isinstance(parsed, dict) else raw
+            except Exception:
+                detail = str(exc)
+            raise RuntimeError(f"Petals gateway {path} failed (HTTP {exc.code}): {detail or exc.reason}") from exc
 
     @router.get("/catalog")
     async def catalog(request: Request):
@@ -783,10 +798,17 @@ def install(app, manager, get_user_models=None, get_node_owner=None, event_cb=No
         return found
 
     async def profile_capacity(job, peers):
-        targets = [n for n, info in peers.items()
-                   if info.get("profile", {}).get("petals_capacity_protocol") == PETALS_CAPACITY_PROTOCOL
-                   and provider_capacity(job["spec"], info, use_native=False)[0] > 0][:32]
+        eligible = [n for n, info in peers.items()
+                    if info.get("profile", {}).get("petals_capacity_protocol") == PETALS_CAPACITY_PROTOCOL
+                    and provider_capacity(job["spec"], info, use_native=False)[0] > 0][:32]
+        if not eligible:
+            return
+        # Reuse fresh valid native capacity records (< 1 hour old for the exact
+        # same model, revision, and device) instead of re-benchmarking every run.
+        targets = [n for n in eligible if native_capacity(job["spec"], peers[n]) is None]
         if not targets:
+            job["capacity_measurements"] = {n: native_capacity(job["spec"], manager.seeder_info[n]) for n in eligible}
+            store.save(job)
             return
         job.update(status="profiling_capacity")
         store.save(job)
@@ -824,7 +846,7 @@ def install(app, manager, get_user_models=None, get_node_owner=None, event_cb=No
                     await asyncio.sleep(1)
             if pending:
                 raise RuntimeError("Native capacity probe timed out; check provider runtime/config download")
-            job["capacity_measurements"] = {n: native_capacity(job["spec"], manager.seeder_info[n]) for n in targets}
+            job["capacity_measurements"] = {n: native_capacity(job["spec"], manager.seeder_info[n]) for n in eligible}
             store.save(job)
         finally:
             for node in targets:
@@ -1117,7 +1139,7 @@ def install(app, manager, get_user_models=None, get_node_owner=None, event_cb=No
                     if not lease:
                         raise RuntimeError("Provider reported an unassigned relay route")
                     proof = await asyncio.to_thread(gateway, "/routes/probe",
-                        {"id": lease["id"], "peer_id": stage["peer_id"]})
+                        {"id": lease["id"], "peer_id": stage["peer_id"]}, 40)
                     if proof.get("status") != "verified" or proof.get("peer_id") != stage["peer_id"]:
                         raise RuntimeError("Gateway could not verify the relayed worker identity")
             while True:

@@ -8,6 +8,7 @@ import re
 import subprocess
 import sys
 import threading
+import traceback
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -66,15 +67,26 @@ async def probe_route(route_id, peer_id):
     if not route or route["mux"] is None:
         raise ValueError("Provider relay is not connected")
     port = route["listener"].sockets[0].getsockname()[1]
-    peer = await P2P.create(initial_peers=[f"/ip4/127.0.0.1/tcp/{port}/p2p/{peer_id}"],
-                            no_listen=True, use_relay=False, use_auto_relay=False,
-                            auto_nat=False, nat_port_map=False, startup_timeout=15)
-    try:
-        if not any(str(p.peer_id) == peer_id for p in await peer.list_peers()):
-            raise ValueError("Worker runtime identity mismatch")
-        return {"status": "verified", "peer_id": peer_id, "route": "wss"}
-    finally:
-        await peer.shutdown()
+    last_exc = None
+    for attempt in range(2):
+        peer = None
+        try:
+            peer = await P2P.create(
+                initial_peers=[f"/ip4/127.0.0.1/tcp/{port}/p2p/{peer_id}"],
+                no_listen=True, dht_mode="client", use_relay=False, use_auto_relay=False,
+                auto_nat=False, nat_port_map=False, startup_timeout=20,
+            )
+            if not any(str(p.peer_id) == peer_id for p in await peer.list_peers()):
+                raise ValueError("Worker runtime identity mismatch")
+            return {"status": "verified", "peer_id": peer_id, "route": "wss"}
+        except Exception as exc:
+            last_exc = exc
+            if attempt == 0:
+                await asyncio.sleep(1.0)
+        finally:
+            if peer is not None:
+                await peer.shutdown()
+    raise last_exc
 
 
 
@@ -200,7 +212,9 @@ class Handler(BaseHTTPRequestHandler):
                     processes[job_id] = subprocess.Popen([sys.executable, "/app/generate_job.py", str(request)], stdout=log, stderr=log)
             return self.reply(202, {"status": "running"})
         except Exception as exc:
-            return self.reply(500, {"detail": str(exc)[:500]})
+            print(f"[ERROR] Gateway {self.command} {self.path} failed: {type(exc).__name__}: {exc}", flush=True)
+            traceback.print_exc()
+            return self.reply(500, {"detail": f"{type(exc).__name__}: {exc}"[:500]})
 
 
 def main():

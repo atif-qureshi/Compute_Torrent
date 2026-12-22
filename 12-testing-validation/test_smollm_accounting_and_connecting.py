@@ -238,6 +238,49 @@ class SmolLMAccountingAndConnectingTests(unittest.TestCase):
             self.assertIn("assigned layers", text)
             self.assertIn("whole shards", text)
 
+    def test_local_slice_hook_strips_block_prefix_for_petals_state_dict(self):
+        """Regression test for AssertionError: self_attn.q_proj.weight not in state dict."""
+        import sys
+        import types
+
+        layer_server = _load("layer_server", "08-provider-node/06-petals-runtime/layer_server.py")
+
+        fake_fp = types.ModuleType("petals.server.from_pretrained")
+        fake_fp._load_state_dict_from_repo = lambda *a, **kw: {"fallback": True}
+        fake_petals_server = types.ModuleType("petals.server")
+        fake_petals_server.from_pretrained = fake_fp
+        fake_petals = types.ModuleType("petals")
+        fake_petals.server = fake_petals_server
+
+        fake_st_torch = types.ModuleType("safetensors.torch")
+        fake_st_torch.load_file = lambda path, device="cpu": {
+            "model.layers.18.self_attn.q_proj.weight": "q_tensor",
+            "model.layers.18.mlp.gate_proj.weight": "gate_tensor",
+        }
+        fake_st = types.ModuleType("safetensors")
+        fake_st.torch = fake_st_torch
+
+        with tempfile.TemporaryDirectory() as tmp:
+            stage_dir = Path(tmp) / "stage-18-24"
+            stage_dir.mkdir(parents=True)
+            (stage_dir / "layer-00018.safetensors").write_bytes(b"stub")
+            with patch.dict(
+                sys.modules,
+                {
+                    "petals": fake_petals,
+                    "petals.server": fake_petals_server,
+                    "petals.server.from_pretrained": fake_fp,
+                    "safetensors": fake_st,
+                    "safetensors.torch": fake_st_torch,
+                },
+            ):
+                layer_server.install_local_slice_hooks(stage_dir, ["layer-00018.safetensors"])
+                state = fake_fp._load_state_dict_from_repo(str(stage_dir), "model.layers.18.")
+                self.assertIn("self_attn.q_proj.weight", state)
+                self.assertIn("mlp.gate_proj.weight", state)
+                self.assertNotIn("model.layers.18.self_attn.q_proj.weight", state)
+                self.assertEqual(state["self_attn.q_proj.weight"], "q_tensor")
+
 
 if __name__ == "__main__":
     unittest.main()
