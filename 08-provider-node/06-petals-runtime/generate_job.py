@@ -3,6 +3,8 @@ import contextlib
 import json
 import math
 import os
+import re
+import struct
 import sys
 import threading
 import time
@@ -146,6 +148,148 @@ def execute(job, progress):
                 pass
 
 
+def prefetch_client_non_layer_weights(
+    model_id: str,
+    revision: str,
+    *,
+    cache_root: str = "/cache/ct-client",
+    on_progress=None,
+):
+    """Download ONLY non-layer tensors (embeddings, norms, lm_head) via HTTP Range.
+
+    Avoids pulling multi-gigabyte Transformer layer shards onto the coordinator/gateway
+    just to instantiate AutoDistributedModelForCausalLM. Returns (client_dir, total_bytes)
+    on success, or None to fall back cleanly to upstream HF/Petals downloading.
+    """
+    if os.getenv("COMPUTETORRENT_CLIENT_RANGE_PREFETCH", "1").strip().lower() in {"0", "false", "no"}:
+        return None
+    if not model_id or not isinstance(model_id, str) or Path(model_id).is_dir():
+        return None
+
+    from layer_server import (
+        _build_local_layer_header,
+        _cached_safetensors_valid,
+        _extract_layer_index,
+        _fetch_bytes,
+        _hf_file_url,
+        _read_safetensors_header,
+        _stream_range_into_file,
+    )
+
+    rev = revision or "main"
+    config_raw = _fetch_bytes(_hf_file_url(model_id, rev, "config.json"), allow_404=True)
+    if not config_raw:
+        return None
+    json.loads(config_raw.decode("utf-8"))
+
+    index_raw = _fetch_bytes(_hf_file_url(model_id, rev, "model.safetensors.index.json"), allow_404=True)
+    weight_map = None
+    if index_raw:
+        index_data = json.loads(index_raw.decode("utf-8"))
+        if isinstance(index_data, dict) and isinstance(index_data.get("weight_map"), dict):
+            weight_map = index_data["weight_map"]
+    else:
+        single_url = _hf_file_url(model_id, rev, "model.safetensors")
+        try:
+            _, single_header = _read_safetensors_header(single_url)
+            weight_map = {k: "model.safetensors" for k in single_header if k != "__metadata__"}
+        except Exception:
+            return None
+
+    if not weight_map:
+        return None
+
+    non_layer_tensors = []
+    needed_shards = set()
+    for tensor_name, shard_name in sorted(weight_map.items()):
+        if _extract_layer_index(tensor_name) is None and isinstance(shard_name, str) and shard_name.endswith(".safetensors"):
+            non_layer_tensors.append((tensor_name, shard_name))
+            needed_shards.add(shard_name)
+
+    if not non_layer_tensors:
+        return None
+
+    shard_urls = {}
+    shard_headers = {}
+    for shard_name in sorted(needed_shards):
+        url = _hf_file_url(model_id, rev, shard_name)
+        shard_urls[shard_name] = url
+        shard_headers[shard_name] = _read_safetensors_header(url)
+
+    specs = []
+    for tensor_name, shard_name in non_layer_tensors:
+        data_start, header = shard_headers[shard_name]
+        meta = header.get(tensor_name)
+        if not isinstance(meta, dict):
+            raise RuntimeError(f"Non-layer tensor {tensor_name!r} missing from {shard_name}")
+        offsets = meta.get("data_offsets")
+        if (
+            not isinstance(offsets, list)
+            or len(offsets) != 2
+            or not (isinstance(offsets[0], int) and isinstance(offsets[1], int))
+            or not (0 <= offsets[0] <= offsets[1])
+        ):
+            raise RuntimeError(f"Invalid data_offsets for non-layer tensor {tensor_name!r}")
+        specs.append((tensor_name, shard_name, data_start, meta["dtype"], meta["shape"], offsets[0], offsets[1]))
+
+    header_bytes, total_data_bytes, coalesced = _build_local_layer_header(specs)
+    expected_file_bytes = 8 + len(header_bytes) + total_data_bytes
+
+    repo_slug = re.sub(r"[^A-Za-z0-9._-]+", "--", model_id)
+    rev_slug = re.sub(r"[^A-Za-z0-9._-]+", "-", rev)
+    client_dir = Path(cache_root) / f"{repo_slug}--{rev_slug}"
+    client_dir.mkdir(parents=True, exist_ok=True)
+    final_path = client_dir / "model.safetensors"
+
+    if not _cached_safetensors_valid(final_path, expected_file_bytes):
+        downloaded = 0
+        last_ts = time.perf_counter()
+        last_b = 0
+
+        def _on_bytes(delta):
+            nonlocal downloaded, last_ts, last_b
+            downloaded = max(0, downloaded + delta)
+            if callable(on_progress):
+                now = time.perf_counter()
+                dt = now - last_ts
+                if dt >= 0.4 or downloaded >= total_data_bytes:
+                    spd = max(0, int((downloaded - last_b) / max(dt, 0.001)))
+                    last_ts, last_b = now, downloaded
+                    on_progress(downloaded, total_data_bytes, spd)
+
+        if callable(on_progress):
+            on_progress(0, total_data_bytes, 0)
+        tmp_path = client_dir / f".model.safetensors.{os.getpid()}.tmp"
+        try:
+            with tmp_path.open("wb") as out_fp:
+                out_fp.write(struct.pack("<Q", len(header_bytes)))
+                out_fp.write(header_bytes)
+                for shard_name, r0, r1 in coalesced:
+                    _stream_range_into_file(shard_urls[shard_name], r0, r1, out_fp, _on_bytes)
+            if tmp_path.stat().st_size != expected_file_bytes:
+                raise RuntimeError(f"Client non-layer safetensors size mismatch: {tmp_path.stat().st_size} != {expected_file_bytes}")
+            os.replace(tmp_path, final_path)
+        except Exception:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise
+    elif callable(on_progress):
+        on_progress(total_data_bytes, total_data_bytes, 0)
+
+    (client_dir / "config.json").write_bytes(config_raw)
+    gen_cfg = _fetch_bytes(_hf_file_url(model_id, rev, "generation_config.json"), allow_404=True)
+    if gen_cfg:
+        (client_dir / "generation_config.json").write_bytes(gen_cfg)
+    print(
+        f"[ct-client-slice] Ready non-layer weights for {model_id}@{rev[:12]}: "
+        f"{total_data_bytes / (1024**2):.1f} MiB ({len(specs)} tensors) at {client_dir}",
+        flush=True,
+    )
+    return client_dir, total_data_bytes
+
+
 def _execute(job, progress, managers):
     started = time.perf_counter()
     import torch
@@ -157,7 +301,37 @@ def _execute(job, progress, managers):
     weights_bytes = int(spec.get("weights_bytes") or 0)
     torch.set_num_threads(2)
 
+    client_source = spec["model_id"]
+    client_revision = revision
+    client_total_bytes = weights_bytes
+    used_client_slice = False
+
+    def _emit_client_slice_progress(dl_bytes, tot_bytes, speed_bps):
+        pct = min(99, max(0, int((dl_bytes * 100) / tot_bytes))) if tot_bytes > 0 and dl_bytes < tot_bytes else (100 if tot_bytes > 0 else None)
+        _emit(progress, "downloading_model", {
+            "downloaded_bytes": dl_bytes,
+            "total_bytes": tot_bytes or None,
+            "percent": pct,
+            "speed_bps": speed_bps,
+            "elapsed_seconds": round(time.perf_counter() - started, 1),
+        })
+
+    try:
+        prefetched = prefetch_client_non_layer_weights(
+            spec["model_id"],
+            revision or "main",
+            on_progress=_emit_client_slice_progress,
+        )
+        if prefetched is not None:
+            client_dir, client_total_bytes = prefetched
+            client_source = str(client_dir)
+            client_revision = None
+            used_client_slice = True
+    except Exception as exc:
+        print(f"[ct-client-slice] Range prefetch failed ({exc}); falling back to full HF client download", flush=True)
+
     stop_dl_watch = threading.Event()
+    dl_thread = None
 
     def watch_download():
         last_bytes = _model_cache_bytes(spec["model_id"])
@@ -180,19 +354,20 @@ def _execute(job, progress, managers):
             })
             stop_dl_watch.wait(2.0)
 
-    _emit(progress, "downloading_model", {
-        "downloaded_bytes": _model_cache_bytes(spec["model_id"]),
-        "total_bytes": weights_bytes or None,
-        "percent": 0 if weights_bytes else None,
-        "elapsed_seconds": 0.0,
-    })
-    dl_thread = threading.Thread(target=watch_download, daemon=True)
-    dl_thread.start()
+    if not used_client_slice:
+        _emit(progress, "downloading_model", {
+            "downloaded_bytes": _model_cache_bytes(spec["model_id"]),
+            "total_bytes": weights_bytes or None,
+            "percent": 0 if weights_bytes else None,
+            "elapsed_seconds": 0.0,
+        })
+        dl_thread = threading.Thread(target=watch_download, daemon=True)
+        dl_thread.start()
     try:
         tokenizer = AutoTokenizer.from_pretrained(spec["model_id"], revision=revision, trust_remote_code=False)
         model = AutoDistributedModelForCausalLM.from_pretrained(
-            spec["model_id"],
-            revision=revision,
+            client_source,
+            revision=client_revision,
             initial_peers=job["bootstrap"],
             dht_prefix=job["prefix"],
             torch_dtype=torch.float32,
@@ -204,13 +379,14 @@ def _execute(job, progress, managers):
         )
     finally:
         stop_dl_watch.set()
-        dl_thread.join(timeout=1.0)
+        if dl_thread is not None:
+            dl_thread.join(timeout=1.0)
 
     model.eval()
     _emit(progress, "connecting_layers", {
-        "downloaded_bytes": _model_cache_bytes(spec["model_id"]),
-        "total_bytes": weights_bytes or None,
-        "percent": 100 if weights_bytes else None,
+        "downloaded_bytes": client_total_bytes if used_client_slice else _model_cache_bytes(spec["model_id"]),
+        "total_bytes": client_total_bytes or None,
+        "percent": 100 if client_total_bytes else None,
         "elapsed_seconds": round(time.perf_counter() - started, 1),
     })
 

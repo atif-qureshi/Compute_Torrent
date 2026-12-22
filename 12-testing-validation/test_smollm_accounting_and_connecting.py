@@ -41,6 +41,9 @@ class _RangeResponse(io.BytesIO):
         super().__init__(payload)
         self.status = status
 
+    def getcode(self):
+        return self.status
+
     def __enter__(self):
         return self
 
@@ -280,6 +283,84 @@ class SmolLMAccountingAndConnectingTests(unittest.TestCase):
                 self.assertIn("mlp.gate_proj.weight", state)
                 self.assertNotIn("model.layers.18.self_attn.q_proj.weight", state)
                 self.assertEqual(state["self_attn.q_proj.weight"], "q_tensor")
+
+    def test_client_non_layer_range_prefetch_downloads_only_embeddings_and_head(self):
+        """Coordinator client prefetch must fetch only non-layer tensors, skipping all Transformer layers."""
+        import sys
+
+        runtime_dir = str(ROOT / "08-provider-node" / "06-petals-runtime")
+        if runtime_dir not in sys.path:
+            sys.path.insert(0, runtime_dir)
+        generate_job = _load("generate_job", "08-provider-node/06-petals-runtime/generate_job.py")
+        import layer_server
+
+        def _build_full_shard(tensors: dict[str, bytes]) -> bytes:
+            hdr = {"__metadata__": {"format": "pt"}}
+            offset = 0
+            body = bytearray()
+            for name, raw in tensors.items():
+                hdr[name] = {"dtype": "U8", "shape": [len(raw)], "data_offsets": [offset, offset + len(raw)]}
+                body.extend(raw)
+                offset += len(raw)
+            hdr_bytes = json.dumps(hdr, separators=(",", ":")).encode("utf-8")
+            return struct.pack("<Q", len(hdr_bytes)) + hdr_bytes + bytes(body)
+
+        shard1 = _build_full_shard({
+            "model.embed_tokens.weight": b"E" * 64,
+            "model.layers.0.self_attn.q_proj.weight": b"L" * 4096,
+        })
+        shard2 = _build_full_shard({
+            "model.layers.23.mlp.down_proj.weight": b"M" * 4096,
+            "model.norm.weight": b"N" * 16,
+            "lm_head.weight": b"H" * 64,
+        })
+        index_json = json.dumps({
+            "weight_map": {
+                "model.embed_tokens.weight": "model-00001-of-00002.safetensors",
+                "model.layers.0.self_attn.q_proj.weight": "model-00001-of-00002.safetensors",
+                "model.layers.23.mlp.down_proj.weight": "model-00002-of-00002.safetensors",
+                "model.norm.weight": "model-00002-of-00002.safetensors",
+                "lm_head.weight": "model-00002-of-00002.safetensors",
+            }
+        }).encode("utf-8")
+        config_json = json.dumps({"model_type": "llama", "architectures": ["LlamaForCausalLM"]}).encode("utf-8")
+
+        range_bytes_fetched = []
+
+        class _FakeOpener:
+            def open(self, req, timeout=60):
+                url = req.full_url
+                rng = req.get_header("Range")
+                if url.endswith("config.json"):
+                    return _RangeResponse(config_json, status=200)
+                if url.endswith("generation_config.json"):
+                    import urllib.error
+                    raise urllib.error.HTTPError(url, 404, "Not Found", {}, None)
+                if url.endswith("model.safetensors.index.json"):
+                    return _RangeResponse(index_json, status=200)
+                blob = shard1 if "00001-of-00002" in url else shard2
+                lo, hi = (int(x) for x in rng[6:].split("-"))
+                chunk = blob[lo : hi + 1]
+                range_bytes_fetched.append(len(chunk))
+                return _RangeResponse(chunk, status=206)
+
+        with tempfile.TemporaryDirectory() as tmp, patch.object(layer_server, "_OPENER", _FakeOpener()):
+            client_dir, total_bytes = generate_job.prefetch_client_non_layer_weights(
+                "HuggingFaceTB/SmolLM-1.7B", "d7449ff7241c863f3e8accc475155f0f97afa011", cache_root=tmp
+            )
+            self.assertEqual(total_bytes, 64 + 16 + 64)
+            st_file = client_dir / "model.safetensors"
+            self.assertTrue(st_file.is_file())
+            raw = st_file.read_bytes()
+            hlen = struct.unpack("<Q", raw[:8])[0]
+            hdr = json.loads(raw[8 : 8 + hlen].decode("utf-8"))
+            self.assertIn("model.embed_tokens.weight", hdr)
+            self.assertIn("model.norm.weight", hdr)
+            self.assertIn("lm_head.weight", hdr)
+            self.assertNotIn("model.layers.0.self_attn.q_proj.weight", hdr)
+            self.assertNotIn("model.layers.23.mlp.down_proj.weight", hdr)
+            # Confirm we never downloaded the 8192 bytes of Transformer layer weights
+            self.assertLess(sum(range_bytes_fetched), 2000)
 
 
 if __name__ == "__main__":
