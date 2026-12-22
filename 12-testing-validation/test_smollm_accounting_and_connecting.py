@@ -362,6 +362,88 @@ class SmolLMAccountingAndConnectingTests(unittest.TestCase):
             # Confirm we never downloaded the 8192 bytes of Transformer layer weights
             self.assertLess(sum(range_bytes_fetched), 2000)
 
+    def test_cached_affinity_placement_reuses_last_serving_split_and_skips_cancelled(self):
+        """Must reuse the latest job where all stages served, ignoring cancelled partial runs."""
+        import sys
+        import types
+
+        orch_app = str(ROOT / "orchestrator" / "app")
+        if orch_app not in sys.path:
+            sys.path.insert(0, orch_app)
+        fake_fastapi = types.ModuleType("fastapi")
+        fake_fastapi.APIRouter = object
+        fake_fastapi.HTTPException = Exception
+        fake_fastapi.Request = object
+        fake_pydantic = types.ModuleType("pydantic")
+        fake_pydantic.BaseModel = object
+        with patch.dict(sys.modules, {"fastapi": fake_fastapi, "pydantic": fake_pydantic}):
+            distributed = _load("distributed_test_mod", "orchestrator/app/distributed.py")
+
+        spec = {
+            "model_id": "HuggingFaceTB/SmolLM-1.7B",
+            "revision": "d7449ff7241c863f3e8accc475155f0f97afa011",
+            "layers": 24,
+            "hidden_size": 2048,
+            "weights_bytes": 6845530528,
+            "min_peers": 2,
+            "max_peers": 4,
+            "shard_manifest": {"sharded": True},
+        }
+        def _peer(ram):
+            return {"profile": {
+                "petals_enabled": True, "docker_ok": True,
+                "petals_protocol_version": 1, "petals_network_revision": 2, "petals_capacity_protocol": 2,
+                "free_ram_gb": ram, "memory_limit_gb": ram, "disk_free_gb": 30, "gpu_free_mib": 0,
+            }}
+
+        peers = {
+            "seeder-c5b5": _peer(8.0),
+            "seeder-0354": _peer(6.0),
+            "seeder-39f0": _peer(6.0),
+        }
+        past_jobs = [
+            {
+                "id": "served-job",
+                "created_at": 100.0,
+                "updated_at": 200.0,
+                "spec": {"model_id": spec["model_id"], "revision": spec["revision"]},
+                "plan": [
+                    {"node_id": "seeder-c5b5", "start": 0, "end": 11},
+                    {"node_id": "seeder-0354", "start": 11, "end": 17},
+                    {"node_id": "seeder-39f0", "start": 17, "end": 24},
+                ],
+                "stage_status": {
+                    "seeder-c5b5": {"status": "serving"},
+                    "seeder-0354": {"status": "serving"},
+                    "seeder-39f0": {"status": "serving"},
+                },
+            },
+            {
+                "id": "cancelled-rotated-job",
+                "created_at": 300.0,
+                "updated_at": 350.0,
+                "spec": {"model_id": spec["model_id"], "revision": spec["revision"]},
+                "plan": [
+                    {"node_id": "seeder-0354", "start": 0, "end": 10},
+                    {"node_id": "seeder-39f0", "start": 10, "end": 17},
+                    {"node_id": "seeder-c5b5", "start": 17, "end": 24},
+                ],
+                "stage_status": {
+                    "seeder-0354": {"status": "stopped"},
+                    "seeder-39f0": {"status": "stopped"},
+                    "seeder-c5b5": {"status": "stopped"},
+                },
+            },
+        ]
+        diag = {}
+        plan = distributed.placement(spec, peers, diagnostics=diag, past_jobs=past_jobs)
+        self.assertEqual([(s["node_id"], s["start"], s["end"]) for s in plan], [
+            ("seeder-c5b5", 0, 11),
+            ("seeder-0354", 11, 17),
+            ("seeder-39f0", 17, 24),
+        ])
+        self.assertEqual(diag["algorithm"], "cached_layer_affinity")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -464,7 +464,85 @@ def shard_aware_placement(spec, peers):
     )
 
 
-def placement(spec, peers, *, calibration=None, policy=None, diagnostics=None, target_requests=1):
+def cached_affinity_placement(spec, peers, past_jobs):
+    """Reuse the most recent verified serving split when the same providers still fit.
+
+    Prevents unnecessary multi-GB layer re-downloads after orchestrator restarts
+    or small micro-benchmark fluctuations when every provider already cached its
+    assigned layer slices on disk.
+    """
+    if not past_jobs:
+        return None
+    model_id = spec.get("model_id")
+    revision = spec.get("revision")
+    layers = int(spec["layers"])
+    min_peers = int(spec.get("min_peers", 1))
+    max_peers = int(spec.get("max_peers", 8))
+
+    eligible = {}
+    for node, info in peers.items():
+        cap, dev = provider_capacity(spec, info)
+        if cap > 0:
+            measured = native_capacity(spec, info)
+            weight = (float(measured["inference_rps"]) if measured else
+                      float(provider_weight(spec, info, cap, dev)))
+            eligible[node] = (cap, dev, max(weight, 1e-9))
+    if len(eligible) < min_peers:
+        return None
+    eligible_nodes = set(eligible)
+
+    ordered = sorted(
+        (j for j in past_jobs if isinstance(j, dict)),
+        key=lambda j: float(j.get("updated_at") or j.get("created_at") or 0.0),
+        reverse=True,
+    )
+    for job in ordered:
+        j_spec = job.get("spec") or {}
+        if j_spec.get("model_id") != model_id or j_spec.get("revision") != revision:
+            continue
+        prev_plan = job.get("plan")
+        if not isinstance(prev_plan, list) or not (min_peers <= len(prev_plan) <= max_peers):
+            continue
+        prev_nodes = [st.get("node_id") for st in prev_plan]
+        if len(set(prev_nodes)) != len(prev_nodes) or set(prev_nodes) != eligible_nodes:
+            continue
+        stage_status = job.get("stage_status") or {}
+        # Require every stage in the past job to have actually reached 'serving'
+        # (confirming its assigned layer files were verified and cached on disk).
+        all_served = True
+        cursor = 0
+        reused = []
+        for st in prev_plan:
+            nid = st["node_id"]
+            start, end = int(st["start"]), int(st["end"])
+            if start != cursor or end <= start:
+                all_served = False
+                break
+            st_info = stage_status.get(nid) or {}
+            st_prog = st_info.get("progress") or {}
+            if st_info.get("status") != "serving" and st_prog.get("phase") != "serving":
+                all_served = False
+                break
+            cap, dev, weight = eligible[nid]
+            if (end - start) > cap:
+                all_served = False
+                break
+            reused.append({
+                "node_id": nid,
+                "start": start,
+                "end": end,
+                "device": dev,
+                "capacity_layers": cap,
+                "allocation_weight": round(weight, 4),
+                "allocation_basis": "cached_layer_affinity",
+            })
+            cursor = end
+        if all_served and cursor == layers:
+            return reused
+    return None
+
+
+def placement(spec, peers, *, calibration=None, policy=None, diagnostics=None, target_requests=1, past_jobs=None):
     """Auto uses Sun only with valid native and activation-path measurements."""
     from sun_runtime import sun_plan, CalibrationUnavailable
     from sun_optimizer import Infeasible
@@ -472,6 +550,18 @@ def placement(spec, peers, *, calibration=None, policy=None, diagnostics=None, t
     if policy not in {'auto', 'baseline', 'sun'}:
         raise ValueError('COMPUTETORRENT_PLANNER must be auto, baseline or sun')
     note = diagnostics if diagnostics is not None else {}
+    reused_plan = cached_affinity_placement(spec, peers, past_jobs) if policy != 'sun' else None
+    if reused_plan is not None:
+        note.update(
+            algorithm="cached_layer_affinity",
+            requested_policy=policy,
+            shard_download_deduplication=True,
+            planned_provider_count=len(reused_plan),
+            layer_ranges=[{"node_id": stage["node_id"], "start": stage["start"], "end": stage["end"]}
+                          for stage in reused_plan],
+            explanation="Reused verified cached layer ranges for the same provider set to avoid re-downloading weights.",
+        )
+        return reused_plan
     manifest = spec.get("shard_manifest")
     if isinstance(manifest, dict) and manifest.get("sharded"):
         try:
@@ -936,7 +1026,7 @@ def install(app, manager, get_user_models=None, get_node_owner=None, event_cb=No
                 await profile_capacity(job, peers)
                 peers = {n: i for n, i in manager.seeder_info.items() if n in manager.active_seeders}
                 decision = {}
-                plan = placement(job["spec"], peers, calibration=store.calibrations(), diagnostics=decision)
+                plan = placement(job["spec"], peers, calibration=store.calibrations(), diagnostics=decision, past_jobs=store.all())
                 pool_key = (job["spec"]["model_id"], job["spec"]["revision"])
                 admitted, _, _ = scheduler.try_reserve(
                     request_id=job["id"],
