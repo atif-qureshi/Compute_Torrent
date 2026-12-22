@@ -1,6 +1,7 @@
 """Authenticated local Petals DHT and bounded inference-process supervisor."""
 import asyncio
 import hmac
+import ipaddress
 import json
 import os
 import re
@@ -226,8 +227,33 @@ def main():
         reachability = ReachabilityProtocol.attach_to_dht(dht, await_ready=False)
     except Exception as e:
         print(f"[WARN] ReachabilityProtocol attach warning: {e}", flush=True)
-    bootstrap = [str(a) for a in dht.get_visible_maddrs()
-                 if host == "127.0.0.1" or not str(a).startswith("/ip4/127.")]
+    advertised_is_private = False
+    if is_ipv4:
+        try:
+            advertised_is_private = ipaddress.IPv4Address(host).is_private or ipaddress.IPv4Address(host).is_loopback
+        except ValueError:
+            advertised_is_private = False
+
+    def _keep_bootstrap_maddr(maddr_str: str) -> bool:
+        if host == "127.0.0.1":
+            return True
+        if maddr_str.startswith("/ip4/127."):
+            return False
+        # When advertising a public IP or DNS name (e.g., AWS EC2/ECS), drop
+        # internal Docker bridge / VPC private IPs so remote providers do not
+        # stall trying to dial unreachable container addresses.
+        if not advertised_is_private:
+            match = re.match(r"^/ip4/([^/]+)/", maddr_str)
+            if match:
+                try:
+                    addr = ipaddress.IPv4Address(match.group(1))
+                    if addr.is_private or addr.is_loopback or addr.is_link_local:
+                        return False
+                except ValueError:
+                    pass
+        return True
+
+    bootstrap = [str(a) for a in dht.get_visible_maddrs() if _keep_bootstrap_maddr(str(a))]
     advertised_bootstrap = announce[0] + "/p2p/" + str(dht.peer_id)
     if advertised_bootstrap not in bootstrap:
         bootstrap.insert(0, advertised_bootstrap)

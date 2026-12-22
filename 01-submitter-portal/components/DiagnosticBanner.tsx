@@ -35,7 +35,7 @@ export function diagnoseError(rawError: string): Diagnosis {
       summary: 'The model server container process on the provider PC terminated unexpectedly while attempting to load or serve its assigned layers.',
       recommendations: [
         'Inspect the Provider Desktop application or PowerShell console window on that PC for Python tracebacks.',
-        'Verify Docker Desktop is actively running and responsive on the provider machine.',
+        'Verify the Docker runtime is actively running and responsive on the provider host.',
         'Check that the provider has at least 3.5 GB of free, uncommitted physical RAM.',
         'Restart the provider application on the affected PC and retry.',
       ],
@@ -73,7 +73,7 @@ export function diagnoseError(rawError: string): Diagnosis {
       title: 'Coordinator Service Unreachable',
       summary: 'The Submitter Portal cannot communicate with the ComputeTorrent coordinator container on port 8001.',
       recommendations: [
-        'Check Docker Desktop to ensure the `computetorrent-orchestrator` container is running.',
+        'Verify that the `computetorrent-orchestrator` container is running and healthy.',
         'Verify network bridge connectivity using `docker ps`.',
       ],
       severity: 'danger',

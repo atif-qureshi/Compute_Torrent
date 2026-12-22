@@ -186,7 +186,7 @@ export default function RunDetail({ job }: { job: any }) {
     ['Created', dateText(current.created_at)],
     ['Last update', dateText(current.updated_at)],
     ['Revision', current.spec?.revision],
-    ['Model weight size', m.weights_bytes ? formatBytes(m.weights_bytes) : 'Auto-resolved'],
+    ['Total checkpoint weight size', m.weights_bytes ? formatBytes(m.weights_bytes) : 'Auto-resolved'],
     ['Elapsed runtime', seconds(m.total_seconds ?? m.elapsed_seconds)],
     ['Runtime lifecycle', 'Per-run session; resources released after completion'],
   ]
@@ -216,18 +216,28 @@ export default function RunDetail({ job }: { job: any }) {
           {plan.map((p, idx) => {
             const st = stageStatus[p.node_id] || {}
             const lp = st.progress
+            const mode = lp?.download_mode || p.download_mode
+            const targetBytes = lp?.total_bytes ?? p.expected_bytes ?? null
+            const targetLabel = mode === 'whole_shard' ? 'whole shards' : 'assigned layers'
+            const isConnecting = ['assigning', 'sent', 'preparing_runtime', 'starting_container', 'starting', 'connecting'].includes(st.status || '') && lp?.downloaded_bytes == null
+            const connectStep = st.connect_step || lp?.connect_step
             const pct = typeof lp?.percent === 'number' ? lp.percent : st.status === 'serving' ? 100 : null
             return (
               <div key={p.node_id} style={{ fontSize: 12 }}>
                 <div className="inline-actions" style={{ justifyContent: 'space-between', marginBottom: 4 }}>
                   <span>
                     Provider {idx + 1} (Layers {p.start}–{p.end - 1}) · <strong>{statusLabel(st.status)}</strong>
+                    {isConnecting && connectStep ? <span className="muted"> — {connectStep}</span> : null}
                   </span>
                   <span className="mono" style={{ color: 'var(--muted)' }}>
-                    {lp?.downloaded_bytes != null
-                      ? `${formatBytes(lp.downloaded_bytes)}${lp.total_bytes ? ` / ${formatBytes(lp.total_bytes)}` : ''}${pct != null ? ` (${pct}%)` : ''}${lp.speed_bps ? ` · ${formatSpeed(lp.speed_bps)}` : ''}`
+                    {st.error
+                      ? `Failed: ${String(st.error).slice(0, 120)}`
+                      : lp?.downloaded_bytes != null
+                      ? `${formatBytes(lp.downloaded_bytes)}${targetBytes ? ` / ${formatBytes(targetBytes)}` : ''}${pct != null ? ` (${pct}%)` : ''} · ${targetLabel}${lp.speed_bps ? ` · ${formatSpeed(lp.speed_bps)}` : ''}`
                       : st.status === 'serving'
                       ? 'Ready (100%)'
+                      : isConnecting
+                      ? (targetBytes ? `Target: ${formatBytes(targetBytes)} (${targetLabel})` : 'Connecting to coordinator…')
                       : 'Waiting for container telemetry…'}
                   </span>
                 </div>
@@ -240,7 +250,7 @@ export default function RunDetail({ job }: { job: any }) {
             )
           })}
           <p className="muted" style={{ fontSize: 11, marginTop: 4 }}>
-            Model files stream into the isolated Docker cache volume inside each runtime; Docker Desktop Disk R/W stats only count container overlay writes.
+            Assigned layer weights stream into each provider&apos;s isolated runtime cache volume; progress reflects verified weight bytes rather than container overlay writes.
           </p>
         </div>
       )}
@@ -420,15 +430,19 @@ export default function RunDetail({ job }: { job: any }) {
                           <dt>Route</dt>
                           <dd>{routeText(p, st)}</dd>
                         </dl>
-                        {lp && (
+                        {(p.expected_bytes || lp) && (
                           <dl className="fact">
-                            <dt>Weight cache / progress</dt>
+                            <dt>
+                              {(lp?.download_mode || p.download_mode) === 'whole_shard'
+                                ? 'Whole-shard download target'
+                                : 'Assigned layer download'}
+                            </dt>
                             <dd>
-                              {lp.downloaded_bytes != null
-                                ? `${formatBytes(lp.downloaded_bytes)}${lp.total_bytes ? ` / ${formatBytes(lp.total_bytes)}` : ''}${lp.percent != null ? ` (${lp.percent}%)` : ''}`
-                                : lp.percent != null
-                                ? `${lp.percent}%`
-                                : lp.phase || 'Active'}
+                              {lp?.downloaded_bytes != null
+                                ? `${formatBytes(lp.downloaded_bytes)}${(lp.total_bytes || p.expected_bytes) ? ` / ${formatBytes(lp.total_bytes || p.expected_bytes)}` : ''}${lp.percent != null ? ` (${lp.percent}%)` : ''}`
+                                : (lp?.total_bytes || p.expected_bytes)
+                                ? `${formatBytes(lp?.total_bytes || p.expected_bytes)} (${statusLabel(st.status)})`
+                                : lp?.phase || 'Active'}
                             </dd>
                           </dl>
                         )}

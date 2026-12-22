@@ -8,6 +8,7 @@ export const statusLabel = (status?: string) => ({
   running: 'Generating', serving: 'Serving layers',
   benchmarking: 'Measuring performance', completed: 'Completed', failed: 'Failed', cancelled: 'Cancelled',
   stopped: 'Stopped', sent: 'Starting runtime', assigning: 'Assigning layers', unavailable: 'Unavailable',
+  connecting: 'Connecting', preparing_runtime: 'Preparing runtime', starting_container: 'Starting container', starting: 'Starting',
 } as Record<string, string>)[status || ''] || (status ? status.replace(/_/g, ' ') : 'Unknown')
 
 export function connected(node: any) {

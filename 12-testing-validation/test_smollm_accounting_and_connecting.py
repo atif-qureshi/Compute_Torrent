@@ -1,0 +1,243 @@
+"""Regression tests for SmolLM-1.7B shard accounting, AWS connecting flow, and UI copy."""
+import asyncio
+import importlib.util
+import io
+import json
+import struct
+import tempfile
+import threading
+import time
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def _load(name: str, rel_path: str):
+    spec = importlib.util.spec_from_file_location(name, ROOT / rel_path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+shard_metadata = _load("shard_metadata", "orchestrator/app/shard_metadata.py")
+petals_control = _load("petals_control", "08-provider-node/05-desktop-app-shell/petals_control.py")
+bootstrap_probe = _load("bootstrap_probe", "08-provider-node/06-petals-runtime/bootstrap_probe.py")
+
+
+def _make_safetensors_bytes(tensor_sizes: dict[str, int]) -> bytes:
+    header = {"__metadata__": {"format": "pt"}}
+    offset = 0
+    for name, nbytes in tensor_sizes.items():
+        header[name] = {"dtype": "F32", "shape": [nbytes // 4], "data_offsets": [offset, offset + nbytes]}
+        offset += nbytes
+    raw_hdr = json.dumps(header, separators=(",", ":")).encode("utf-8")
+    return struct.pack("<Q", len(raw_hdr)) + raw_hdr
+
+
+class _RangeResponse(io.BytesIO):
+    def __init__(self, payload: bytes, status: int = 200):
+        super().__init__(payload)
+        self.status = status
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        self.close()
+        return False
+
+
+class SmolLMAccountingAndConnectingTests(unittest.TestCase):
+    def test_smollm_three_provider_split_avoids_double_counting_straddling_shards(self):
+        """Provider 2 (layers 14-18) straddling a 2-shard checkpoint must report exact layer bytes, not full 6.38 GB."""
+        layer_bytes = 250 * 1024 * 1024  # 250 MiB per layer * 24 = 6000 MiB
+        embed_bytes = 260 * 1024 * 1024  # embeddings + norm
+        head_bytes = 273 * 1024 * 1024   # lm_head
+
+        # Shard 1 holds embeddings + layers 0..17 (~4.66 GiB); Shard 2 holds layers 18..23 + lm_head (~1.72 GiB)
+        shard1_tensors = {"model.embed_tokens.weight": embed_bytes}
+        shard2_tensors = {"lm_head.weight": head_bytes}
+        weight_map = {"model.embed_tokens.weight": "model-00001-of-00002.safetensors"}
+        for idx in range(24):
+            tname = f"model.layers.{idx}.self_attn.q_proj.weight"
+            if idx <= 17:
+                shard1_tensors[tname] = layer_bytes
+                weight_map[tname] = "model-00001-of-00002.safetensors"
+            else:
+                shard2_tensors[tname] = layer_bytes
+                weight_map[tname] = "model-00002-of-00002.safetensors"
+        weight_map["lm_head.weight"] = "model-00002-of-00002.safetensors"
+
+        shard1_hdr_blob = _make_safetensors_bytes(shard1_tensors)
+        shard2_hdr_blob = _make_safetensors_bytes(shard2_tensors)
+        shard1_size = sum(shard1_tensors.values())
+        shard2_size = sum(shard2_tensors.values())
+        total_checkpoint = shard1_size + shard2_size
+
+        siblings = [
+            {"rfilename": "model.safetensors.index.json", "size": 4096},
+            {"rfilename": "model-00001-of-00002.safetensors", "size": shard1_size},
+            {"rfilename": "model-00002-of-00002.safetensors", "size": shard2_size},
+        ]
+        index_blob = json.dumps({"weight_map": weight_map}).encode("utf-8")
+
+        def fake_opener(req_or_url, timeout=20):
+            url = req_or_url.full_url if hasattr(req_or_url, "full_url") else str(req_or_url)
+            rng = req_or_url.get_header("Range") if hasattr(req_or_url, "get_header") else None
+            if url.endswith("model.safetensors.index.json"):
+                return _RangeResponse(index_blob, status=200)
+            blob = shard1_hdr_blob if "00001-of-00002" in url else shard2_hdr_blob
+            assert rng and rng.startswith("bytes=")
+            lo, hi = (int(x) for x in rng[6:].split("-"))
+            return _RangeResponse(blob[lo : hi + 1], status=206)
+
+        manifest = shard_metadata.fetch_shard_manifest(
+            "HuggingFaceTB/SmolLM-1.7B",
+            "d7449ff7241c863f3e8accc475155f0f97afa011",
+            siblings,
+            opener=fake_opener,
+        )
+        self.assertTrue(manifest["range_prefetch_supported"])
+        self.assertEqual(manifest["total_bytes"], total_checkpoint)
+        self.assertEqual(manifest["non_layer_bytes"], embed_bytes + head_bytes)
+
+        p1 = shard_metadata.stage_shard_info(manifest, 0, 14)   # layers 0..13 (14 layers)
+        p2 = shard_metadata.stage_shard_info(manifest, 14, 19)  # layers 14..18 (5 layers, straddling!)
+        p3 = shard_metadata.stage_shard_info(manifest, 19, 24)  # layers 19..23 (5 layers)
+
+        for p in (p1, p2, p3):
+            self.assertEqual(p["download_mode"], "layer_slice")
+            self.assertEqual(p["expected_bytes"], p["assigned_layer_bytes"])
+
+        # Provider 2 straddles both shards: whole_shard_bytes is the full checkpoint,
+        # but expected_bytes MUST be only its 5 assigned layers!
+        self.assertEqual(p2["whole_shard_bytes"], total_checkpoint)
+        self.assertEqual(p2["expected_bytes"], 5 * layer_bytes)
+        self.assertLess(p2["expected_bytes"], total_checkpoint)
+
+        # Collectively, the 3 disjoint providers + non-layer embeddings/head equal the exact checkpoint size.
+        self.assertEqual(
+            p1["expected_bytes"] + p2["expected_bytes"] + p3["expected_bytes"] + manifest["non_layer_bytes"],
+            total_checkpoint,
+        )
+
+    def test_whole_shard_fallback_reports_truthful_mode_when_headers_unavailable(self):
+        siblings = [
+            {"rfilename": "pytorch_model.bin.index.json", "size": 1024},
+            {"rfilename": "pytorch_model-00001-of-00002.bin", "size": 4_000_000_000},
+            {"rfilename": "pytorch_model-00002-of-00002.bin", "size": 2_000_000_000},
+        ]
+        index_data = {
+            "weight_map": {
+                "model.layers.0.weight": "pytorch_model-00001-of-00002.bin",
+                "model.layers.1.weight": "pytorch_model-00002-of-00002.bin",
+            }
+        }
+        manifest = shard_metadata.build_shard_manifest(
+            siblings, index_data, index_file="pytorch_model.bin.index.json", fmt="bin"
+        )
+        info = shard_metadata.stage_shard_info(manifest, 0, 2)
+        self.assertEqual(info["download_mode"], "whole_shard")
+        self.assertIsNone(info["assigned_layer_bytes"])
+        self.assertEqual(info["expected_bytes"], 6_000_000_000)
+        self.assertEqual(info["whole_shard_bytes"], 6_000_000_000)
+
+    def test_petals_control_connecting_does_not_fabricate_zero_byte_download_and_tracks_fallback(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ctrl = petals_control.PetalsControl(tmp)
+            ctrl.job_id = "a" * 32
+            ctrl.container = "ct-layer-test"
+            ctrl.phase = "loading_model"
+            folder = ctrl.root / ctrl.job_id
+            folder.mkdir(parents=True, exist_ok=True)
+            (folder / "request.json").write_text(
+                json.dumps(
+                    {
+                        "job_id": ctrl.job_id,
+                        "spec": {"model_id": "HuggingFaceTB/SmolLM-1.7B", "weights_bytes": 6_850_000_000},
+                        "stage": {
+                            "start": 14,
+                            "end": 19,
+                            "expected_bytes": 1_310_000_000,
+                            "assigned_layer_bytes": 1_310_000_000,
+                            "whole_shard_bytes": 6_850_000_000,
+                            "download_mode": "layer_slice",
+                            "expected_shards": ["model-00001-of-00002.safetensors", "model-00002-of-00002.safetensors"],
+                            "sharded": True,
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            # 1) During connecting: no fake downloaded_bytes=0 / percent=0; surfaces connect_step & assigned target
+            (folder / "status.json").write_text(
+                json.dumps(
+                    {
+                        "job_id": ctrl.job_id,
+                        "status": "connecting",
+                        "connect_step": "Verifying coordinator DHT bootstrap handshake",
+                    }
+                ),
+                encoding="utf-8",
+            )
+            with patch.object(petals_control, "command", return_value="true"):
+                st = ctrl.status(renew=False)
+            self.assertEqual(st["status"], "connecting")
+            self.assertIsNone(st["progress"]["downloaded_bytes"])
+            self.assertIsNone(st["progress"]["percent"])
+            self.assertEqual(st["progress"]["total_bytes"], 1_310_000_000)
+            self.assertEqual(st["progress"]["download_mode"], "layer_slice")
+            self.assertEqual(st["progress"]["connect_step"], "Verifying coordinator DHT bootstrap handshake")
+
+            # 2) If Range prefetch falls back to whole_shard, denominator switches truthfully to whole_shard_bytes
+            (folder / "status.json").write_text(
+                json.dumps({"job_id": ctrl.job_id, "status": "loading"}),
+                encoding="utf-8",
+            )
+            (folder / "slice_progress.json").write_text(
+                json.dumps(
+                    {
+                        "job_id": ctrl.job_id,
+                        "phase": "loading",
+                        "mode": "whole_shard",
+                        "fallback_reason": "HTTP 200 instead of 206",
+                    }
+                ),
+                encoding="utf-8",
+            )
+            with patch.object(petals_control, "command", side_effect=["true", "500000000"]):
+                st_fb = ctrl.status(renew=False)
+            self.assertEqual(st_fb["progress"]["download_mode"], "whole_shard")
+            self.assertEqual(st_fb["progress"]["total_bytes"], 6_850_000_000)
+            self.assertEqual(st_fb["progress"]["downloaded_bytes"], 500_000_000)
+            self.assertEqual(st_fb["progress"]["fallback_reason"], "HTTP 200 instead of 206")
+
+    def test_bootstrap_probe_times_out_cleanly_instead_of_hanging_in_connecting(self):
+        async def hanging_create_peer(**kwargs):
+            await asyncio.sleep(10)
+
+        with self.assertRaises(RuntimeError) as ctx:
+            asyncio.run(
+                bootstrap_probe.reachable_bootstrap(
+                    ["/ip4/54.1.2.3/tcp/31331/p2p/12D3KooWTestPeerId1234567890"],
+                    attempts=1,
+                    create_peer=hanging_create_peer,
+                    per_attempt_timeout=0.05,
+                )
+            )
+        self.assertIn("timed out", str(ctx.exception))
+        self.assertIn("54.1.2.3", str(ctx.exception))
+
+    def test_ui_copy_has_no_local_docker_desktop_disk_stats_note(self):
+        for rel in ("01-submitter-portal/components/RunDetail.tsx", "Website/components/RunDetail.tsx"):
+            text = (ROOT / rel).read_text(encoding="utf-8")
+            self.assertNotIn("Docker Desktop Disk R/W", text)
+            self.assertIn("Total checkpoint weight size", text)
+            self.assertIn("assigned layers", text)
+            self.assertIn("whole shards", text)
+
+
+if __name__ == "__main__":
+    unittest.main()

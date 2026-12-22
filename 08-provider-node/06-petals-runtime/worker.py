@@ -45,7 +45,8 @@ def main():
         raise ValueError("Invalid announced provider addresses")
     state = {"job_id": request["job_id"], "status": "connecting", "start": stage["start"],
              "end": stage["end"], "network_revision": 2, "bootstrap": request["bootstrap"],
-             "prefix": request.get("prefix")}
+             "prefix": request.get("prefix"), "connect_step": "Initializing provider route",
+             "connecting_started_at": time.time()}
     if request.get("persistent"):
         state["persistent"] = True
         if request.get("pool_id"):
@@ -77,8 +78,14 @@ def main():
             time.sleep(5)
     threading.Thread(target=lease_watchdog, daemon=True).start()
     try:
-        request, relay_handle = prepare_route(request)
+        def _record_step(step_text):
+            state["connect_step"] = step_text
+            save()
+
+        request, relay_handle = prepare_route(request, on_step=_record_step)
+        _record_step("Verifying coordinator DHT bootstrap handshake")
         request["bootstrap"] = asyncio.run(reachable_bootstrap(request["bootstrap"]))
+        state.pop("connect_step", None)
         state.update(status="loading", bootstrap=request["bootstrap"], transport=request["transport"],
                      advertise_maddrs=request["advertise_maddrs"])
         Path("/state/request.json").write_text(json.dumps(request))

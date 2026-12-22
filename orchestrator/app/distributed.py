@@ -1,5 +1,6 @@
 """Local Petals job control. Provider credentials remain in the existing API."""
 import asyncio
+import ipaddress
 import itertools
 import json
 import math
@@ -733,7 +734,7 @@ def install(app, manager, get_user_models=None, get_node_owner=None, event_cb=No
             elif profile.get("petals_enabled") is not True:
                 reason = "Enable Share model layers in the provider app"
             elif profile.get("docker_ok") is not True:
-                reason = "Start Docker Desktop on this provider"
+                reason = "Start the Docker runtime on this provider"
             elif info.get("busy") or info.get("state") in {"paused", "busy"}:
                 reason = "Provider is busy or paused"
             elif provider_capacity(CATALOG["bigscience/bloom-560m"], info)[0] == 0:
@@ -888,12 +889,23 @@ def install(app, manager, get_user_models=None, get_node_owner=None, event_cb=No
             if callable(lan_resolver):
                 lan_ip = (lan_resolver() or {}).get("lan_ip")
                 if lan_ip:
+                    def _rewrite_local_bootstrap(addr: str) -> str:
+                        match = re.match(r"^/ip4/([^/]+)(/tcp/31331/.*)$", addr)
+                        if not match:
+                            return addr
+                        try:
+                            parsed_ip = ipaddress.IPv4Address(match.group(1))
+                        except ValueError:
+                            return addr
+                        # Only rewrite loopback/private LAN addresses; never clobber
+                        # a public AWS/cloud IP with a local private LAN IP.
+                        if parsed_ip.is_loopback or parsed_ip.is_private:
+                            return f"/ip4/{lan_ip}{match.group(2)}"
+                        return addr
+
                     health = {
                         **health,
-                        "bootstrap": [
-                            re.sub(r"^/ip4/[^/]+(?=/tcp/31331/)", f"/ip4/{lan_ip}", str(m))
-                            for m in health["bootstrap"]
-                        ],
+                        "bootstrap": [_rewrite_local_bootstrap(str(m)) for m in health["bootstrap"]],
                     }
             if preplanned is not None:
                 plan, decision = preplanned
@@ -913,6 +925,16 @@ def install(app, manager, get_user_models=None, get_node_owner=None, event_cb=No
                 if not admitted:
                     raise RuntimeError("Peer resources became unavailable before reservation")
                 reserved_in_scheduler = True
+            manifest = job.get("spec", {}).get("shard_manifest")
+            if isinstance(manifest, dict):
+                try:
+                    from shard_metadata import stage_shard_info
+                    for stage in plan:
+                        shard_info = stage_shard_info(manifest, stage["start"], stage["end"])
+                        if shard_info.get("expected_bytes", 0) > 0:
+                            stage.update(shard_info)
+                except Exception:
+                    pass
             is_persistent = bool(job.get("persistent"))
             pool_id = job.get("pool_id")
             job['optimizer'] = decision
@@ -925,6 +947,7 @@ def install(app, manager, get_user_models=None, get_node_owner=None, event_cb=No
                     "provider_count": len(plan),
                     "max_new_tokens": int(job["spec"].get("max_new_tokens") or 32),
                     "weights_bytes": int(job["spec"].get("weights_bytes") or 0) or None,
+                    "non_layer_bytes": int(manifest.get("non_layer_bytes") or 0) or None if isinstance(manifest, dict) else None,
                     "elapsed_seconds": 0.0,
                     "capacity_inference_rps_total": round(sum(float((job.get("capacity_measurements", {}).get(s["node_id"]) or {}).get("inference_rps") or 0) for s in plan), 2) or None,
                 },
@@ -965,6 +988,9 @@ def install(app, manager, get_user_models=None, get_node_owner=None, event_cb=No
             # Never interpret container startup as model readiness. The gateway
             # checks actual DHT layer coverage before opening inference sessions.
             deadline = time.monotonic() + 3600
+            connect_timeout = max(15.0, float(os.getenv("COMPUTETORRENT_CONNECT_TIMEOUT_SECONDS", "120")))
+            stage_connect_started = {stage["node_id"]: time.monotonic() for stage in plan}
+            pre_download_statuses = {"assigning", "sent", "preparing_runtime", "starting_container", "starting", "connecting"}
             while time.monotonic() < deadline:
                 reassigned = False
                 ready = []
@@ -995,6 +1021,7 @@ def install(app, manager, get_user_models=None, get_node_owner=None, event_cb=No
                             reserved_nodes.add(replacement_id)
                             manager.seeder_info[replacement_id]["busy"] = True
                             job["stage_status"][replacement_id] = {"status": "assigning"}
+                            stage_connect_started[replacement_id] = time.monotonic()
                             store.save(job)
                             message = await assignment(stage, health)
                             ok = await manager.send_to_seeder(message, replacement_id)
@@ -1016,24 +1043,53 @@ def install(app, manager, get_user_models=None, get_node_owner=None, event_cb=No
                     ):
                         ready.append({**stage, "peer_id": existing_stage.peer_id, "transport": existing_stage.transport})
                         continue
-                    p = manager.seeder_info[stage["node_id"]].get("profile", {}).get("petals", {})
-                    lp = manager.seeder_info[stage["node_id"]].get("layer_progress")
+                    nid = stage["node_id"]
+                    p = manager.seeder_info[nid].get("profile", {}).get("petals", {})
+                    lp = manager.seeder_info[nid].get("layer_progress")
+                    if isinstance(lp, dict) and lp.get("job_id") and lp.get("job_id") != job["id"]:
+                        lp = None
                     if p.get("job_id") == job["id"] or (is_persistent and pool_id and p.get("pool_id") == pool_id):
                         merged_p = {**p, **({"progress": lp} if isinstance(lp, dict) and lp and "progress" not in p else {})}
-                        job["stage_status"][stage["node_id"]] = merged_p
+                        job["stage_status"][nid] = merged_p
                         if merged_p.get("error"):
-                            raise RuntimeError(f"Provider {stage['node_id']}: {merged_p['error']}")
+                            raise RuntimeError(f"Provider {nid}: {merged_p['error']}")
+                        if merged_p.get("status") == "failed":
+                            raise RuntimeError(f"Provider {nid} failed during layer preparation (no error detail reported)")
+                        if merged_p.get("status") not in pre_download_statuses:
+                            stage_connect_started.pop(nid, None)
                         if merged_p.get("peer_id") and merged_p.get("status") == "serving" and merged_p.get("network_revision") == PETALS_NETWORK_REVISION:
-                            job["stage_status"][stage["node_id"]] = {**merged_p, "status": "serving"}
+                            job["stage_status"][nid] = {**merged_p, "status": "serving"}
                             transport = merged_p.get("transport", "direct")
                             if is_persistent and pool_id:
                                 pool_manager.mark_stage_serving(
                                     pool_id,
-                                    stage["node_id"],
+                                    nid,
                                     peer_id=merged_p["peer_id"],
                                     transport=transport,
                                 )
                             ready.append({**stage, "peer_id": merged_p["peer_id"], "transport": transport})
+                    else:
+                        # Still awaiting first matching job heartbeat from provider
+                        pass
+
+                    cur_state = job["stage_status"].get(nid, {})
+                    cur_status = cur_state.get("status") or "assigning"
+                    if cur_status in pre_download_statuses:
+                        started_at = stage_connect_started.setdefault(nid, time.monotonic())
+                        stalled_for = time.monotonic() - started_at
+                        if stalled_for >= connect_timeout:
+                            step = cur_state.get("connect_step") or (cur_state.get("progress") or {}).get("connect_step")
+                            target_bootstrap = cur_state.get("bootstrap") or health.get("bootstrap") or []
+                            bootstrap_hint = f" (bootstrap: {target_bootstrap[0]})" if target_bootstrap else ""
+                            step_hint = f" at step '{step}'" if step else ""
+                            err_msg = (
+                                f"Provider {nid} (layers {stage['start']}–{stage['end'] - 1}) timed out after "
+                                f"{int(stalled_for)}s stuck in '{cur_status}'{step_hint} before model download started"
+                                f"{bootstrap_hint}. Verify coordinator DHT reachability (TCP 31331 / security group) or WSS relay."
+                            )
+                            job["stage_status"][nid] = {**cur_state, "status": "failed", "error": err_msg}
+                            store.save(job)
+                            raise RuntimeError(err_msg)
 
                 if reassigned:
                     await asyncio.sleep(1)

@@ -593,6 +593,16 @@ def serve(request):
             )
     except Exception as exc:
         _slice_log(f"Range prefetch failed ({exc}); falling back to upstream Petals download")
+        _write_progress(
+            "/state/slice_progress.json",
+            {
+                "job_id": request.get("job_id", ""),
+                "phase": "loading",
+                "mode": "whole_shard",
+                "fallback_reason": str(exc)[:300],
+                "updated_at": int(time.time()),
+            },
+        )
         model_source = spec["model_id"]
         model_revision = spec["revision"]
 

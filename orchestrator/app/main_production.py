@@ -2006,9 +2006,16 @@ async def handle_seeder_message(node_id: str, data: dict):
             raw_lp = data["layer_progress"]
             manager.seeder_info[node_id]["layer_progress"] = {
                 key: raw_lp[key]
-                for key in ("phase", "downloaded_bytes", "total_bytes", "percent", "speed_bps", "log_tail", "updated_at")
+                for key in (
+                    "job_id", "phase", "downloaded_bytes", "total_bytes", "percent",
+                    "speed_bps", "log_tail", "updated_at", "download_mode",
+                    "assigned_layer_bytes", "whole_shard_bytes", "expected_shards",
+                    "sharded", "cached_bytes", "from_cache", "connect_step", "fallback_reason",
+                )
                 if key in raw_lp
             }
+        elif "layer_progress" in data and data.get("layer_progress") is None:
+            manager.seeder_info[node_id].pop("layer_progress", None)
         if data.get("profile"):
             incoming_profile = sanitize_provider_profile(data["profile"])
             manager.seeder_info[node_id]["profile"] = incoming_profile

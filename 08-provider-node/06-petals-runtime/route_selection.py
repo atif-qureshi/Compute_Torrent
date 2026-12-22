@@ -63,11 +63,18 @@ class RelayHandle:
             self.thread.join(timeout=5)
 
 
-def prepare_route(request, direct_probe=None, relay_factory=RelayHandle):
+def prepare_route(request, direct_probe=None, relay_factory=RelayHandle, on_step=None, direct_probe_timeout=15):
     """Require positive reverse reachability before preferring LAN over WSS."""
     # Legacy gateway health included bare /tcp endpoints alongside /p2p IDs.
     # Passing even one bare endpoint makes the pinned daemon reject the entire
     # initial_peers list before it can perform any reachability checks.
+    def _step(text):
+        if callable(on_step):
+            try:
+                on_step(text)
+            except Exception:
+                pass
+
     peers = request.get("bootstrap", [])
     if not isinstance(peers, list):
         raise ValueError("Gateway bootstrap must be a list")
@@ -83,18 +90,33 @@ def prepare_route(request, direct_probe=None, relay_factory=RelayHandle):
     if not lease:
         if policy == "relay":
             raise ValueError("Relay was requested but not configured")
+        _step("Using direct coordinator route")
         return {**request, "transport": "direct"}, None
     if policy != "relay":
+        _step("Checking direct route reachability")
         if direct_probe is None:
             from petals.server.reachability import check_direct_reachability
             direct_probe = check_direct_reachability
-        try:
-            reachable = direct_probe(initial_peers=request["bootstrap"], max_peers=1,
-                host_maddrs=["/ip4/0.0.0.0/tcp/31330"], announce_maddrs=request["advertise_maddrs"],
-                use_relay=False, use_auto_relay=False, auto_nat=False,
-                nat_port_map=False, startup_timeout=10)
-        except Exception:
-            reachable = False
+        result_box = {"reachable": False}
+        done = threading.Event()
+
+        def _run_probe():
+            try:
+                result_box["reachable"] = bool(direct_probe(
+                    initial_peers=request["bootstrap"], max_peers=1,
+                    host_maddrs=["/ip4/0.0.0.0/tcp/31330"], announce_maddrs=request["advertise_maddrs"],
+                    use_relay=False, use_auto_relay=False, auto_nat=False,
+                    nat_port_map=False, startup_timeout=10,
+                ))
+            except Exception:
+                result_box["reachable"] = False
+            finally:
+                done.set()
+
+        probe_thread = threading.Thread(target=_run_probe, daemon=True)
+        probe_thread.start()
+        done.wait(timeout=direct_probe_timeout)
+        reachable = bool(done.is_set() and result_box["reachable"])
         if reachable is True:
             return {**request, "transport": "direct"}, None
         if policy == "direct":
@@ -102,6 +124,7 @@ def prepare_route(request, direct_probe=None, relay_factory=RelayHandle):
     peer_ids = {p.rsplit("/p2p/", 1)[-1] for p in request["bootstrap"] if "/p2p/" in p}
     if len(peer_ids) != 1 or not re.fullmatch(r"[A-Za-z0-9]{16,128}", next(iter(peer_ids), "")):
         raise ValueError("Relay bootstrap requires one expected gateway identity")
+    _step("Connecting to authenticated WSS relay")
     handle = relay_factory(lease)
     handle.start()
     try:

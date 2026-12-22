@@ -66,6 +66,11 @@ def compute_stage_progress(
     expected_shards=None,
     sharded: bool = False,
     log_tail=None,
+    job_id=None,
+    download_mode=None,
+    assigned_layer_bytes=None,
+    whole_shard_bytes=None,
+    fallback_reason=None,
 ):
     """Build backward-compatible per-stage download progress from actual bytes."""
     total = int(expected_bytes) if int(expected_bytes or 0) > 0 else int(weights_bytes or 0)
@@ -89,6 +94,16 @@ def compute_stage_progress(
         "log_tail": list(log_tail or []),
         "updated_at": int(time.time()),
     }
+    if job_id:
+        payload["job_id"] = job_id
+    if download_mode:
+        payload["download_mode"] = download_mode
+    if isinstance(assigned_layer_bytes, int) and assigned_layer_bytes > 0:
+        payload["assigned_layer_bytes"] = assigned_layer_bytes
+    if isinstance(whole_shard_bytes, int) and whole_shard_bytes > 0:
+        payload["whole_shard_bytes"] = whole_shard_bytes
+    if fallback_reason:
+        payload["fallback_reason"] = str(fallback_reason)[:300]
     if expected_shards:
         payload["expected_shards"] = list(expected_shards)
     if sharded:
@@ -443,9 +458,12 @@ class PetalsControl:
             except OSError:
                 log_tail = []
         status_name = result.get("status")
-        if status_name in {"loading", "starting", "serving"}:
+        if status_name in {"connecting", "loading", "starting", "serving"}:
             weights_bytes = 0
             expected_bytes = 0
+            assigned_layer_bytes = None
+            whole_shard_bytes = 0
+            download_mode = None
             expected_shards = []
             expected_shard_sizes = {}
             sharded = False
@@ -459,6 +477,11 @@ class PetalsControl:
                     model_id = spec.get("model_id")
                     weights_bytes = int(spec.get("weights_bytes") or 0)
                     expected_bytes = int(stage_data.get("expected_bytes") or 0)
+                    raw_assigned = stage_data.get("assigned_layer_bytes")
+                    if isinstance(raw_assigned, int) and raw_assigned > 0:
+                        assigned_layer_bytes = raw_assigned
+                    whole_shard_bytes = int(stage_data.get("whole_shard_bytes") or 0)
+                    download_mode = stage_data.get("download_mode")
                     raw_shards = stage_data.get("expected_shards")
                     if isinstance(raw_shards, list):
                         expected_shards = [str(s) for s in raw_shards if isinstance(s, str) and s]
@@ -468,31 +491,65 @@ class PetalsControl:
                     sharded = bool(stage_data.get("sharded"))
                 except Exception:
                     pass
+            if status_name == "connecting":
+                target_bytes = (
+                    assigned_layer_bytes
+                    if download_mode == "layer_slice" and assigned_layer_bytes
+                    else (expected_bytes or whole_shard_bytes or weights_bytes or None)
+                )
+                connecting_payload = {
+                    "job_id": self.job_id,
+                    "phase": "connecting",
+                    "downloaded_bytes": None,
+                    "total_bytes": target_bytes,
+                    "percent": None,
+                    "speed_bps": 0,
+                    "log_tail": log_tail,
+                    "updated_at": int(time.time()),
+                }
+                if download_mode:
+                    connecting_payload["download_mode"] = download_mode
+                if assigned_layer_bytes:
+                    connecting_payload["assigned_layer_bytes"] = assigned_layer_bytes
+                if whole_shard_bytes:
+                    connecting_payload["whole_shard_bytes"] = whole_shard_bytes
+                if result.get("connect_step"):
+                    connecting_payload["connect_step"] = result["connect_step"]
+                result["progress"] = connecting_payload
+                return result
             slice_progress_file = folder / "slice_progress.json"
             slice_data = None
+            slice_fallback_reason = None
             if slice_progress_file.is_file():
                 try:
                     candidate = json.loads(slice_progress_file.read_text(encoding="utf-8"))
-                    if (
-                        isinstance(candidate, dict)
-                        and candidate.get("job_id") == self.job_id
-                        and int(candidate.get("total_bytes") or 0) > 0
-                    ):
-                        slice_data = candidate
+                    if isinstance(candidate, dict) and candidate.get("job_id") == self.job_id:
+                        if candidate.get("mode") == "whole_shard":
+                            download_mode = "whole_shard"
+                            slice_fallback_reason = candidate.get("fallback_reason")
+                            if whole_shard_bytes > 0:
+                                expected_bytes = whole_shard_bytes
+                        elif int(candidate.get("total_bytes") or 0) > 0:
+                            slice_data = candidate
                 except Exception:
                     slice_data = None
             if slice_data is not None:
                 slice_files = slice_data.get("layer_files")
+                slice_total = int(slice_data.get("total_bytes") or 0)
                 result["progress"] = compute_stage_progress(
                     phase=status_name,
                     downloaded_bytes=int(slice_data.get("downloaded_bytes") or 0),
-                    expected_bytes=int(slice_data.get("total_bytes") or 0),
+                    expected_bytes=slice_total,
                     weights_bytes=weights_bytes,
                     cached_bytes=int(slice_data.get("cached_bytes") or 0),
                     speed_bps=int(slice_data.get("speed_bps") or 0),
                     expected_shards=slice_files if isinstance(slice_files, list) else expected_shards,
                     sharded=True,
                     log_tail=log_tail,
+                    job_id=self.job_id,
+                    download_mode="layer_slice",
+                    assigned_layer_bytes=slice_total,
+                    whole_shard_bytes=whole_shard_bytes or None,
                 )
             else:
                 probe = self._dl_probe if isinstance(getattr(self, "_dl_probe", None), dict) and self._dl_probe.get("job_id") == self.job_id else {
@@ -501,6 +558,11 @@ class PetalsControl:
                 now_mono = time.monotonic()
                 should_probe = (status_name in {"loading", "starting"} and now_mono - probe.get("ts", 0.0) >= 6.0) or (
                     status_name == "serving" and probe.get("cached_bytes") is None
+                )
+                effective_expected = (
+                    whole_shard_bytes
+                    if download_mode == "whole_shard" and whole_shard_bytes > 0
+                    else (assigned_layer_bytes if download_mode == "layer_slice" and assigned_layer_bytes else expected_bytes)
                 )
                 if model_id and self.container and should_probe:
                     slug = "models--" + str(model_id).replace("/", "--")
@@ -541,8 +603,8 @@ class PetalsControl:
                     try:
                         out = command(["docker", "exec", self.container, "python", "-c", py_probe], timeout=4)
                         new_bytes = int((out or "0").strip().splitlines()[-1])
-                        if expected_bytes > 0 and expected_shards:
-                            new_bytes = min(new_bytes, expected_bytes)
+                        if effective_expected > 0 and expected_shards:
+                            new_bytes = min(new_bytes, effective_expected)
                         initial_cached = probe.get("cached_bytes")
                         if initial_cached is None:
                             initial_cached = new_bytes
@@ -564,13 +626,18 @@ class PetalsControl:
                 result["progress"] = compute_stage_progress(
                     phase=status_name,
                     downloaded_bytes=dl_bytes,
-                    expected_bytes=expected_bytes,
+                    expected_bytes=effective_expected,
                     weights_bytes=weights_bytes,
                     cached_bytes=cached_bytes,
                     speed_bps=int(probe.get("speed_bps") or 0),
                     expected_shards=expected_shards,
                     sharded=sharded,
                     log_tail=log_tail,
+                    job_id=self.job_id,
+                    download_mode=download_mode or "whole_shard",
+                    assigned_layer_bytes=assigned_layer_bytes,
+                    whole_shard_bytes=whole_shard_bytes or None,
+                    fallback_reason=slice_fallback_reason,
                 )
         elif log_tail:
             result["progress"] = {
