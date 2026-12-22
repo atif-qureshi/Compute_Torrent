@@ -355,48 +355,70 @@ def current_host_lan_state() -> dict:
 app.state.current_host_lan_state = current_host_lan_state
 
 
+def _read_provider_update_manifest() -> Optional[dict]:
+    """Read and validate the latest provider update manifest from disk (if present)."""
+    manifest_file = PROVIDER_UPDATE_DIR / "manifest.json"
+    if not manifest_file.is_file():
+        return None
+    try:
+        manifest = json.loads(manifest_file.read_text(encoding="utf-8-sig"))
+    except Exception:
+        return None
+    if not isinstance(manifest, dict):
+        return None
+    filename = str(manifest.get("filename") or "").strip()
+    sha256 = str(manifest.get("sha256") or "").strip().lower()
+    version = str(manifest.get("version") or "").strip()
+    if not filename or not version or not re.fullmatch(r"[0-9a-f]{64}", sha256):
+        return None
+    package = PROVIDER_UPDATE_DIR / filename
+    if not package.is_file():
+        return None
+    actual_size = package.stat().st_size
+    expected_size = int(manifest.get("size") or 0)
+    if expected_size and actual_size != expected_size:
+        return None
+    return {
+        **manifest,
+        "version": version,
+        "filename": filename,
+        "sha256": sha256,
+        "size": actual_size,
+    }
+
+
 @app.get("/api/provider-update/manifest")
 def provider_update_manifest():
     """Return the JSON manifest for the latest provider installer."""
-    manifest_file = PROVIDER_UPDATE_DIR / "manifest.json"
-    if not manifest_file.is_file():
-        raise HTTPException(404, "No provider update available")
-    try:
-        import json as _json
-        manifest = _json.loads(manifest_file.read_text(encoding="utf-8-sig"))
-    except Exception:
-        raise HTTPException(503, "Provider update manifest is unreadable")
-    if not isinstance(manifest, dict) or not manifest.get("filename") or not manifest.get("sha256"):
-        raise HTTPException(503, "Provider update manifest is malformed")
-    return manifest
+    manifest = _read_provider_update_manifest()
+    if manifest is None:
+        manifest_file = PROVIDER_UPDATE_DIR / "manifest.json"
+        if not manifest_file.is_file():
+            raise HTTPException(404, "No provider update available")
+        raise HTTPException(503, "Provider update manifest or package is invalid")
+    return JSONResponse(content=manifest, headers={"Cache-Control": "no-store"})
 
 
 @app.get("/api/provider-update/download")
 def provider_update_download():
-    """Stream the latest provider installer (.exe) file."""
-    manifest_file = PROVIDER_UPDATE_DIR / "manifest.json"
-    if not manifest_file.is_file():
-        raise HTTPException(404, "No provider update available")
-    try:
-        import json as _json
-        manifest = _json.loads(manifest_file.read_text(encoding="utf-8-sig"))
-    except Exception:
-        raise HTTPException(503, "Provider update manifest is unreadable")
-    filename = manifest.get("filename", "")
-    if not filename:
-        raise HTTPException(503, "Provider update manifest missing filename")
+    """Stream the latest provider installer (.exe) file with Range/resume support."""
+    manifest = _read_provider_update_manifest()
+    if manifest is None:
+        manifest_file = PROVIDER_UPDATE_DIR / "manifest.json"
+        if not manifest_file.is_file():
+            raise HTTPException(404, "No provider update available")
+        raise HTTPException(503, "Provider update package not available or size mismatch")
+    filename = manifest["filename"]
     package = PROVIDER_UPDATE_DIR / filename
-    if not package.is_file():
-        raise HTTPException(503, "Provider update package not found on server")
-    expected_size = manifest.get("size", 0)
-    actual_size = package.stat().st_size
-    if expected_size and actual_size != expected_size:
-        raise HTTPException(503, "Provider update package size mismatch")
     return FileResponse(
         str(package),
         media_type="application/octet-stream",
         filename=filename,
-        headers={"Content-Length": str(actual_size)},
+        headers={
+            "Cache-Control": "no-store",
+            "X-Update-Version": manifest["version"],
+            "X-Update-SHA256": manifest["sha256"],
+        },
     )
 
 
@@ -1901,8 +1923,11 @@ async def websocket_seeder(websocket: WebSocket):
             )
             _emit_admin("INFO", "connection", f"Provider {node_id} connected ({network_mode} from {client_host})", node_id=node_id, details={"network_mode": network_mode, "client_ip": client_host})
             
-            # Send ack
-            await websocket.send_text(json.dumps({
+            # Send ack (include latest provider update manifest if published)
+            latest_update = _read_provider_update_manifest()
+            if latest_update:
+                manager.seeder_info[node_id]["notified_update_sha"] = latest_update["sha256"]
+            ack_payload = {
                 "type": "register_ack",
                 "node_id": node_id,
                 "network_mode": network_mode,
@@ -1910,8 +1935,11 @@ async def websocket_seeder(websocket: WebSocket):
                 "message": f"Registration successful ({network_mode} mode)",
                 "coordinator_endpoints": control_endpoints(),
                 "tasks_completed": tasks_completed,
-                "credits_earned": credits_earned
-            }))
+                "credits_earned": credits_earned,
+            }
+            if latest_update:
+                ack_payload["latest_provider_update"] = latest_update
+            await websocket.send_text(json.dumps(ack_payload))
             
             # Try allocating tasks
             await allocate_pending_tasks()
@@ -2042,6 +2070,13 @@ async def handle_seeder_message(node_id: str, data: dict):
             MOCK_SEEDERS[node_id]["status"] = data.get("state", "online")
             if isinstance(latency_val, (int, float)):
                 MOCK_SEEDERS[node_id]["latency_ms"] = round(float(latency_val), 1)
+        latest_update = _read_provider_update_manifest()
+        if latest_update and manager.seeder_info.get(node_id, {}).get("notified_update_sha") != latest_update["sha256"]:
+            manager.seeder_info[node_id]["notified_update_sha"] = latest_update["sha256"]
+            await manager.send_to_seeder(
+                {"type": "provider_update_available", "manifest": latest_update},
+                node_id,
+            )
         _emit_admin(
             "DEBUG",
             "heartbeat",
