@@ -3,7 +3,7 @@
 **Date:** 2026-12-22  
 **Target Workload:** `HuggingFaceTB/SmolLM-1.7B` (Revision `d7449ff7241c863f3e8accc475155f0f97afa011`, 24 Transformer layers, 2 safetensors shards totaling `6.38 GB`)  
 **Deployment Topology:** Coordinator, Petals DHT/WSS Gateway, Submitter Portal, and Database hosted on AWS EC2 (`3.107.53.87`, Caddy TLS/WSS ingress); remote Windows provider nodes running the packaged `ComputeTorrent_Seeder.exe` desktop app.  
-**Latest Commit on `origin/main`:** `79f3a0e`
+**Latest Commit on `origin/main`:** `f84fb7f` (plus doc update)
 
 ---
 
@@ -17,7 +17,7 @@ This document records all root causes diagnosed, code fixes implemented, tests a
 3. **True partial-layer downloading on both Providers and AWS Gateway:** Providers download and load only their assigned Transformer layers (`~1.5–2.75 GiB` per node instead of full `6.38 GB`), and the AWS EC2 Petals gateway downloads only non-layer embedding/norm weights (`384.0 MiB` instead of `6.38 GB`).
 4. **Persistent cached-layer affinity across runs and server restarts:** Orchestrator reuses the last verified serving split for the same provider set from SQLite history, preventing unnecessary multi-GB re-downloads caused by micro-benchmark jitter or container restarts.
 5. **AWS WAN / WSS Relay stability & DHT reliability:** Resolved WSS `1009 (message too big)` frame limits, `max_streams=16` exhaustion, Petals `/routes/probe` failures, `20s` DHT record expiry during CPU inference, and WAN RPC timeouts.
-6. **AWS EC2 Disk Recovery:** Freed `11+ GB` on EC2 (from `86%` full / `4.1 GB` free down to `49%` used / `15 GB` free) while preserving the lightweight `385 MB` client non-layer cache and keeping all provider PC caches intact.
+6. **AWS EC2 Disk Recovery & Benchmark Lockout:** Freed `11+ GB` on EC2 (now `14 GB` free / `53%` used), disabled single-node coordinator benchmarking across UI, orchestrator, and gateway so EC2 never re-downloads full `6.38 GB` checkpoints or swaps on its `1.9 GiB` RAM, and verified full **32/32 token** end-to-end distributed generation across all 3 remote Windows providers.
 
 ---
 
@@ -115,7 +115,40 @@ This document records all root causes diagnosed, code fixes implemented, tests a
 
 ---
 
-## 3. Provider Desktop Releases Published to EC2
+### 2.7 Disable Single-Node Coordinator Benchmark & Prevent EC2 Swap Stall (`f84fb7f`)
+- **Problem:** After all `32/32` distributed tokens completed cleanly on live run `3b77ad6951d9473a84a7edd662ed0bbd`, the run entered `Measuring performance` (`benchmarking`) and stalled because `benchmark: true` caused the EC2 gateway (only `1.9 GiB` RAM + `4 GiB` swap) to re-download the full `6.38 GB` model and thrash swap running a single-node CPU baseline.
+- **Fixes:**
+  - `01-submitter-portal/` & `Website/` (`pages/inference.tsx`, `lib/recipe.ts`, `components/RunDetail.tsx`): Removed the user-facing "Compare with a local CPU baseline" checkbox and locked `benchmark: false` across new runs, recipe validation, and Playground submissions.
+  - `orchestrator/app/distributed.py` & `08-provider-node/06-petals-runtime/generate_job.py`: Enforced `benchmark = False` by default unless explicitly opted in via operator env `COMPUTETORRENT_ALLOW_COORDINATOR_BENCHMARK=1`.
+  - Deployed updated `orchestrator`, `portal`, `website`, and `petals` on EC2 and deleted the `6.3 GB` benchmark download cache (restoring `14 GB` free / `53%` disk usage).
+
+---
+
+## 3. Live End-to-End Verification & Hardware Findings
+
+### Verified Distributed Run (`3b77ad6951d9473a84a7edd662ed0bbd`)
+- **Model:** `HuggingFaceTB/SmolLM-1.7B@d7449ff7241c863f3e8accc475155f0f97afa011` (`float32`, 24 layers across 3 remote Windows PCs via AWS EC2 WSS relay)
+- **Cache Hit & Startup:** `13.97s` model load time (`100%` cached layers via `cached_layer_affinity`, `384 MiB` client non-layer cache on EC2)
+- **Generated Output (`32/32` tokens):**
+  > *"Imagine a computer as a busy person at a restaurant. If the restaurant has too many customers, the server can't handle them all. So, the computer shares"*
+- **Measured Metrics:**
+  - Finite logits: `100.0%` · Perplexity: `2.517` · Token confidence: `45.99%`
+  - Prefill latency (24 layers on CPU + WAN): `99.41s`
+  - Per-stage steady-state decode latency:
+    - `seeder-c5b542bf` (`i5-4590`, Layers `0–10`, `2.75 GiB`): `~0.48s / tok`
+    - `seeder-0354b6c4` (`i5-4460`, Layers `11–16`, `1.50 GiB`): `~0.48–0.52s / tok`
+    - `seeder-39f0d71f` (`i5-6300U`, Layers `17–23`, `1.75 GiB`): `~1.03s / tok`
+    - Combined decode speed: `~2.0s / tok` (`~0.5 tok/s` decode; `0.18 tok/s` overall including prefill)
+
+### Provider GPU / CUDA Hardware Verification
+- `seeder-0354b6c4` (`i5-4460`): `AMD Radeon R7 200 Series` (`2048 MiB`) + `Intel HD Graphics 4600` (`1024 MiB`) → `CUDA: False`
+- `seeder-c5b542bf` (`i5-4590`): `AMD Radeon R7 200 Series` (`2048 MiB`) + `Intel HD Graphics 4600` (`1024 MiB`) → `CUDA: False`
+- `seeder-39f0d71f` (`i5-6300U`): `Intel HD Graphics 520` (`1024 MiB`) → `CUDA: False`
+- **Conclusion:** CUDA requires an NVIDIA GPU (GTX/RTX with ≥4 GB VRAM + Docker GPU runtime). Legacy 2 GB AMD Radeon R7 200 Series and Intel HD integrated graphics are accurately detected by the provider app and cleanly run in CPU mode.
+
+---
+
+## 4. Provider Desktop Releases Published to EC2
 
 | Release Version | Key Changes | Rollout Status |
 |---|---|---|
@@ -125,7 +158,7 @@ This document records all root causes diagnosed, code fixes implemented, tests a
 
 ---
 
-## 4. Automated Test Verification
+## 5. Automated Test Verification
 
 All **11 regression and unit tests** pass (`py -m unittest`):
 
@@ -145,7 +178,7 @@ All **11 regression and unit tests** pass (`py -m unittest`):
 
 ---
 
-## 5. Commit History (`origin/main`)
+## 6. Commit History (`origin/main`)
 
 | Commit | Summary |
 |---|---|
@@ -156,3 +189,5 @@ All **11 regression and unit tests** pass (`py -m unittest`):
 | `bd59864` | Petals DHT `300s` expiry, resilient announcer, WSS relay limits (`16 KiB`/`4 MiB`/`64` streams), WAN timeouts, `autoupdate3` |
 | `cf64a36` | Persistent `cached_layer_affinity` placement across restarts + regression test |
 | `79f3a0e` | Pass `past_jobs=store.all()` into `_try_dispatch_job` placement |
+| `34a4a15` | Add missing `import time` in `gateway.py` and initial engineering summary doc |
+| `f84fb7f` | Disable coordinator single-node benchmark by default in UI, orchestrator, and gateway |
