@@ -164,7 +164,7 @@ export default function RunDetail({ job }: { job: any }) {
         max_new_tokens: s.max_new_tokens ?? 32,
         min_peers: s.min_peers ?? 2,
         max_peers: s.max_peers ?? 4,
-        benchmark: true,
+        benchmark: false,
       }
       const res = await request('/api/ct/distributed/jobs', {
         method: 'POST',

@@ -284,15 +284,6 @@ export default function Studio() {
                     />
                   </label>
                 </div>
-                <label className="inline-actions">
-                  <input
-                    type="checkbox"
-                    checked={recipe.benchmark}
-                    disabled={busy}
-                    onChange={e => update('benchmark', e.target.checked)}
-                  />
-                  Compare with a local CPU baseline <small>Measures baseline token-match accuracy &amp; speedup.</small>
-                </label>
               </>
             )}
 
@@ -305,7 +296,6 @@ export default function Studio() {
                     ['New tokens', recipe.max_new_tokens],
                     ['Providers', `${recipe.min_peers}–${recipe.max_peers}`],
                     ['Eligible now', unavailable ? 'Unknown' : eligible.length],
-                    ['Baseline comparison', recipe.benchmark ? 'Enabled' : 'Disabled'],
                   ].map(([k, v]) => (
                     <div key={String(k)}>
                       <dt>{k}</dt>

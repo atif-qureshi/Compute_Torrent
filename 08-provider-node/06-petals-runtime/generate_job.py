@@ -558,7 +558,8 @@ def _execute(job, progress, managers):
         "stage_rpc_timings": rpc_timings,
     }
 
-    if spec.get("benchmark", False):
+    allow_bench = os.getenv("COMPUTETORRENT_ALLOW_COORDINATOR_BENCHMARK", "0").strip().lower() in {"1", "true", "yes"}
+    if spec.get("benchmark", False) and allow_bench:
         from transformers import AutoModelForCausalLM
 
         _emit(progress, "benchmarking", {

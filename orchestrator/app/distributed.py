@@ -97,7 +97,8 @@ def parse_manifest(content, format="json", extra_catalog: Optional[Dict[str, dic
         raise ValueError("max_peers must be at least min_peers")
     if type(value.get("benchmark", False)) is not bool:
         raise ValueError("benchmark must be true or false")
-    value["benchmark"] = value.get("benchmark", False)
+    allow_bench = os.getenv("COMPUTETORRENT_ALLOW_COORDINATOR_BENCHMARK", "0").strip().lower() in {"1", "true", "yes"}
+    value["benchmark"] = bool(value.get("benchmark", False)) and allow_bench
     return {**value, "model_id": model_id, "revision": revision, "prompt": prompt.strip()}
 
 

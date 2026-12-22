@@ -1,5 +1,5 @@
 export type Recipe = {model_id:string;revision:string;prompt:string;max_new_tokens:number;min_peers:number;max_peers:number;benchmark:boolean}
-export const initialRecipe:Recipe={model_id:'',revision:'main',prompt:'',max_new_tokens:32,min_peers:2,max_peers:4,benchmark:true}
+export const initialRecipe:Recipe={model_id:'',revision:'main',prompt:'',max_new_tokens:32,min_peers:2,max_peers:4,benchmark:false}
 export function validateRecipe(value:any,catalog:any[]):Recipe {
  if(!value||typeof value!=='object'||Array.isArray(value))throw new Error('The recipe must be an object with named fields.')
  const allowed=['model_id','revision','prompt','max_new_tokens','min_peers','max_peers','benchmark','layers','hidden_size','label','weights_bytes']
@@ -11,7 +11,7 @@ export function validateRecipe(value:any,catalog:any[]):Recipe {
  for(const [key,min,max] of [['max_new_tokens',1,128],['min_peers',1,8],['max_peers',2,8]] as const){if(!Number.isInteger(r[key])||r[key]<min||r[key]>max)throw new Error(`${key} must be a whole number between ${min} and ${max}.`)}
  if(r.max_peers<r.min_peers)throw new Error('Maximum providers must be at least the minimum providers.')
  if(typeof r.benchmark!=='boolean')throw new Error('Benchmark must be true or false.')
- return {model_id:r.model_id,revision:r.revision,prompt:r.prompt.trim(),max_new_tokens:r.max_new_tokens,min_peers:r.min_peers,max_peers:r.max_peers,benchmark:r.benchmark}
+ return {model_id:r.model_id,revision:r.revision,prompt:r.prompt.trim(),max_new_tokens:r.max_new_tokens,min_peers:r.min_peers,max_peers:r.max_peers,benchmark:false}
 }
 export function parseRecipe(text:string,format:string,catalog:any[]):Recipe {
  if(new TextEncoder().encode(text).length>65536)throw new Error('Upload a recipe smaller than 64 KiB.')
