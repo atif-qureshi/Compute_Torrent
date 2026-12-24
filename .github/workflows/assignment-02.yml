@@ -1,0 +1,23 @@
+﻿name: Docker Compose
+
+on:
+  push:
+    branches:
+      - assignment-02
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Validate Compose
+        run: docker compose -f docker-compose.local.yml config --quiet
+
+      - name: Build Docker images
+        run: docker compose -f docker-compose.local.yml build
