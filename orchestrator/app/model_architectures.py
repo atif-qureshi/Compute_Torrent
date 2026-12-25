@@ -31,10 +31,68 @@ ADAPTERS = {
 }
 
 
+_SUPPORTED_DTYPES = {"", "unknown", "float32", "float16", "bfloat16", "fp32", "fp16", "bf16"}
+_UNSUPPORTED_QUANT_METHODS = {"gptq", "awq", "exl2", "fp8", "gguf", "mlx", "aqlm", "eetq", "hqq", "marlin"}
+
+
+def validate_checkpoint_weights(siblings: Any, repo_name: str = "model") -> dict:
+    """Verify Hugging Face sibling metadata contains Petals-loadable checkpoint weights."""
+    items = [s for s in (siblings or ()) if isinstance(s, dict)]
+    st_files = [
+        (str(s["rfilename"]), int(s["size"]))
+        for s in items
+        if str(s.get("rfilename", "")).endswith(".safetensors")
+        and isinstance(s.get("size"), int) and not isinstance(s.get("size"), bool) and s["size"] > 0
+    ]
+    bin_files = [
+        (str(s["rfilename"]), int(s["size"]))
+        for s in items
+        if str(s.get("rfilename", "")).endswith(".bin")
+        and isinstance(s.get("size"), int) and not isinstance(s.get("size"), bool) and s["size"] > 0
+    ]
+    if st_files:
+        return {
+            "weight_format": "safetensors",
+            "weight_file_count": len(st_files),
+            "weights_bytes": sum(sz for _, sz in st_files),
+        }
+    if bin_files:
+        return {
+            "weight_format": "pytorch_bin",
+            "weight_file_count": len(bin_files),
+            "weights_bytes": sum(sz for _, sz in bin_files),
+        }
+    names = [str(s.get("rfilename", "")).lower() for s in items]
+    if any(n.endswith(".gguf") for n in names):
+        raise ValueError(
+            f"Model '{repo_name}' only contains GGUF weights; Petals requires unquantized .safetensors or .bin checkpoint weights"
+        )
+    if any(n.endswith(".onnx") for n in names):
+        raise ValueError(
+            f"Model '{repo_name}' only contains ONNX weights; Petals requires .safetensors or .bin checkpoint weights"
+        )
+    raise ValueError(
+        f"Model '{repo_name}' does not expose any non-empty .safetensors or .bin checkpoint weight files"
+    )
+
+
 def inspect_hf_config(config: Any) -> dict:
     """Validate a Hugging Face config object and return normalized metadata."""
     if not isinstance(config, dict):
         raise ValueError("Model config must be a JSON object")
+    qcfg = config.get("quantization_config")
+    if isinstance(qcfg, dict):
+        qmethod = str(qcfg.get("quant_method") or qcfg.get("quant_type") or "").strip().lower()
+        if qmethod in _UNSUPPORTED_QUANT_METHODS:
+            raise ValueError(
+                f"Unsupported pre-quantized checkpoint format '{qmethod}'; "
+                "Petals runtime requires unquantized float16/bfloat16/float32 weights"
+            )
+    raw_dtype = str(config.get("torch_dtype") or "unknown").strip().lower()
+    if raw_dtype not in _SUPPORTED_DTYPES:
+        raise ValueError(
+            f"Unsupported model torch_dtype '{raw_dtype}'; supported dtypes: float32, float16, bfloat16"
+        )
     architectures = config.get("architectures")
     if not isinstance(architectures, list) or not architectures or not all(isinstance(x, str) for x in architectures):
         raise ValueError("Model config is missing a valid architectures list")

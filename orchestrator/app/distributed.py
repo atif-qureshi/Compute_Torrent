@@ -103,7 +103,7 @@ def parse_manifest(content, format="json", extra_catalog: Optional[Dict[str, dic
 
 
 def resolve_revision(spec, extra_catalog: Optional[Dict[str, dict]] = None):
-    from model_architectures import inspect_hf_config
+    from model_architectures import inspect_hf_config, validate_checkpoint_weights
     combined_catalog = {**CATALOG, **(extra_catalog or {})}
     model_meta = combined_catalog[spec["model_id"]]
     hf_repo = model_meta.get("source_identifier") or spec["model_id"]
@@ -111,6 +111,24 @@ def resolve_revision(spec, extra_catalog: Optional[Dict[str, dict]] = None):
     try:
         with urllib.request.urlopen(url, timeout=30) as response:
             metadata = json.load(response)
+    except urllib.error.HTTPError as exc:
+        if model_meta.get("is_private"):
+            config = model_meta.get("hf_config") or model_meta.get("model_config")
+            try:
+                architecture = inspect_hf_config(config)
+            except ValueError as config_error:
+                raise RuntimeError(f"Private model architecture preflight failed: {config_error}") from exc
+            return {**spec, **model_meta, **architecture, "weights_bytes": model_meta.get("weights_bytes") or 0}
+        if exc.code in {401, 403}:
+            raise RuntimeError(
+                f"Model '{hf_repo}' is gated or private on Hugging Face (HTTP {exc.code}); "
+                "use a public un-gated model or configure access credentials"
+            ) from exc
+        if exc.code == 404:
+            raise RuntimeError(
+                f"Model '{hf_repo}' at revision '{spec['revision']}' was not found on Hugging Face (HTTP 404)"
+            ) from exc
+        raise RuntimeError(f"Could not resolve model revision from Hugging Face (HTTP {exc.code}): {exc}") from exc
     except Exception as exc:
         if model_meta.get("is_private"):
             config = model_meta.get("hf_config") or model_meta.get("model_config")
@@ -120,6 +138,11 @@ def resolve_revision(spec, extra_catalog: Optional[Dict[str, dict]] = None):
                 raise RuntimeError(f"Private model architecture preflight failed: {config_error}") from exc
             return {**spec, **model_meta, **architecture, "weights_bytes": model_meta.get("weights_bytes") or 0}
         raise RuntimeError(f"Could not resolve model revision from Hugging Face: {exc}") from exc
+    if metadata.get("gated") and not (os.getenv("HF_TOKEN") or os.getenv("HUGGING_FACE_HUB_TOKEN")):
+        raise RuntimeError(
+            f"Model '{hf_repo}' is gated on Hugging Face ('{metadata.get('gated')}'); "
+            "use a public un-gated checkpoint or provide HF_TOKEN"
+        )
     sha = metadata.get("sha", "")
     if not re.fullmatch(r"[a-f0-9]{40}", sha):
         if model_meta.get("is_private"):
@@ -134,6 +157,12 @@ def resolve_revision(spec, extra_catalog: Optional[Dict[str, dict]] = None):
     try:
         with urllib.request.urlopen(config_url, timeout=30) as response:
             hf_config = json.load(response)
+    except urllib.error.HTTPError as exc:
+        if exc.code in {401, 403}:
+            raise RuntimeError(
+                f"Access denied reading config.json for gated/private model '{hf_repo}' (HTTP {exc.code})"
+            ) from exc
+        raise RuntimeError(f"Could not read model config.json for {hf_repo}@{sha} (HTTP {exc.code}): {exc}") from exc
     except Exception as exc:
         raise RuntimeError(f"Could not read model config.json for {hf_repo}@{sha}: {exc}") from exc
     try:
@@ -141,16 +170,26 @@ def resolve_revision(spec, extra_catalog: Optional[Dict[str, dict]] = None):
     except ValueError as exc:
         raise RuntimeError(f"Model architecture preflight failed for {hf_repo}@{sha}: {exc}") from exc
     siblings = metadata.get("siblings") or []
-    st_sizes = [int(s["size"]) for s in siblings if isinstance(s, dict) and str(s.get("rfilename", "")).endswith(".safetensors") and isinstance(s.get("size"), int)]
-    bin_sizes = [int(s["size"]) for s in siblings if isinstance(s, dict) and str(s.get("rfilename", "")).endswith(".bin") and isinstance(s.get("size"), int)]
-    weights_bytes = sum(st_sizes) if st_sizes else sum(bin_sizes)
+    try:
+        weight_info = validate_checkpoint_weights(siblings, hf_repo)
+    except ValueError as exc:
+        raise RuntimeError(f"Model checkpoint preflight failed for {hf_repo}@{sha}: {exc}") from exc
+    weights_bytes = int(weight_info["weights_bytes"])
     shard_manifest = None
     try:
         from shard_metadata import fetch_shard_manifest
         shard_manifest = fetch_shard_manifest(hf_repo, sha, siblings)
     except Exception:
         shard_manifest = None
-    result = {**spec, "revision": sha, **model_meta, **architecture, "weights_bytes": weights_bytes}
+    result = {
+        **spec,
+        "revision": sha,
+        **model_meta,
+        **architecture,
+        "weights_bytes": weights_bytes,
+        "weight_format": weight_info["weight_format"],
+        "weight_file_count": weight_info["weight_file_count"],
+    }
     if shard_manifest is not None:
         result["shard_manifest"] = shard_manifest
     return result
@@ -1665,7 +1704,11 @@ def install(app, manager, get_user_models=None, get_node_owner=None, event_cb=No
             job.pop("queue_position", None)
             job.pop("estimated_wait_seconds", None)
             store.save(job)
-        resolved_spec = await asyncio.to_thread(resolve_revision, job["spec"], extra_catalog)
+        preflight_resolved = job.pop("_preflight_resolved_spec", None)
+        if isinstance(preflight_resolved, dict) and preflight_resolved.get("revision"):
+            resolved_spec = preflight_resolved
+        else:
+            resolved_spec = await asyncio.to_thread(resolve_revision, job["spec"], extra_catalog)
         job["spec"] = resolved_spec
         peers = {n: i for n, i in manager.seeder_info.items() if n in manager.active_seeders}
         if scheduler.execution_mode == "ephemeral":
@@ -1919,6 +1962,48 @@ def install(app, manager, get_user_models=None, get_node_owner=None, event_cb=No
                 _emit("INFO", "task", f"Queued distributed job {job['id'][:10]} (position #{pos}, est. wait {est_wait:.1f}s): {reason}", task_id=job["id"])
             return job
 
+    async def _run_full_preflight(spec, extra_catalog, combined_catalog):
+        """Run complete pre-submit preflight: access, config/adapter/dtype, weights/shards, and cluster hardware."""
+        resolved = await asyncio.to_thread(resolve_revision, spec, extra_catalog)
+        preflight_peers = _preflight_peers(combined_catalog, resolved)
+        plan = baseline_placement({**combined_catalog[spec["model_id"]], **resolved}, preflight_peers)
+        return resolved, plan
+
+    @router.post("/preflight")
+    async def preflight_endpoint(upload: Upload, request: Request):
+        """Validate model access, architecture, checkpoint weights, and cluster hardware before submitting."""
+        await reconcile_stale_sessions()
+        principal = _principal(request)
+        extra_catalog = _user_catalog(principal)
+        combined_catalog = {**CATALOG, **extra_catalog}
+        try:
+            spec = parse_manifest(upload.content, upload.format, extra_catalog=extra_catalog)
+            resolved, plan = await _run_full_preflight(spec, extra_catalog, combined_catalog)
+        except (ValueError, RuntimeError) as exc:
+            return {
+                "ok": False,
+                "reason": str(exc),
+            }
+        return {
+            "ok": True,
+            "model_id": resolved["model_id"],
+            "revision": resolved["revision"],
+            "architecture": resolved.get("architecture"),
+            "adapter_id": resolved.get("adapter_id"),
+            "model_type": resolved.get("model_type"),
+            "dtype": resolved.get("dtype"),
+            "layers": resolved.get("layers"),
+            "hidden_size": resolved.get("hidden_size"),
+            "weights_bytes": resolved.get("weights_bytes"),
+            "weight_format": resolved.get("weight_format"),
+            "sharded": bool((resolved.get("shard_manifest") or {}).get("sharded")),
+            "eligible_providers": len(plan),
+            "planned_layer_ranges": [
+                {"node_id": s["node_id"], "start": s["start"], "end": s["end"], "device": s["device"]}
+                for s in plan
+            ],
+        }
+
     @router.post("/jobs", status_code=202)
     async def submit(upload: Upload, request: Request):
         await reconcile_stale_sessions()
@@ -1931,15 +2016,15 @@ def install(app, manager, get_user_models=None, get_node_owner=None, event_cb=No
         combined_catalog = {**CATALOG, **extra_catalog}
         try:
             spec = parse_manifest(upload.content, upload.format, extra_catalog=extra_catalog)
-            preflight = _preflight_peers(combined_catalog, spec)
-            baseline_placement({**spec, **combined_catalog[spec["model_id"]]}, preflight)
-        except ValueError as exc:
+            resolved_preflight, _ = await _run_full_preflight(spec, extra_catalog, combined_catalog)
+        except (ValueError, RuntimeError) as exc:
             print(f"[SUBMIT_ERROR] 422: {exc}", flush=True)
             raise HTTPException(422, str(exc)) from exc
         job = {
             "id": uuid.uuid4().hex,
             "owner_user_id": principal.user_id if principal else "web-portal",
             "spec": spec,
+            "_preflight_resolved_spec": resolved_preflight,
             "status": "queued",
             "created_at": time.time(),
         }
