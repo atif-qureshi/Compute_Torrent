@@ -1,7 +1,9 @@
 ﻿# ComputeTorrent Seeder - Build Installer Script
 param(
     [switch]$SkipDependencies,
-    [switch]$Clean
+    [switch]$Clean,
+    [string]$SignThumbprint = $env:COMPUTETORRENT_SIGN_THUMBPRINT,
+    [string]$TimestampUrl = "http://timestamp.digicert.com"
 )
 
 Write-Output "🔨 Building ComputeTorrent Seeder Installer"
@@ -86,9 +88,22 @@ removes the application and shortcut while retaining the model cache.
 '@ | Set-Content -Encoding UTF8 (Join-Path $DistPath "README.txt")
     $ReleaseJson = & $PythonCommand.Source -c 'import json, sys; from petals_control import provider_identity, runtime_digest; print(json.dumps(dict(provider_identity(), petals_protocol_version=1, cpu_runtime_digest=runtime_digest(), cuda_runtime_digest=runtime_digest(sys.argv[1]))))' cuda
     if ($LASTEXITCODE -ne 0) { throw "Could not generate provider release metadata." }
+    $ExePath = Join-Path $DistPath 'ComputeTorrent_Seeder.exe'
+    $Signed = $false
+    if ($SignThumbprint) {
+        $SignTool = Get-Command signtool.exe -ErrorAction SilentlyContinue
+        if (-not $SignTool) {
+            throw "SignThumbprint was specified, but signtool.exe was not found in PATH."
+        }
+        Write-Output "Signing executable with Authenticode certificate $SignThumbprint..."
+        & $SignTool.Source sign /sha1 $SignThumbprint /fd SHA256 /tr $TimestampUrl /td SHA256 $ExePath
+        if ($LASTEXITCODE -ne 0) { throw "Authenticode code signing failed for ComputeTorrent_Seeder.exe." }
+        $Signed = $true
+    }
     $Release = $ReleaseJson | ConvertFrom-Json
     $Release | Add-Member -NotePropertyName built_at_utc -NotePropertyValue ([DateTime]::UtcNow.ToString('o'))
-    $Release | Add-Member -NotePropertyName executable_sha256 -NotePropertyValue ((Get-FileHash -LiteralPath (Join-Path $DistPath 'ComputeTorrent_Seeder.exe') -Algorithm SHA256).Hash.ToLowerInvariant())
+    $Release | Add-Member -NotePropertyName signed -NotePropertyValue $Signed
+    $Release | Add-Member -NotePropertyName executable_sha256 -NotePropertyValue ((Get-FileHash -LiteralPath $ExePath -Algorithm SHA256).Hash.ToLowerInvariant())
     $Release | ConvertTo-Json -Depth 4 | Set-Content -Encoding UTF8 (Join-Path $DistPath 'provider-release.json')
     $Archive = Join-Path $DistPath "ComputeTorrent-Seeder-Installer.zip"
     if (Test-Path -LiteralPath $Archive) { Remove-Item -LiteralPath $Archive -Force }

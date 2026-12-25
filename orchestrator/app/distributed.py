@@ -103,7 +103,7 @@ def parse_manifest(content, format="json", extra_catalog: Optional[Dict[str, dic
 
 
 def resolve_revision(spec, extra_catalog: Optional[Dict[str, dict]] = None):
-    from model_architectures import inspect_hf_config
+    from model_architectures import inspect_hf_config, validate_checkpoint_weights
     combined_catalog = {**CATALOG, **(extra_catalog or {})}
     model_meta = combined_catalog[spec["model_id"]]
     hf_repo = model_meta.get("source_identifier") or spec["model_id"]
@@ -111,6 +111,24 @@ def resolve_revision(spec, extra_catalog: Optional[Dict[str, dict]] = None):
     try:
         with urllib.request.urlopen(url, timeout=30) as response:
             metadata = json.load(response)
+    except urllib.error.HTTPError as exc:
+        if model_meta.get("is_private"):
+            config = model_meta.get("hf_config") or model_meta.get("model_config")
+            try:
+                architecture = inspect_hf_config(config)
+            except ValueError as config_error:
+                raise RuntimeError(f"Private model architecture preflight failed: {config_error}") from exc
+            return {**spec, **model_meta, **architecture, "weights_bytes": model_meta.get("weights_bytes") or 0}
+        if exc.code in {401, 403}:
+            raise RuntimeError(
+                f"Model '{hf_repo}' is gated or private on Hugging Face (HTTP {exc.code}); "
+                "use a public un-gated model or configure access credentials"
+            ) from exc
+        if exc.code == 404:
+            raise RuntimeError(
+                f"Model '{hf_repo}' at revision '{spec['revision']}' was not found on Hugging Face (HTTP 404)"
+            ) from exc
+        raise RuntimeError(f"Could not resolve model revision from Hugging Face (HTTP {exc.code}): {exc}") from exc
     except Exception as exc:
         if model_meta.get("is_private"):
             config = model_meta.get("hf_config") or model_meta.get("model_config")
@@ -120,6 +138,11 @@ def resolve_revision(spec, extra_catalog: Optional[Dict[str, dict]] = None):
                 raise RuntimeError(f"Private model architecture preflight failed: {config_error}") from exc
             return {**spec, **model_meta, **architecture, "weights_bytes": model_meta.get("weights_bytes") or 0}
         raise RuntimeError(f"Could not resolve model revision from Hugging Face: {exc}") from exc
+    if metadata.get("gated") and not (os.getenv("HF_TOKEN") or os.getenv("HUGGING_FACE_HUB_TOKEN")):
+        raise RuntimeError(
+            f"Model '{hf_repo}' is gated on Hugging Face ('{metadata.get('gated')}'); "
+            "use a public un-gated checkpoint or provide HF_TOKEN"
+        )
     sha = metadata.get("sha", "")
     if not re.fullmatch(r"[a-f0-9]{40}", sha):
         if model_meta.get("is_private"):
@@ -134,6 +157,12 @@ def resolve_revision(spec, extra_catalog: Optional[Dict[str, dict]] = None):
     try:
         with urllib.request.urlopen(config_url, timeout=30) as response:
             hf_config = json.load(response)
+    except urllib.error.HTTPError as exc:
+        if exc.code in {401, 403}:
+            raise RuntimeError(
+                f"Access denied reading config.json for gated/private model '{hf_repo}' (HTTP {exc.code})"
+            ) from exc
+        raise RuntimeError(f"Could not read model config.json for {hf_repo}@{sha} (HTTP {exc.code}): {exc}") from exc
     except Exception as exc:
         raise RuntimeError(f"Could not read model config.json for {hf_repo}@{sha}: {exc}") from exc
     try:
@@ -141,16 +170,26 @@ def resolve_revision(spec, extra_catalog: Optional[Dict[str, dict]] = None):
     except ValueError as exc:
         raise RuntimeError(f"Model architecture preflight failed for {hf_repo}@{sha}: {exc}") from exc
     siblings = metadata.get("siblings") or []
-    st_sizes = [int(s["size"]) for s in siblings if isinstance(s, dict) and str(s.get("rfilename", "")).endswith(".safetensors") and isinstance(s.get("size"), int)]
-    bin_sizes = [int(s["size"]) for s in siblings if isinstance(s, dict) and str(s.get("rfilename", "")).endswith(".bin") and isinstance(s.get("size"), int)]
-    weights_bytes = sum(st_sizes) if st_sizes else sum(bin_sizes)
+    try:
+        weight_info = validate_checkpoint_weights(siblings, hf_repo)
+    except ValueError as exc:
+        raise RuntimeError(f"Model checkpoint preflight failed for {hf_repo}@{sha}: {exc}") from exc
+    weights_bytes = int(weight_info["weights_bytes"])
     shard_manifest = None
     try:
         from shard_metadata import fetch_shard_manifest
         shard_manifest = fetch_shard_manifest(hf_repo, sha, siblings)
     except Exception:
         shard_manifest = None
-    result = {**spec, "revision": sha, **model_meta, **architecture, "weights_bytes": weights_bytes}
+    result = {
+        **spec,
+        "revision": sha,
+        **model_meta,
+        **architecture,
+        "weights_bytes": weights_bytes,
+        "weight_format": weight_info["weight_format"],
+        "weight_file_count": weight_info["weight_file_count"],
+    }
     if shard_manifest is not None:
         result["shard_manifest"] = shard_manifest
     return result
@@ -543,7 +582,18 @@ def cached_affinity_placement(spec, peers, past_jobs):
     return None
 
 
-def placement(spec, peers, *, calibration=None, policy=None, diagnostics=None, target_requests=1, past_jobs=None):
+def placement(
+    spec,
+    peers,
+    *,
+    calibration=None,
+    policy=None,
+    diagnostics=None,
+    target_requests=1,
+    past_jobs=None,
+    persistent=False,
+    active_sessions=None,
+):
     """Auto uses Sun only with valid native and activation-path measurements."""
     from sun_runtime import sun_plan, CalibrationUnavailable
     from sun_optimizer import Infeasible
@@ -551,6 +601,34 @@ def placement(spec, peers, *, calibration=None, policy=None, diagnostics=None, t
     if policy not in {'auto', 'baseline', 'sun'}:
         raise ValueError('COMPUTETORRENT_PLANNER must be auto, baseline or sun')
     note = diagnostics if diagnostics is not None else {}
+
+    def _attach_sun_shadow(chosen_plan):
+        """Record comparable Sun vs chosen-plan predicted timings when calibration exists."""
+        if calibration is None:
+            return
+        try:
+            s_plan, s_ev = sun_plan(
+                spec, peers, provider_capacity, native_capacity, calibration,
+                baseline_plan=chosen_plan, target_requests=target_requests,
+                persistent=persistent, active_sessions=active_sessions,
+            )
+            note["sun_shadow_comparison"] = {
+                "sun_algorithm": s_ev.get("algorithm"),
+                "sun_estimated_per_token_seconds": s_ev.get("estimated_per_token_seconds"),
+                "baseline_estimated_per_token_seconds": s_ev.get("baseline_estimated_per_token_seconds"),
+                "sun_layer_ranges": [
+                    {"node_id": st["node_id"], "start": st["start"], "end": st["end"]}
+                    for st in s_plan
+                ],
+                "include_prefill_eq8": s_ev.get("include_prefill_eq8"),
+            }
+            if "baseline_estimated_per_token_seconds" in s_ev:
+                note.setdefault("baseline_estimated_per_token_seconds", s_ev["baseline_estimated_per_token_seconds"])
+            if "estimated_per_token_seconds" in s_ev:
+                note.setdefault("estimated_per_token_seconds", s_ev["estimated_per_token_seconds"])
+        except (CalibrationUnavailable, Infeasible, ValueError):
+            pass
+
     reused_plan = cached_affinity_placement(spec, peers, past_jobs) if policy != 'sun' else None
     if reused_plan is not None:
         note.update(
@@ -562,9 +640,10 @@ def placement(spec, peers, *, calibration=None, policy=None, diagnostics=None, t
                           for stage in reused_plan],
             explanation="Reused verified cached layer ranges for the same provider set to avoid re-downloading weights.",
         )
+        _attach_sun_shadow(reused_plan)
         return reused_plan
     manifest = spec.get("shard_manifest")
-    if isinstance(manifest, dict) and manifest.get("sharded"):
+    if policy != 'sun' and isinstance(manifest, dict) and manifest.get("sharded"):
         try:
             plan = shard_aware_placement(spec, peers)
         except ValueError as shard_error:
@@ -583,6 +662,7 @@ def placement(spec, peers, *, calibration=None, policy=None, diagnostics=None, t
                               for stage in plan],
                 explanation="No feasible exclusive shard split; using normal capacity-aware layers. Some weight files may be downloaded on multiple providers.",
             )
+            _attach_sun_shadow(plan)
             return plan
         note.update(
             algorithm="shard_aware_capacity",
@@ -593,6 +673,7 @@ def placement(spec, peers, *, calibration=None, policy=None, diagnostics=None, t
                           for stage in plan],
             explanation="Layer cuts keep every indexed weight shard on one provider; layer ranges may be uneven.",
         )
+        _attach_sun_shadow(plan)
         return plan
     if policy != 'baseline' and calibration is not None:
         try:
@@ -601,7 +682,8 @@ def placement(spec, peers, *, calibration=None, policy=None, diagnostics=None, t
             except ValueError:
                 baseline = None
             plan, evidence = sun_plan(spec, peers, provider_capacity, native_capacity, calibration,
-                                      baseline_plan=baseline, target_requests=target_requests)
+                                      baseline_plan=baseline, target_requests=target_requests,
+                                      persistent=persistent, active_sessions=active_sessions)
             note.update(evidence, predicted_plan_valid=True, requested_policy=policy)
             if (policy == 'auto' and baseline is not None
                     and 'baseline_estimated_per_token_seconds' in evidence
@@ -689,8 +771,54 @@ _SAFE_PROFILE_KEYS = (
     "petals_image_ready", "petals_cuda_ready", "petals_enabled",
     "petals_protocol_version", "petals_network_revision",
     "petals_capacity_protocol", "petals_relay_protocol",
+    "petals_provider_build", "petals_runtime_digest", "petals_cuda_runtime_digest",
     "uptime_seconds", "latency_ms",
 )
+
+
+def provider_release_alignment(profile: dict, latest_manifest: Optional[dict]) -> dict:
+    """Compare a provider's reported build & runtime digest against the coordinator release manifest."""
+    prof = profile if isinstance(profile, dict) else {}
+    provider_build = str(prof.get("petals_provider_build") or "").strip() or None
+    cpu_digest = str(prof.get("petals_runtime_digest") or "").strip() or None
+    cuda_digest = str(prof.get("petals_cuda_runtime_digest") or "").strip() or None
+    if not isinstance(latest_manifest, dict):
+        return {
+            "aligned": True,
+            "stale_build": False,
+            "stale_runtime_digest": False,
+            "provider_build": provider_build,
+            "expected_build": None,
+            "runtime_digest_matched": None,
+            "warning": None,
+        }
+    expected_build = str(latest_manifest.get("version") or latest_manifest.get("petals_provider_build") or "").strip() or None
+    expected_cpu = str(latest_manifest.get("cpu_runtime_digest") or "").strip() or None
+    expected_cuda = str(latest_manifest.get("cuda_runtime_digest") or "").strip() or None
+
+    stale_build = bool(expected_build and provider_build != expected_build)
+    digest_checks = []
+    if expected_cpu and cpu_digest:
+        digest_checks.append(cpu_digest == expected_cpu)
+    if expected_cuda and cuda_digest:
+        digest_checks.append(cuda_digest == expected_cuda)
+    runtime_digest_matched = all(digest_checks) if digest_checks else None
+    stale_runtime_digest = (runtime_digest_matched is False)
+
+    warnings = []
+    if stale_build:
+        warnings.append(f"Provider build {provider_build or 'unknown'} differs from latest release {expected_build}")
+    if stale_runtime_digest:
+        warnings.append("Provider Petals runtime digest does not match latest published release")
+    return {
+        "aligned": not stale_build and not stale_runtime_digest,
+        "stale_build": stale_build,
+        "stale_runtime_digest": stale_runtime_digest,
+        "provider_build": provider_build,
+        "expected_build": expected_build,
+        "runtime_digest_matched": runtime_digest_matched,
+        "warning": "; ".join(warnings) if warnings else None,
+    }
 
 
 def sanitize_shared_profile(profile: dict) -> dict:
@@ -781,6 +909,22 @@ def install(app, manager, get_user_models=None, get_node_owner=None, event_cb=No
 
     stale_stop_sent = {}
     reconcile_task = None
+    rebalance_history = []
+
+    def _record_rebalance(event_type, reason, *, pool_id=None, affected_nodes=None, details=None):
+        entry = {
+            "timestamp": time.time(),
+            "event": event_type,
+            "reason": reason,
+            "pool_id": pool_id,
+            "affected_nodes": list(affected_nodes or []),
+            "details": details or {},
+        }
+        rebalance_history.append(entry)
+        if len(rebalance_history) > 50:
+            del rebalance_history[:-50]
+        _emit("INFO", "rebalance", f"{event_type}: {reason}", details=entry)
+        return entry
 
     async def reconcile_stale_sessions():
         sender = getattr(manager, "send_to_seeder", None)
@@ -828,11 +972,15 @@ def install(app, manager, get_user_models=None, get_node_owner=None, event_cb=No
             state = await asyncio.to_thread(gateway, "/health")
         except Exception:
             state = {"status": "unavailable", "detail": "Start the Petals gateway with the local Compose stack"}
+        manifest_reader = getattr(app.state, "read_provider_update_manifest", None)
+        latest_manifest = manifest_reader() if callable(manifest_reader) else None
+        strict_digest = os.getenv("COMPUTETORRENT_REQUIRE_LATEST_PROVIDER_DIGEST", "0").strip().lower() in {"1", "true", "yes"}
         providers = []
         for node, info in manager.seeder_info.items():
             if node not in manager.active_seeders:
                 continue
             profile = info.get("profile", {})
+            alignment = provider_release_alignment(profile, latest_manifest)
             reason = None
             if (profile.get("petals_protocol_version") != 1
                     or profile.get("petals_network_revision") != PETALS_NETWORK_REVISION):
@@ -843,6 +991,8 @@ def install(app, manager, get_user_models=None, get_node_owner=None, event_cb=No
                 reason = "Start the Docker runtime on this provider"
             elif info.get("busy") or info.get("state") in {"paused", "busy"}:
                 reason = "Provider is busy or paused"
+            elif strict_digest and alignment.get("stale_runtime_digest"):
+                reason = "Provider runtime digest is out of date; update the provider app"
             elif provider_capacity(CATALOG["bigscience/bloom-560m"], info)[0] == 0:
                 reason = "No verified layer capacity; refresh RAM, memory limit, disk and GPU telemetry"
             owner_id = get_node_owner(node) if callable(get_node_owner) else None
@@ -858,14 +1008,93 @@ def install(app, manager, get_user_models=None, get_node_owner=None, event_cb=No
                 "layer_ready": reason is None,
                 "layer_reason": reason,
                 "runtime_installed": bool(profile.get("petals_image_ready")),
+                "release_alignment": alignment,
             })
         return {
             **state,
             "providers": providers,
             "required_network_revision": PETALS_NETWORK_REVISION,
+            "expected_provider_release": (
+                {
+                    "version": latest_manifest.get("version"),
+                    "sha256": latest_manifest.get("sha256"),
+                    "cpu_runtime_digest": latest_manifest.get("cpu_runtime_digest"),
+                    "cuda_runtime_digest": latest_manifest.get("cuda_runtime_digest"),
+                    "signed": bool(latest_manifest.get("signed")),
+                    "checksum_verified": bool(latest_manifest.get("checksum_verified")),
+                }
+                if isinstance(latest_manifest, dict)
+                else None
+            ),
             "scheduler": scheduler.snapshot(),
             "pools": pool_manager.snapshot(),
             "peer_health": failure_detector.snapshot(),
+            "rebalance_history": rebalance_history[-10:],
+        }
+
+    @router.get("/dht")
+    async def dht_discovery(request: Request, prefix: Optional[str] = None, layers: Optional[int] = None):
+        """Return live Petals DHT layer advertisers, health, stale records, and rebalance history."""
+        targets = []
+        if prefix and layers:
+            targets.append({"kind": "query", "id": prefix, "prefix": prefix, "layers": int(layers)})
+        else:
+            for pool_snap in pool_manager.snapshot():
+                if pool_snap.get("state") in {"initializing", "ready", "degraded"}:
+                    targets.append({
+                        "kind": "pool",
+                        "id": pool_snap["pool_id"],
+                        "model_id": pool_snap["model_id"],
+                        "prefix": pool_snap["dht_prefix"],
+                        "layers": int(pool_snap["layers"]),
+                    })
+            for jid in list(running.keys()):
+                try:
+                    jobj = store.get(jid)
+                except Exception:
+                    continue
+                if jobj.get("prefix") and (jobj.get("spec") or {}).get("layers"):
+                    if not any(t["prefix"] == jobj["prefix"] for t in targets):
+                        targets.append({
+                            "kind": "job",
+                            "id": jid,
+                            "model_id": jobj["spec"].get("model_id"),
+                            "prefix": jobj["prefix"],
+                            "layers": int(jobj["spec"]["layers"]),
+                        })
+
+        inspections = []
+        for target in targets:
+            try:
+                dht_info = await asyncio.to_thread(
+                    gateway,
+                    "/dht/inspect",
+                    {"prefix": target["prefix"], "num_blocks": target["layers"]},
+                    20,
+                )
+                inspections.append({**target, **dht_info})
+            except Exception as exc:
+                inspections.append({**target, "error": str(exc)[:300], "coverage_complete": False})
+
+        return {
+            "inspected_at": time.time(),
+            "targets": inspections,
+            "peer_health": failure_detector.snapshot(),
+            "pools": pool_manager.snapshot(),
+            "rebalance_history": rebalance_history[-25:],
+        }
+
+    @router.post("/pools/rebalance")
+    async def trigger_pool_rebalance(request: Request, force: bool = False):
+        """Retire degraded or under-utilized idle persistent pools so next request re-runs CG-BP."""
+        principal = _principal(request)
+        if principal and not principal.is_operator and principal.role != "full_node":
+            raise HTTPException(403, "Operator or Full Node role required to trigger rebalancing")
+        events = await _rebalance_idle_pools(force=force)
+        return {
+            "rebalanced_count": len(events),
+            "events": events,
+            "pools": pool_manager.snapshot(),
         }
 
     def _owns_job(principal, job_obj: dict) -> bool:
@@ -1269,6 +1498,8 @@ def install(app, manager, get_user_models=None, get_node_owner=None, event_cb=No
                             job["metrics"] = {**prev_metrics, **job["metrics"]}
                         if response["status"] == "completed":
                             job.pop("partial_result", None)
+                            job.pop("_checkpoint_token_ids", None)
+                            job.pop("resume_from_token_ids", None)
                             _emit("INFO", "task", f"Distributed job {job['id'][:10]} completed ({job.get('metrics', {}).get('generated_tokens', 0)} tokens)", task_id=job["id"])
                         else:
                             _emit("ERROR", "task", f"Distributed job {job['id'][:10]} failed: {job.get('error') or 'gateway failure'}", task_id=job["id"])
@@ -1280,7 +1511,22 @@ def install(app, manager, get_user_models=None, get_node_owner=None, event_cb=No
                                 job.setdefault("stage_status", {})[nid] = {**cur_p, **({"progress": cur_lp} if isinstance(cur_lp, dict) and cur_lp and "progress" not in cur_p else {})}
                         if isinstance(response.get("gateway_log_tail"), list):
                             job["gateway_log_tail"] = response["gateway_log_tail"]
-                        from sun_runtime import record_calibration
+                        route_proof = response.get("route_proof") or (job.get("metrics") or {}).get("route_proof")
+                        if isinstance(route_proof, dict):
+                            job["route_proof"] = route_proof
+                            if not route_proof.get("all_stages_matched"):
+                                opt = job.setdefault("optimizer", {})
+                                opt["predicted_plan_valid"] = False
+                                opt.setdefault("execution_deviations", []).append({
+                                    "reason": "dht_route_mismatch",
+                                    "mismatched_stages": route_proof.get("mismatched_stages") or [],
+                                })
+                        from sun_runtime import evaluate_plan_vs_actual, record_calibration
+                        try:
+                            if response["status"] == "completed":
+                                job.setdefault("optimizer", {})["evaluation"] = evaluate_plan_vs_actual(job)
+                        except Exception as eval_error:
+                            job.setdefault("optimizer", {})["evaluation_error"] = str(eval_error)[:300]
                         try:
                             store.save_calibrations(record_calibration(job,
                                 {n:i for n,i in manager.seeder_info.items() if n in manager.active_seeders}, native_capacity, previous_records=store.calibrations()))
@@ -1295,6 +1541,11 @@ def install(app, manager, get_user_models=None, get_node_owner=None, event_cb=No
                     job["progress"] = response.get("progress", 0)
                     if response.get("partial_result") is not None:
                         job["partial_result"] = response["partial_result"]
+                    if isinstance(response.get("generated_token_ids"), list) and response["generated_token_ids"]:
+                        job["_checkpoint_token_ids"] = [
+                            int(t) for t in response["generated_token_ids"]
+                            if isinstance(t, int) and not isinstance(t, bool) and t >= 0
+                        ]
                     if isinstance(response.get("gateway_log_tail"), list):
                         job["gateway_log_tail"] = response["gateway_log_tail"]
                     live_metrics = {
@@ -1336,10 +1587,20 @@ def install(app, manager, get_user_models=None, get_node_owner=None, event_cb=No
                 if not should_retry:
                     raise RuntimeError(f"{mid_error}. Recovery stopped ({retry_reason}); resubmit to restart.")
 
+                recovery_started = time.monotonic()
                 job["status"] = "recovering"
                 store.save(job)
                 _emit("WARNING", "block", f"Recovering job {job['id'][:10]} after {mid_error} (backoff {backoff:.1f}s)", task_id=job["id"])
+                try:
+                    await asyncio.to_thread(gateway, "/cancel", {"id": job["id"]})
+                except Exception:
+                    pass
                 await asyncio.sleep(backoff)
+
+                checkpoint_tokens = list(job.get("_checkpoint_token_ids") or [])
+                if checkpoint_tokens:
+                    job["resume_from_token_ids"] = checkpoint_tokens
+                recovery_mode = "checkpoint_prefill_resume" if checkpoint_tokens else "full_restart_from_prompt"
 
                 if failed_mid_node:
                     failed_stage = next((s for s in job["plan"] if s["node_id"] == failed_mid_node), None)
@@ -1380,6 +1641,15 @@ def install(app, manager, get_user_models=None, get_node_owner=None, event_cb=No
                             await asyncio.sleep(1)
                         else:
                             raise RuntimeError(f"Replacement provider {rep_nid} did not become ready during recovery")
+                        if rep.get("transport") == "wss":
+                            rep_lease = relay_leases.get(rep_nid)
+                            if not rep_lease:
+                                raise RuntimeError("Replacement provider reported an unassigned relay route")
+                            rep_proof = await asyncio.to_thread(
+                                gateway, "/routes/probe", {"id": rep_lease["id"], "peer_id": rep["peer_id"]}, 95
+                            )
+                            if rep_proof.get("status") != "verified" or rep_proof.get("peer_id") != rep["peer_id"]:
+                                raise RuntimeError("Gateway could not verify the replacement relayed worker identity")
                     if is_persistent and pool_id:
                         pool_manager.replace_failed_stage(
                             pool_id, failed_mid_node, rep_nid, failed_stage["start"], failed_stage["end"],
@@ -1389,12 +1659,30 @@ def install(app, manager, get_user_models=None, get_node_owner=None, event_cb=No
                         {**s, **rep} if s["node_id"] == failed_mid_node else s
                         for s in job["plan"]
                     ]
-                    job.setdefault("optimizer", {}).setdefault("execution_deviations", []).append({
+                    rec_event = {
+                        "timestamp": time.time(),
                         "reason": "mid_inference_recovery",
                         "from_node": failed_mid_node,
                         "to_node": rep_nid,
                         "reused_replica": bool(rep.get("reused_replica")),
-                    })
+                        "recovery_mode": recovery_mode,
+                        "resumed_tokens": len(checkpoint_tokens),
+                        "recovery_seconds": round(time.monotonic() - recovery_started, 2),
+                    }
+                    job.setdefault("recovery_events", []).append(rec_event)
+                    job.setdefault("optimizer", {})["predicted_plan_valid"] = False
+                    job.setdefault("optimizer", {}).setdefault("execution_deviations", []).append(rec_event)
+                    store.save(job)
+                else:
+                    rec_event = {
+                        "timestamp": time.time(),
+                        "reason": "mid_inference_gateway_retry",
+                        "error": str(mid_error)[:240],
+                        "recovery_mode": recovery_mode,
+                        "resumed_tokens": len(checkpoint_tokens),
+                        "recovery_seconds": round(time.monotonic() - recovery_started, 2),
+                    }
+                    job.setdefault("recovery_events", []).append(rec_event)
                     store.save(job)
         except asyncio.CancelledError:
             job.update(status="cancelled", error="Stopped by operator")
@@ -1481,7 +1769,11 @@ def install(app, manager, get_user_models=None, get_node_owner=None, event_cb=No
             job.pop("queue_position", None)
             job.pop("estimated_wait_seconds", None)
             store.save(job)
-        resolved_spec = await asyncio.to_thread(resolve_revision, job["spec"], extra_catalog)
+        preflight_resolved = job.pop("_preflight_resolved_spec", None)
+        if isinstance(preflight_resolved, dict) and preflight_resolved.get("revision"):
+            resolved_spec = preflight_resolved
+        else:
+            resolved_spec = await asyncio.to_thread(resolve_revision, job["spec"], extra_catalog)
         job["spec"] = resolved_spec
         peers = {n: i for n, i in manager.seeder_info.items() if n in manager.active_seeders}
         if scheduler.execution_mode == "ephemeral":
@@ -1510,57 +1802,106 @@ def install(app, manager, get_user_models=None, get_node_owner=None, event_cb=No
             }
 
         sun_servers = None
-        target_r = 1
+        configured_target_r = max(1, int(os.getenv("COMPUTETORRENT_TARGET_REQUESTS", "1")))
+        if scheduler.execution_mode == "persistent":
+            configured_target_r = max(configured_target_r, 2)
+        target_r = configured_target_r
         try:
             sun_servers, _, _, _ = prepare_sun_servers(
                 resolved_spec, peers, provider_capacity, native_capacity, store.calibrations()
             )
-            suggested = suggest_request_target(sun_servers, resolved_spec["layers"], [max(1, len(running) + 1)])
+            demand_hint = max(configured_target_r, len(running) + scheduler.snapshot()["queued_count"] + 1)
+            suggested = suggest_request_target(sun_servers, resolved_spec["layers"], [demand_hint])
             if suggested:
                 target_r = suggested
         except (CalibrationUnavailable, Infeasible, ValueError):
             sun_servers = None
 
-        decision = {}
-        try:
-            plan = placement(
-                resolved_spec,
-                peers,
-                calibration=store.calibrations(),
-                diagnostics=decision,
-                target_requests=target_r,
-                past_jobs=store.all(),
-            )
-        except ValueError as exc:
-            # Only queue when the cluster *can* satisfy the job once busy peers free up.
-            # Otherwise fail fast with the exact planner reason instead of looping forever.
-            has_busy = (
-                scheduler.execution_mode == "ephemeral"
-                and any(
-                    n in scheduler.active_nodes() or i.get("busy") or i.get("state") == "busy"
-                    for n, i in all_connected.items()
-                )
-            )
-            if has_busy:
-                try:
-                    placement(
-                        resolved_spec,
-                        _cluster_peers_ignoring_busy(),
-                        calibration=store.calibrations(),
-                        diagnostics={},
-                        target_requests=target_r,
-                        past_jobs=store.all(),
-                    )
-                except ValueError as infeasible_exc:
-                    raise ValueError(
-                        f"{infeasible_exc} (also unschedulable right now: {exc})"
-                    ) from infeasible_exc
-                job["queue_reason"] = _dispatch_wait_reason(peers, len(all_connected))
-                return False, 1.0
-            raise ValueError(str(exc)) from exc
-
         pool_key = (resolved_spec["model_id"], resolved_spec["revision"])
-        admitted, _, est_wait = scheduler.try_reserve(
+        active_sessions = (
+            scheduler.active_sessions_for_pool(pool_key)
+            if scheduler.execution_mode == "persistent"
+            else None
+        )
+
+        decision = {}
+        reused_existing_pool = None
+        if scheduler.execution_mode == "persistent":
+            existing_pool = pool_manager.get_by_model(resolved_spec["model_id"], resolved_spec["revision"])
+            if (
+                existing_pool is not None
+                and existing_pool.state in {"initializing", "ready"}
+                and existing_pool.stages
+                and all(nid in all_connected for nid in existing_pool.stages)
+            ):
+                reused_existing_pool = existing_pool
+                ordered_stages = sorted(existing_pool.stages.values(), key=lambda st: (st.start, st.end, st.node_id))
+                plan = [
+                    {
+                        "node_id": st.node_id,
+                        "start": st.start,
+                        "end": st.end,
+                        "device": st.device,
+                        "peer_id": st.peer_id,
+                        "transport": st.transport,
+                        "allocation_basis": "sun_ws_rr_persistent_pool_reuse",
+                    }
+                    for st in ordered_stages
+                ]
+                decision.update(
+                    algorithm="sun_ws_rr_persistent_pool_reuse",
+                    execution_mode="persistent",
+                    pool_id=existing_pool.pool_id,
+                    pool_reused=True,
+                    active_pool_sessions=len(existing_pool.active_sessions),
+                    target_requests=existing_pool.target_requests,
+                    predicted_plan_valid=True,
+                    layer_ranges=[{"node_id": s["node_id"], "start": s["start"], "end": s["end"]} for s in plan],
+                    explanation="Routed concurrent request onto existing persistent model pool with KV-cache reservation.",
+                )
+
+        if reused_existing_pool is None:
+            try:
+                plan = placement(
+                    resolved_spec,
+                    peers,
+                    calibration=store.calibrations(),
+                    diagnostics=decision,
+                    target_requests=target_r,
+                    past_jobs=store.all(),
+                    persistent=(scheduler.execution_mode == "persistent"),
+                    active_sessions=active_sessions,
+                )
+            except ValueError as exc:
+                # Only queue when the cluster *can* satisfy the job once busy peers free up.
+                # Otherwise fail fast with the exact planner reason instead of looping forever.
+                has_busy = (
+                    scheduler.execution_mode == "ephemeral"
+                    and any(
+                        n in scheduler.active_nodes() or i.get("busy") or i.get("state") == "busy"
+                        for n, i in all_connected.items()
+                    )
+                )
+                if has_busy:
+                    try:
+                        placement(
+                            resolved_spec,
+                            _cluster_peers_ignoring_busy(),
+                            calibration=store.calibrations(),
+                            diagnostics={},
+                            target_requests=target_r,
+                            past_jobs=store.all(),
+                            persistent=False,
+                        )
+                    except ValueError as infeasible_exc:
+                        raise ValueError(
+                            f"{infeasible_exc} (also unschedulable right now: {exc})"
+                        ) from infeasible_exc
+                    job["queue_reason"] = _dispatch_wait_reason(peers, len(all_connected))
+                    return False, 1.0
+                raise ValueError(str(exc)) from exc
+
+        admitted, reserved_route, est_wait = scheduler.try_reserve(
             request_id=job["id"],
             pool_key=pool_key,
             plan=plan,
@@ -1570,8 +1911,17 @@ def install(app, manager, get_user_models=None, get_node_owner=None, event_cb=No
             target_requests=target_r,
         )
         if not admitted:
-            job["queue_reason"] = "Waiting for reserved peer/KV-cache capacity to free up"
+            job["queue_reason"] = (
+                f"Waiting for KV-cache capacity on persistent pool (est. wait {est_wait:.1f}s)"
+                if scheduler.execution_mode == "persistent"
+                else "Waiting for reserved peer/KV-cache capacity to free up"
+            )
             return False, est_wait
+
+        if reserved_route is not None:
+            decision.setdefault("estimated_per_token_seconds", reserved_route.per_token_seconds)
+            decision.setdefault("estimated_generation_seconds", reserved_route.completion_estimate_seconds)
+            decision["reserved_wait_seconds"] = round(reserved_route.wait_seconds, 6)
 
         if scheduler.execution_mode == "persistent":
             try:
@@ -1586,8 +1936,12 @@ def install(app, manager, get_user_models=None, get_node_owner=None, event_cb=No
                 job["persistent"] = True
                 job["pool_id"] = pool.pool_id
                 job["prefix"] = pool.dht_prefix
-            except Exception:
+                decision["pool_id"] = pool.pool_id
+                decision["pool_reused"] = bool(_reused)
+                decision["active_pool_sessions"] = len(pool.active_sessions)
+            except Exception as pool_exc:
                 scheduler.release(job["id"])
+                job["queue_reason"] = f"Waiting for persistent pool transition ({str(pool_exc)[:120]})"
                 return False, 1.0
 
         job["spec"] = resolved_spec
@@ -1673,6 +2027,48 @@ def install(app, manager, get_user_models=None, get_node_owner=None, event_cb=No
                 _emit("INFO", "task", f"Queued distributed job {job['id'][:10]} (position #{pos}, est. wait {est_wait:.1f}s): {reason}", task_id=job["id"])
             return job
 
+    async def _run_full_preflight(spec, extra_catalog, combined_catalog):
+        """Run complete pre-submit preflight: access, config/adapter/dtype, weights/shards, and cluster hardware."""
+        resolved = await asyncio.to_thread(resolve_revision, spec, extra_catalog)
+        preflight_peers = _preflight_peers(combined_catalog, resolved)
+        plan = baseline_placement({**combined_catalog[spec["model_id"]], **resolved}, preflight_peers)
+        return resolved, plan
+
+    @router.post("/preflight")
+    async def preflight_endpoint(upload: Upload, request: Request):
+        """Validate model access, architecture, checkpoint weights, and cluster hardware before submitting."""
+        await reconcile_stale_sessions()
+        principal = _principal(request)
+        extra_catalog = _user_catalog(principal)
+        combined_catalog = {**CATALOG, **extra_catalog}
+        try:
+            spec = parse_manifest(upload.content, upload.format, extra_catalog=extra_catalog)
+            resolved, plan = await _run_full_preflight(spec, extra_catalog, combined_catalog)
+        except (ValueError, RuntimeError) as exc:
+            return {
+                "ok": False,
+                "reason": str(exc),
+            }
+        return {
+            "ok": True,
+            "model_id": resolved["model_id"],
+            "revision": resolved["revision"],
+            "architecture": resolved.get("architecture"),
+            "adapter_id": resolved.get("adapter_id"),
+            "model_type": resolved.get("model_type"),
+            "dtype": resolved.get("dtype"),
+            "layers": resolved.get("layers"),
+            "hidden_size": resolved.get("hidden_size"),
+            "weights_bytes": resolved.get("weights_bytes"),
+            "weight_format": resolved.get("weight_format"),
+            "sharded": bool((resolved.get("shard_manifest") or {}).get("sharded")),
+            "eligible_providers": len(plan),
+            "planned_layer_ranges": [
+                {"node_id": s["node_id"], "start": s["start"], "end": s["end"], "device": s["device"]}
+                for s in plan
+            ],
+        }
+
     @router.post("/jobs", status_code=202)
     async def submit(upload: Upload, request: Request):
         await reconcile_stale_sessions()
@@ -1685,15 +2081,15 @@ def install(app, manager, get_user_models=None, get_node_owner=None, event_cb=No
         combined_catalog = {**CATALOG, **extra_catalog}
         try:
             spec = parse_manifest(upload.content, upload.format, extra_catalog=extra_catalog)
-            preflight = _preflight_peers(combined_catalog, spec)
-            baseline_placement({**spec, **combined_catalog[spec["model_id"]]}, preflight)
-        except ValueError as exc:
+            resolved_preflight, _ = await _run_full_preflight(spec, extra_catalog, combined_catalog)
+        except (ValueError, RuntimeError) as exc:
             print(f"[SUBMIT_ERROR] 422: {exc}", flush=True)
             raise HTTPException(422, str(exc)) from exc
         job = {
             "id": uuid.uuid4().hex,
             "owner_user_id": principal.user_id if principal else "web-portal",
             "spec": spec,
+            "_preflight_resolved_spec": resolved_preflight,
             "status": "queued",
             "created_at": time.time(),
         }
@@ -1776,6 +2172,47 @@ def install(app, manager, get_user_models=None, get_node_owner=None, event_cb=No
                     except Exception:
                         pass
             pool_manager.remove_pool(pool.pool_id)
+            _record_rebalance("pool_idle_expired", "Expired idle persistent pool", pool_id=pool.pool_id, affected_nodes=list(pool.stages.keys()))
+
+    async def _rebalance_idle_pools(force: bool = False):
+        """Retire degraded idle pools (peer left) and optionally rebalance idle pools when new peers join."""
+        sender = getattr(manager, "send_to_seeder", None)
+        events = []
+        active_peer_ids = set(manager.active_seeders.keys())
+        for snap in pool_manager.snapshot():
+            pid = snap["pool_id"]
+            if snap["active_session_count"] > 0:
+                continue
+            stage_nodes = list((snap.get("stages") or {}).keys())
+            missing_nodes = [n for n in stage_nodes if n not in active_peer_ids]
+            unhealthy_nodes = [n for n in stage_nodes if not failure_detector.is_available(n)]
+            degraded = snap.get("state") == "degraded" or bool(missing_nodes) or bool(unhealthy_nodes)
+            extra_online_peers = active_peer_ids - set(stage_nodes)
+            should_retire = degraded or (force and bool(extra_online_peers))
+            if not should_retire:
+                continue
+            for nid in stage_nodes:
+                if callable(sender) and nid in active_peer_ids:
+                    try:
+                        await sender({"type": "petals_stop", "pool_id": pid, "job_id": "pool-" + pid}, nid)
+                    except Exception:
+                        pass
+            pool_manager.remove_pool(pid)
+            reason = (
+                f"Retired degraded idle pool (missing={missing_nodes}, unhealthy={unhealthy_nodes}) for fresh CG-BP re-planning"
+                if degraded
+                else f"Retired idle pool to rebalance across {len(active_peer_ids)} online providers (+{len(extra_online_peers)} new)"
+            )
+            events.append(
+                _record_rebalance(
+                    "pool_retired_for_rebalance",
+                    reason,
+                    pool_id=pid,
+                    affected_nodes=stage_nodes,
+                    details={"degraded": degraded, "new_peers": sorted(extra_online_peers)},
+                )
+            )
+        return events
 
     @app.on_event("startup")
     async def startup_reconciler():
@@ -1786,6 +2223,7 @@ def install(app, manager, get_user_models=None, get_node_owner=None, event_cb=No
                 try:
                     await reconcile_stale_sessions()
                     await _cleanup_idle_pools()
+                    await _rebalance_idle_pools(force=False)
                     if scheduler.snapshot()["queued_count"]:
                         await _drain_queue()
                 except Exception:

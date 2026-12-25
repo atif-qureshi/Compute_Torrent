@@ -77,6 +77,10 @@ export default function RunDetail({ job }: { job: any }) {
 
   const plan = array(current.plan)
   const m = current.metrics || {}
+  const opt = current.optimizer || {}
+  const evalData = opt.evaluation || {}
+  const routeProof = current.route_proof || m.route_proof || null
+  const routeProofStages = array(routeProof?.stages)
   const stageStatus = current.stage_status || {}
   const coordinatorStage = stageStatus.coordinator || {}
   const displayOutput = current.result ?? current.partial_result ?? ''
@@ -644,8 +648,107 @@ export default function RunDetail({ job }: { job: any }) {
               </>
             )}
 
+            <h3 style={{ fontSize: 14, marginTop: 22, marginBottom: 10 }}>Optimizer Prediction vs. Measured Timing</h3>
+            <dl className="detail-grid">
+              {[
+                ['Planner algorithm', evalData.algorithm || opt.algorithm || 'Not recorded'],
+                ['Requested policy', evalData.requested_policy || opt.requested_policy || 'auto'],
+                [
+                  'Sun predicted / token',
+                  evalData.sun_predicted_per_token_seconds != null
+                    ? `${Math.round(Number(evalData.sun_predicted_per_token_seconds) * 1000)} ms/tok`
+                    : opt.estimated_per_token_seconds != null
+                    ? `${Math.round(Number(opt.estimated_per_token_seconds) * 1000)} ms/tok`
+                    : 'Calibration required (2nd run)',
+                ],
+                [
+                  'Baseline predicted / token',
+                  evalData.baseline_predicted_per_token_seconds != null
+                    ? `${Math.round(Number(evalData.baseline_predicted_per_token_seconds) * 1000)} ms/tok`
+                    : opt.baseline_estimated_per_token_seconds != null
+                    ? `${Math.round(Number(opt.baseline_estimated_per_token_seconds) * 1000)} ms/tok`
+                    : 'Not recorded',
+                ],
+                [
+                  'Actual measured / token',
+                  evalData.actual_per_token_seconds != null
+                    ? `${Math.round(Number(evalData.actual_per_token_seconds) * 1000)} ms/tok`
+                    : latencyPerToken,
+                ],
+                [
+                  'Actual decode / token',
+                  evalData.actual_decode_per_token_seconds != null
+                    ? `${Math.round(Number(evalData.actual_decode_per_token_seconds) * 1000)} ms/tok`
+                    : 'Not recorded',
+                ],
+                [
+                  'Prediction error',
+                  evalData.per_token_error_pct != null
+                    ? `${evalData.per_token_error_pct}% (${Number(evalData.per_token_error_seconds) >= 0 ? '+' : ''}${Math.round(Number(evalData.per_token_error_seconds) * 1000)} ms)`
+                    : 'Requires calibration',
+                ],
+                [
+                  'Sun vs. baseline predicted gain',
+                  evalData.sun_vs_baseline_predicted_speedup_pct != null
+                    ? `${evalData.sun_vs_baseline_predicted_speedup_pct}%`
+                    : 'Not comparable yet',
+                ],
+                [
+                  'Predicted plan validity',
+                  opt.predicted_plan_valid === true
+                    ? 'Valid (no deviations)'
+                    : opt.predicted_plan_valid === false
+                    ? `Deviated (${array(opt.execution_deviations).length} event${array(opt.execution_deviations).length === 1 ? '' : 's'})`
+                    : 'Not evaluated',
+                ],
+              ].map(([label, v]) => (
+                <div key={String(label)}>
+                  <dt>{label}</dt>
+                  <dd>{String(v)}</dd>
+                </div>
+              ))}
+            </dl>
+
+            <h3 style={{ fontSize: 14, marginTop: 22, marginBottom: 10 }}>
+              Planned vs. Actual Petals DHT Route Proof{' '}
+              {routeProof ? (
+                <span className="mono" style={{ fontSize: 12, fontWeight: 500, marginLeft: 8, color: routeProof.all_stages_matched ? '#22c55e' : '#ef4444' }}>
+                  {routeProof.all_stages_matched
+                    ? `✓ Verified (${routeProof.actual_stage_count}/${routeProof.planned_stage_count} stages matched)`
+                    : `✗ Mismatch (${array(routeProof.mismatched_stages).length} stage(s))`}
+                </span>
+              ) : null}
+            </h3>
+            {routeProofStages.length > 0 ? (
+              <dl className="detail-grid">
+                {routeProofStages.map((st: any, idx: number) => {
+                  const actualRange = array(st.actual_spans)
+                    .map((sp: any) => `${sp.start}–${sp.end - 1}`)
+                    .join(', ') || 'None'
+                  const plannedPeerShort = st.planned_peer_id ? String(st.planned_peer_id).slice(-10) : '—'
+                  const actualPeersShort = array(st.actual_peer_ids)
+                    .map((pid: any) => String(pid).slice(-10))
+                    .join(', ') || 'None'
+                  return (
+                    <div key={`${st.node_id || idx}-${st.stage_index ?? idx}`}>
+                      <dt>
+                        Stage {idx + 1} · {st.node_id} (Planned {st.planned_start}–{st.planned_end - 1}, peer …{plannedPeerShort})
+                      </dt>
+                      <dd className="mono" style={{ fontSize: 12 }}>
+                        {st.matches_plan ? '✓ Matched' : '✗ Mismatch'} · DHT {actualRange} · peer …{actualPeersShort}
+                      </dd>
+                    </div>
+                  )
+                })}
+              </dl>
+            ) : (
+              <p className="muted" style={{ fontSize: 12 }}>
+                {active ? 'DHT route proof will be recorded once generation completes.' : 'No DHT route proof recorded for this run.'}
+              </p>
+            )}
+
             <p style={{ marginTop: 22, fontSize: 12 }} className="muted">
-              All throughput, latency, confidence, perplexity, and CPU baseline agreement metrics are measured directly from live execution logits and RPC timings.
+              All throughput, latency, confidence, perplexity, prediction error, and DHT route proof metrics are measured directly from live execution.
             </p>
           </>
         )}

@@ -82,6 +82,21 @@ class RequestScheduler:
                 nodes.update(res.nodes)
             return nodes
 
+    def active_sessions_for_pool(self, pool_key: Tuple[str, str]) -> Dict[str, list[Session]]:
+        """Return live KV-cache Session records by node_id for WS-RR Eq. 20 routing."""
+        with self._lock:
+            alloc = self._allocators.get(pool_key)
+            if alloc is None:
+                return {}
+            sessions: Dict[str, list[Session]] = {}
+            with alloc._lock:
+                for record in alloc.active.values():
+                    for st in record["route"].stages:
+                        sessions.setdefault(st.node_id, []).append(
+                            Session(record["id"], st.end - st.start, record["finish_at"])
+                        )
+            return sessions
+
     def is_active_or_queued(self, request_id: str) -> bool:
         with self._lock:
             return request_id in self._active or request_id in self._queued_ids

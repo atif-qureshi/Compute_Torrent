@@ -49,6 +49,7 @@ $manifest = [ordered]@{
     built_at            = $rel.built_at_utc
     cpu_runtime_digest  = $rel.cpu_runtime_digest
     cuda_runtime_digest = $rel.cuda_runtime_digest
+    signed              = [bool]$rel.signed
 }
 if ($Notes.Trim()) {
     $manifest['notes'] = $Notes.Trim()

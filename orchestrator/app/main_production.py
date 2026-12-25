@@ -355,8 +355,29 @@ def current_host_lan_state() -> dict:
 app.state.current_host_lan_state = current_host_lan_state
 
 
+_UPDATE_HASH_CACHE: Dict[str, tuple] = {}
+
+
+def _cached_file_sha256(path: Path) -> str:
+    stat = path.stat()
+    key = str(path)
+    cached = _UPDATE_HASH_CACHE.get(key)
+    if cached and cached[0] == stat.st_mtime_ns and cached[1] == stat.st_size:
+        return cached[2]
+    digest = hashlib.sha256()
+    with path.open("rb") as fp:
+        while True:
+            chunk = fp.read(1024 * 1024)
+            if not chunk:
+                break
+            digest.update(chunk)
+    hex_val = digest.hexdigest().lower()
+    _UPDATE_HASH_CACHE[key] = (stat.st_mtime_ns, stat.st_size, hex_val)
+    return hex_val
+
+
 def _read_provider_update_manifest() -> Optional[dict]:
-    """Read and validate the latest provider update manifest from disk (if present)."""
+    """Read and validate the latest provider update manifest + package SHA-256 from disk."""
     manifest_file = PROVIDER_UPDATE_DIR / "manifest.json"
     if not manifest_file.is_file():
         return None
@@ -378,13 +399,23 @@ def _read_provider_update_manifest() -> Optional[dict]:
     expected_size = int(manifest.get("size") or 0)
     if expected_size and actual_size != expected_size:
         return None
+    try:
+        actual_sha256 = _cached_file_sha256(package)
+    except OSError:
+        return None
+    if actual_sha256 != sha256:
+        return None
     return {
         **manifest,
         "version": version,
         "filename": filename,
         "sha256": sha256,
         "size": actual_size,
+        "checksum_verified": True,
     }
+
+
+app.state.read_provider_update_manifest = _read_provider_update_manifest
 
 
 @app.get("/api/provider-update/manifest")
