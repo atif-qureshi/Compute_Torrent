@@ -216,6 +216,21 @@ def build_route_proof(plan, stage_sequences):
     }
 
 
+def prepare_resume_state(prompt_ids, max_new_tokens, resume_from_token_ids=None):
+    """Build (prefill_ids, prior_output_ids, remaining_tokens) for checkpointed KV recovery."""
+    base_prompt = [int(t) for t in (prompt_ids or ())]
+    limit = max(0, int(max_new_tokens or 0))
+    resumed = [
+        int(t)
+        for t in (resume_from_token_ids or ())
+        if isinstance(t, int) and not isinstance(t, bool) and t >= 0
+    ]
+    if limit > 0 and len(resumed) > limit:
+        resumed = resumed[:limit]
+    remaining = max(0, limit - len(resumed))
+    return base_prompt + resumed, resumed, remaining
+
+
 def _emit(progress, status, extra=None):
     if extra is None:
         progress(status)
@@ -548,6 +563,7 @@ def _execute(job, progress, managers):
         return {
             "partial_result": partial,
             "generated_tokens": count,
+            "generated_token_ids": [int(t) for t in output_ids],
             "max_new_tokens": int(spec["max_new_tokens"]),
             "model_load_seconds": round(model_load_seconds, 3),
             "distributed_generation_seconds": round(gen_elapsed, 3),
@@ -567,17 +583,29 @@ def _execute(job, progress, managers):
             raise ValueError("Prompt plus output exceeds the small-model limit of 512 tokens")
         original = tokens.clone()
         prompt_ids = original[0].tolist()
-        output = []
+        prefill_ids, resumed_output, remaining_limit = prepare_resume_state(
+            prompt_ids, limit, job.get("resume_from_token_ids")
+        )
+        output = list(resumed_output)
+        tokens = torch.tensor([prefill_ids], dtype=torch.long)
+        if resumed_output:
+            print(
+                f"[recovery] Resuming generation from checkpoint with {len(resumed_output)} prior token(s); "
+                f"rebuilding KV state via single prefill pass for {remaining_limit} remaining token(s).",
+                flush=True,
+            )
         gen_started = time.perf_counter()
         prefill_sec = None
         _emit(progress, "running", build_live_metrics(output, 0.0, None))
+        if remaining_limit <= 0:
+            return original, output, 0.0
         with torch.inference_mode(), contextlib.ExitStack() as stack:
             active_sessions = []
             for layer_stage in stages:
                 active_sessions.append(
-                    stack.enter_context(layer_stage.inference_session(max_length=tokens.shape[1] + limit))
+                    stack.enter_context(layer_stage.inference_session(max_length=len(prompt_ids) + limit))
                 )
-            for step in range(limit):
+            for step in range(remaining_limit):
                 if hasattr(model, "transformer") and hasattr(model.transformer, "word_embeddings"):
                     embeds = model.transformer.word_embeddings(tokens)
                     hidden = model.transformer.word_embeddings_layernorm(embeds) if hasattr(model.transformer, "word_embeddings_layernorm") else embeds
@@ -663,6 +691,7 @@ def _execute(job, progress, managers):
     latency_per_token_ms = round((generation_seconds / tokens_count) * 1000, 2) if tokens_count > 0 else 0.0
     prefill_seconds = round(sum(t['seconds'] for t in rpc_timings if t.get('phase') == 'prefill'), 3)
 
+    resumed_count = len(job.get("resume_from_token_ids") or [])
     metrics = {
         "model_load_seconds": round(model_load_seconds, 3),
         "distributed_generation_seconds": round(generation_seconds, 3),
@@ -675,7 +704,9 @@ def _execute(job, progress, managers):
         "provider_count": len(job["plan"]),
         "token_confidence_pct": round(100.0 * sum(chosen_probs) / len(chosen_probs), 2) if chosen_probs else None,
         "perplexity": _safe_perplexity(log_probs),
-        "finite_logits_pct": round(100.0 * finite_logit_steps / tokens_count, 2) if tokens_count else None,
+        "finite_logits_pct": round(100.0 * finite_logit_steps / max(1, tokens_count - resumed_count), 2) if tokens_count > resumed_count else (100.0 if tokens_count else None),
+        "recovery_resumed_tokens": resumed_count,
+        "recovery_mode": "checkpoint_prefill_resume" if resumed_count > 0 else "none",
         "stage_rpc_timings": rpc_timings,
         "route_proof": route_proof,
     }

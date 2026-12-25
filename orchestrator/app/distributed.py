@@ -1394,6 +1394,8 @@ def install(app, manager, get_user_models=None, get_node_owner=None, event_cb=No
                             job["metrics"] = {**prev_metrics, **job["metrics"]}
                         if response["status"] == "completed":
                             job.pop("partial_result", None)
+                            job.pop("_checkpoint_token_ids", None)
+                            job.pop("resume_from_token_ids", None)
                             _emit("INFO", "task", f"Distributed job {job['id'][:10]} completed ({job.get('metrics', {}).get('generated_tokens', 0)} tokens)", task_id=job["id"])
                         else:
                             _emit("ERROR", "task", f"Distributed job {job['id'][:10]} failed: {job.get('error') or 'gateway failure'}", task_id=job["id"])
@@ -1435,6 +1437,11 @@ def install(app, manager, get_user_models=None, get_node_owner=None, event_cb=No
                     job["progress"] = response.get("progress", 0)
                     if response.get("partial_result") is not None:
                         job["partial_result"] = response["partial_result"]
+                    if isinstance(response.get("generated_token_ids"), list) and response["generated_token_ids"]:
+                        job["_checkpoint_token_ids"] = [
+                            int(t) for t in response["generated_token_ids"]
+                            if isinstance(t, int) and not isinstance(t, bool) and t >= 0
+                        ]
                     if isinstance(response.get("gateway_log_tail"), list):
                         job["gateway_log_tail"] = response["gateway_log_tail"]
                     live_metrics = {
@@ -1476,10 +1483,20 @@ def install(app, manager, get_user_models=None, get_node_owner=None, event_cb=No
                 if not should_retry:
                     raise RuntimeError(f"{mid_error}. Recovery stopped ({retry_reason}); resubmit to restart.")
 
+                recovery_started = time.monotonic()
                 job["status"] = "recovering"
                 store.save(job)
                 _emit("WARNING", "block", f"Recovering job {job['id'][:10]} after {mid_error} (backoff {backoff:.1f}s)", task_id=job["id"])
+                try:
+                    await asyncio.to_thread(gateway, "/cancel", {"id": job["id"]})
+                except Exception:
+                    pass
                 await asyncio.sleep(backoff)
+
+                checkpoint_tokens = list(job.get("_checkpoint_token_ids") or [])
+                if checkpoint_tokens:
+                    job["resume_from_token_ids"] = checkpoint_tokens
+                recovery_mode = "checkpoint_prefill_resume" if checkpoint_tokens else "full_restart_from_prompt"
 
                 if failed_mid_node:
                     failed_stage = next((s for s in job["plan"] if s["node_id"] == failed_mid_node), None)
@@ -1520,6 +1537,15 @@ def install(app, manager, get_user_models=None, get_node_owner=None, event_cb=No
                             await asyncio.sleep(1)
                         else:
                             raise RuntimeError(f"Replacement provider {rep_nid} did not become ready during recovery")
+                        if rep.get("transport") == "wss":
+                            rep_lease = relay_leases.get(rep_nid)
+                            if not rep_lease:
+                                raise RuntimeError("Replacement provider reported an unassigned relay route")
+                            rep_proof = await asyncio.to_thread(
+                                gateway, "/routes/probe", {"id": rep_lease["id"], "peer_id": rep["peer_id"]}, 95
+                            )
+                            if rep_proof.get("status") != "verified" or rep_proof.get("peer_id") != rep["peer_id"]:
+                                raise RuntimeError("Gateway could not verify the replacement relayed worker identity")
                     if is_persistent and pool_id:
                         pool_manager.replace_failed_stage(
                             pool_id, failed_mid_node, rep_nid, failed_stage["start"], failed_stage["end"],
@@ -1529,12 +1555,30 @@ def install(app, manager, get_user_models=None, get_node_owner=None, event_cb=No
                         {**s, **rep} if s["node_id"] == failed_mid_node else s
                         for s in job["plan"]
                     ]
-                    job.setdefault("optimizer", {}).setdefault("execution_deviations", []).append({
+                    rec_event = {
+                        "timestamp": time.time(),
                         "reason": "mid_inference_recovery",
                         "from_node": failed_mid_node,
                         "to_node": rep_nid,
                         "reused_replica": bool(rep.get("reused_replica")),
-                    })
+                        "recovery_mode": recovery_mode,
+                        "resumed_tokens": len(checkpoint_tokens),
+                        "recovery_seconds": round(time.monotonic() - recovery_started, 2),
+                    }
+                    job.setdefault("recovery_events", []).append(rec_event)
+                    job.setdefault("optimizer", {})["predicted_plan_valid"] = False
+                    job.setdefault("optimizer", {}).setdefault("execution_deviations", []).append(rec_event)
+                    store.save(job)
+                else:
+                    rec_event = {
+                        "timestamp": time.time(),
+                        "reason": "mid_inference_gateway_retry",
+                        "error": str(mid_error)[:240],
+                        "recovery_mode": recovery_mode,
+                        "resumed_tokens": len(checkpoint_tokens),
+                        "recovery_seconds": round(time.monotonic() - recovery_started, 2),
+                    }
+                    job.setdefault("recovery_events", []).append(rec_event)
                     store.save(job)
         except asyncio.CancelledError:
             job.update(status="cancelled", error="Stopped by operator")
