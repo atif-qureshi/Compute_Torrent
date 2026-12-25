@@ -110,7 +110,7 @@ def sun_plan(spec, peers, capacity_fn, native_fn, calibration, now=None, baselin
         )
         for s in route.stages
     }
-    diagnostics=dict(algorithm='sun_cg_bp_ws_rr_single_request',target_requests=1,
+    diagnostics=dict(algorithm='sun_cg_bp_ws_rr_single_request',target_requests=max(1,int(target_requests)),
                      topology='client-centric',
                      objective='estimated_total_per_token_latency_eq8' if use_prefill else 'estimated_decode_latency',
                      reference_placement=[asdict(p) for p in placement],
@@ -218,3 +218,124 @@ def record_calibration(job,peers,native_fn,now=None,previous_records=None):
                     results[key]['estimated_prefill_block_seconds']=pslope
                     results[key]['estimated_prefill_round_trip_seconds']=pintercept
     return results
+
+
+def _finite_pos(value):
+    return type(value) in (int, float) and math.isfinite(value) and value > 0
+
+
+def evaluate_plan_vs_actual(job):
+    """Compare planned optimizer predictions & DHT routes against measured run execution.
+
+    Returns a structured evaluation dictionary suitable for persistence on
+    `job["optimizer"]["evaluation"]` and UI/export display.
+    """
+    metrics = job.get('metrics') if isinstance(job.get('metrics'), dict) else {}
+    optimizer = job.get('optimizer') if isinstance(job.get('optimizer'), dict) else {}
+    plan = job.get('plan') if isinstance(job.get('plan'), list) else []
+    route_proof = job.get('route_proof') or metrics.get('route_proof')
+
+    gen_sec = metrics.get('distributed_generation_seconds')
+    tokens = metrics.get('generated_tokens')
+    prefill_sec = metrics.get('prefill_latency_seconds')
+    actual_per_token = None
+    if _finite_pos(gen_sec) and isinstance(tokens, int) and tokens > 0:
+        actual_per_token = round(float(gen_sec) / float(tokens), 6)
+    elif _finite_pos(metrics.get('latency_per_token_ms')):
+        actual_per_token = round(float(metrics['latency_per_token_ms']) / 1000.0, 6)
+
+    # Measure pure decode step latency across all stages from stage_rpc_timings
+    samples = metrics.get('stage_rpc_timings') if isinstance(metrics.get('stage_rpc_timings'), list) else []
+    decode_by_node = {}
+    prefill_by_node = {}
+    for row in samples:
+        if not isinstance(row, dict) or not row.get('node_id') or not _finite_pos(row.get('seconds')):
+            continue
+        if row.get('phase') == 'prefill':
+            prefill_by_node.setdefault(row['node_id'], []).append(float(row['seconds']))
+        elif row.get('phase') == 'decode':
+            decode_by_node.setdefault(row['node_id'], []).append(float(row['seconds']))
+
+    actual_decode_per_token = None
+    if decode_by_node:
+        actual_decode_per_token = round(
+            sum(statistics.mean(vals) for vals in decode_by_node.values()), 6
+        )
+    elif _finite_pos(gen_sec) and _finite_pos(prefill_sec) and isinstance(tokens, int) and tokens > 1:
+        rem = float(gen_sec) - float(prefill_sec)
+        if rem > 0:
+            actual_decode_per_token = round(rem / float(tokens - 1), 6)
+
+    # Predicted timings from optimizer (or shadow Sun comparison when another policy ran)
+    shadow = optimizer.get('sun_shadow_comparison') if isinstance(optimizer.get('sun_shadow_comparison'), dict) else {}
+    pred_per_token = optimizer.get('estimated_per_token_seconds')
+    baseline_pred_per_token = optimizer.get('baseline_estimated_per_token_seconds')
+    if not _finite_pos(pred_per_token) and _finite_pos(shadow.get('sun_estimated_per_token_seconds')):
+        pred_per_token = shadow.get('sun_estimated_per_token_seconds')
+    if not _finite_pos(baseline_pred_per_token) and _finite_pos(shadow.get('baseline_estimated_per_token_seconds')):
+        baseline_pred_per_token = shadow.get('baseline_estimated_per_token_seconds')
+
+    active_algorithm = optimizer.get('algorithm') or 'unknown'
+    # Pick the prediction corresponding to the algorithm that actually ran when possible.
+    executed_pred_per_token = (
+        baseline_pred_per_token
+        if active_algorithm in {'baseline', 'cached_layer_affinity', 'shard_aware_capacity', 'baseline_shard_overlap_fallback'}
+        and _finite_pos(baseline_pred_per_token)
+        else pred_per_token
+    )
+
+    per_token_err_sec = None
+    per_token_err_pct = None
+    decode_err_pct = None
+    pred_gen_scaled = None
+    gen_err_sec = None
+    if _finite_pos(executed_pred_per_token) and _finite_pos(actual_per_token):
+        per_token_err_sec = round(actual_per_token - float(executed_pred_per_token), 6)
+        per_token_err_pct = round(abs(per_token_err_sec) / actual_per_token * 100.0, 2)
+        if isinstance(tokens, int) and tokens > 0 and _finite_pos(gen_sec):
+            pred_gen_scaled = round(float(executed_pred_per_token) * tokens, 4)
+            gen_err_sec = round(float(gen_sec) - pred_gen_scaled, 4)
+    if _finite_pos(executed_pred_per_token) and _finite_pos(actual_decode_per_token):
+        decode_err_pct = round(
+            abs(actual_decode_per_token - float(executed_pred_per_token)) / actual_decode_per_token * 100.0,
+            2,
+        )
+
+    sun_vs_baseline_pred_speedup_pct = None
+    if _finite_pos(pred_per_token) and _finite_pos(baseline_pred_per_token):
+        sun_vs_baseline_pred_speedup_pct = round(
+            (float(baseline_pred_per_token) - float(pred_per_token)) / float(baseline_pred_per_token) * 100.0,
+            2,
+        )
+
+    route_verified = None
+    route_mismatches = []
+    if isinstance(route_proof, dict):
+        route_verified = bool(route_proof.get('all_stages_matched'))
+        route_mismatches = list(route_proof.get('mismatched_stages') or [])
+
+    return {
+        'evaluated_at': time.time(),
+        'algorithm': active_algorithm,
+        'requested_policy': optimizer.get('requested_policy'),
+        'predicted_plan_valid': optimizer.get('predicted_plan_valid'),
+        'route_verified': route_verified,
+        'route_mismatch_count': len(route_mismatches),
+        'planned_stage_count': len(plan),
+        'actual_generated_tokens': tokens if isinstance(tokens, int) else None,
+        'actual_generation_seconds': round(float(gen_sec), 4) if _finite_pos(gen_sec) else None,
+        'actual_prefill_seconds': round(float(prefill_sec), 4) if _finite_pos(prefill_sec) else None,
+        'actual_per_token_seconds': actual_per_token,
+        'actual_decode_per_token_seconds': actual_decode_per_token,
+        'actual_throughput_tokens_per_sec': metrics.get('throughput_tokens_per_sec'),
+        'sun_predicted_per_token_seconds': round(float(pred_per_token), 6) if _finite_pos(pred_per_token) else None,
+        'baseline_predicted_per_token_seconds': round(float(baseline_pred_per_token), 6) if _finite_pos(baseline_pred_per_token) else None,
+        'executed_predicted_per_token_seconds': round(float(executed_pred_per_token), 6) if _finite_pos(executed_pred_per_token) else None,
+        'predicted_generation_seconds_for_actual_tokens': pred_gen_scaled,
+        'per_token_error_seconds': per_token_err_sec,
+        'per_token_error_pct': per_token_err_pct,
+        'decode_per_token_error_pct': decode_err_pct,
+        'generation_error_seconds': gen_err_sec,
+        'prediction_within_20pct': (per_token_err_pct <= 20.0) if per_token_err_pct is not None else None,
+        'sun_vs_baseline_predicted_speedup_pct': sun_vs_baseline_pred_speedup_pct,
+    }

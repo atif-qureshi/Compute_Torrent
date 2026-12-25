@@ -551,6 +551,33 @@ def placement(spec, peers, *, calibration=None, policy=None, diagnostics=None, t
     if policy not in {'auto', 'baseline', 'sun'}:
         raise ValueError('COMPUTETORRENT_PLANNER must be auto, baseline or sun')
     note = diagnostics if diagnostics is not None else {}
+
+    def _attach_sun_shadow(chosen_plan):
+        """Record comparable Sun vs chosen-plan predicted timings when calibration exists."""
+        if calibration is None:
+            return
+        try:
+            s_plan, s_ev = sun_plan(
+                spec, peers, provider_capacity, native_capacity, calibration,
+                baseline_plan=chosen_plan, target_requests=target_requests,
+            )
+            note["sun_shadow_comparison"] = {
+                "sun_algorithm": s_ev.get("algorithm"),
+                "sun_estimated_per_token_seconds": s_ev.get("estimated_per_token_seconds"),
+                "baseline_estimated_per_token_seconds": s_ev.get("baseline_estimated_per_token_seconds"),
+                "sun_layer_ranges": [
+                    {"node_id": st["node_id"], "start": st["start"], "end": st["end"]}
+                    for st in s_plan
+                ],
+                "include_prefill_eq8": s_ev.get("include_prefill_eq8"),
+            }
+            if "baseline_estimated_per_token_seconds" in s_ev:
+                note.setdefault("baseline_estimated_per_token_seconds", s_ev["baseline_estimated_per_token_seconds"])
+            if "estimated_per_token_seconds" in s_ev:
+                note.setdefault("estimated_per_token_seconds", s_ev["estimated_per_token_seconds"])
+        except (CalibrationUnavailable, Infeasible, ValueError):
+            pass
+
     reused_plan = cached_affinity_placement(spec, peers, past_jobs) if policy != 'sun' else None
     if reused_plan is not None:
         note.update(
@@ -562,9 +589,10 @@ def placement(spec, peers, *, calibration=None, policy=None, diagnostics=None, t
                           for stage in reused_plan],
             explanation="Reused verified cached layer ranges for the same provider set to avoid re-downloading weights.",
         )
+        _attach_sun_shadow(reused_plan)
         return reused_plan
     manifest = spec.get("shard_manifest")
-    if isinstance(manifest, dict) and manifest.get("sharded"):
+    if policy != 'sun' and isinstance(manifest, dict) and manifest.get("sharded"):
         try:
             plan = shard_aware_placement(spec, peers)
         except ValueError as shard_error:
@@ -583,6 +611,7 @@ def placement(spec, peers, *, calibration=None, policy=None, diagnostics=None, t
                               for stage in plan],
                 explanation="No feasible exclusive shard split; using normal capacity-aware layers. Some weight files may be downloaded on multiple providers.",
             )
+            _attach_sun_shadow(plan)
             return plan
         note.update(
             algorithm="shard_aware_capacity",
@@ -593,6 +622,7 @@ def placement(spec, peers, *, calibration=None, policy=None, diagnostics=None, t
                           for stage in plan],
             explanation="Layer cuts keep every indexed weight shard on one provider; layer ranges may be uneven.",
         )
+        _attach_sun_shadow(plan)
         return plan
     if policy != 'baseline' and calibration is not None:
         try:
@@ -1280,7 +1310,22 @@ def install(app, manager, get_user_models=None, get_node_owner=None, event_cb=No
                                 job.setdefault("stage_status", {})[nid] = {**cur_p, **({"progress": cur_lp} if isinstance(cur_lp, dict) and cur_lp and "progress" not in cur_p else {})}
                         if isinstance(response.get("gateway_log_tail"), list):
                             job["gateway_log_tail"] = response["gateway_log_tail"]
-                        from sun_runtime import record_calibration
+                        route_proof = response.get("route_proof") or (job.get("metrics") or {}).get("route_proof")
+                        if isinstance(route_proof, dict):
+                            job["route_proof"] = route_proof
+                            if not route_proof.get("all_stages_matched"):
+                                opt = job.setdefault("optimizer", {})
+                                opt["predicted_plan_valid"] = False
+                                opt.setdefault("execution_deviations", []).append({
+                                    "reason": "dht_route_mismatch",
+                                    "mismatched_stages": route_proof.get("mismatched_stages") or [],
+                                })
+                        from sun_runtime import evaluate_plan_vs_actual, record_calibration
+                        try:
+                            if response["status"] == "completed":
+                                job.setdefault("optimizer", {})["evaluation"] = evaluate_plan_vs_actual(job)
+                        except Exception as eval_error:
+                            job.setdefault("optimizer", {})["evaluation_error"] = str(eval_error)[:300]
                         try:
                             store.save_calibrations(record_calibration(job,
                                 {n:i for n,i in manager.seeder_info.items() if n in manager.active_seeders}, native_capacity, previous_records=store.calibrations()))

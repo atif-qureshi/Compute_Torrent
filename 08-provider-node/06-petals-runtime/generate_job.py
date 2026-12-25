@@ -118,6 +118,104 @@ def _clean_output_text(text: str, mode: str):
     return text, stopped
 
 
+def _extract_span_records(raw_spans, planned_start: int, planned_end: int):
+    """Normalize Petals RemoteSpanInfo/dict entries into global [start, end) records."""
+    records = []
+    for sp in raw_spans or ():
+        if isinstance(sp, dict):
+            peer_id = sp.get("peer_id")
+            raw_s = sp.get("start")
+            raw_e = sp.get("end")
+            server_info = sp.get("server_info")
+        else:
+            peer_id = getattr(sp, "peer_id", None)
+            raw_s = getattr(sp, "start", None)
+            raw_e = getattr(sp, "end", None)
+            server_info = getattr(sp, "server_info", None)
+        if peer_id is None or raw_s is None or raw_e is None:
+            continue
+        raw_s_i, raw_e_i = int(raw_s), int(raw_e)
+        if planned_start > 0 and raw_s_i >= planned_start and raw_e_i <= planned_end:
+            g_start, g_end = raw_s_i, raw_e_i
+        else:
+            g_start, g_end = planned_start + raw_s_i, planned_start + raw_e_i
+        rec = {
+            "peer_id": str(peer_id),
+            "start": g_start,
+            "end": g_end,
+        }
+        throughput = getattr(server_info, "throughput", None) if server_info is not None else None
+        if isinstance(throughput, (int, float)) and math.isfinite(throughput) and throughput > 0:
+            rec["dht_throughput"] = round(float(throughput), 4)
+        records.append(rec)
+    return records
+
+
+def build_route_proof(plan, stage_sequences):
+    """Compare coordinator planned layer ranges against actual Petals DHT spans."""
+    stages_out = []
+    mismatched = []
+    for idx, stage_plan in enumerate(plan or ()):
+        planned_start = int(stage_plan["start"])
+        planned_end = int(stage_plan["end"])
+        planned_peer = stage_plan.get("peer_id")
+        raw_spans = stage_sequences[idx] if idx < len(stage_sequences) else []
+        actual_spans = _extract_span_records(raw_spans, planned_start, planned_end)
+        ordered = sorted(actual_spans, key=lambda r: (r["start"], r["end"]))
+        cursor = planned_start
+        contiguous = bool(ordered)
+        for span in ordered:
+            if span["start"] != cursor or span["end"] <= span["start"]:
+                contiguous = False
+                break
+            cursor = span["end"]
+        contiguous = contiguous and (cursor == planned_end)
+        peer_matched = bool(ordered) and (
+            all(span["peer_id"] == str(planned_peer) for span in ordered)
+            if planned_peer
+            else True
+        )
+        matched = contiguous and peer_matched
+        actual_peer_ids = []
+        for span in ordered:
+            if span["peer_id"] not in actual_peer_ids:
+                actual_peer_ids.append(span["peer_id"])
+        entry = {
+            "stage_index": idx,
+            "node_id": stage_plan.get("node_id"),
+            "planned_peer_id": str(planned_peer) if planned_peer else None,
+            "planned_start": planned_start,
+            "planned_end": planned_end,
+            "planned_transport": stage_plan.get("transport"),
+            "actual_peer_ids": actual_peer_ids,
+            "actual_spans": ordered,
+            "peer_matched": peer_matched,
+            "range_matched": contiguous,
+            "matches_plan": matched,
+        }
+        stages_out.append(entry)
+        if not matched:
+            mismatched.append({
+                "stage_index": idx,
+                "node_id": stage_plan.get("node_id"),
+                "planned_peer_id": entry["planned_peer_id"],
+                "actual_peer_ids": actual_peer_ids,
+                "planned_range": [planned_start, planned_end],
+                "actual_spans": [[s["start"], s["end"]] for s in ordered],
+                "peer_matched": peer_matched,
+                "range_matched": contiguous,
+            })
+    return {
+        "source": "petals-dht-sequence-manager-v1",
+        "verified_at": time.time(),
+        "planned_stage_count": len(plan or ()),
+        "actual_stage_count": len(stages_out),
+        "all_stages_matched": bool(stages_out) and not mismatched,
+        "mismatched_stages": mismatched,
+        "stages": stages_out,
+    }
+
+
 def _emit(progress, status, extra=None):
     if extra is None:
         progress(status)
@@ -407,10 +505,13 @@ def _execute(job, progress, managers):
     deadline = time.monotonic() + 180
     last_connect_err = None
     attempt_idx = 0
+    stage_sequences = []
     while True:
         try:
-            for layer_stage in stages:
+            stage_sequences = [
                 layer_stage.sequence_manager.make_sequence(mode="min_latency")
+                for layer_stage in stages
+            ]
             break
         except Exception as exc:
             attempt_idx += 1
@@ -471,8 +572,11 @@ def _execute(job, progress, managers):
         prefill_sec = None
         _emit(progress, "running", build_live_metrics(output, 0.0, None))
         with torch.inference_mode(), contextlib.ExitStack() as stack:
+            active_sessions = []
             for layer_stage in stages:
-                stack.enter_context(layer_stage.inference_session(max_length=tokens.shape[1] + limit))
+                active_sessions.append(
+                    stack.enter_context(layer_stage.inference_session(max_length=tokens.shape[1] + limit))
+                )
             for step in range(limit):
                 if hasattr(model, "transformer") and hasattr(model.transformer, "word_embeddings"):
                     embeds = model.transformer.word_embeddings(tokens)
@@ -533,9 +637,26 @@ def _execute(job, progress, managers):
                     break
                 if prompt_mode == "qa" and len(output) >= 6 and decoded_so_far.rstrip().endswith(".") and decoded_so_far.endswith("\n"):
                     break
+            # Capture the actual peer spans used during the live session if Petals exposes them.
+            for idx, sess in enumerate(active_sessions):
+                try:
+                    server_sessions = getattr(sess, "_server_sessions", None)
+                    if server_sessions:
+                        live_spans = [getattr(ss, "span", None) for ss in server_sessions if getattr(ss, "span", None) is not None]
+                        if live_spans and idx < len(stage_sequences):
+                            stage_sequences[idx] = live_spans
+                except Exception:
+                    pass
         return original, output, time.perf_counter() - gen_started
 
     original, output, generation_seconds = generate(formatted_prompt, spec["max_new_tokens"])
+    route_proof = build_route_proof(job.get("plan") or [], stage_sequences)
+    print(
+        f"[route_proof] all_stages_matched={route_proof['all_stages_matched']} "
+        f"stages={route_proof['actual_stage_count']}/{route_proof['planned_stage_count']} "
+        f"mismatches={len(route_proof['mismatched_stages'])}",
+        flush=True,
+    )
     dist_text, _ = _clean_output_text(tokenizer.decode(output, skip_special_tokens=True), prompt_mode)
     tokens_count = len(output)
     throughput = round(tokens_count / generation_seconds, 2) if generation_seconds > 0 else 0.0
@@ -556,6 +677,7 @@ def _execute(job, progress, managers):
         "perplexity": _safe_perplexity(log_probs),
         "finite_logits_pct": round(100.0 * finite_logit_steps / tokens_count, 2) if tokens_count else None,
         "stage_rpc_timings": rpc_timings,
+        "route_proof": route_proof,
     }
 
     allow_bench = os.getenv("COMPUTETORRENT_ALLOW_COORDINATOR_BENCHMARK", "0").strip().lower() in {"1", "true", "yes"}
@@ -623,7 +745,7 @@ def _execute(job, progress, managers):
             reference_device="coordinator_cpu",
         )
 
-    return {"status": "completed", "result": dist_text, "metrics": metrics, "error": None}
+    return {"status": "completed", "result": dist_text, "metrics": metrics, "route_proof": route_proof, "error": None}
 
 
 if __name__ == "__main__":
