@@ -98,6 +98,112 @@ async def probe_route(route_id, peer_id):
 
 
 
+def summarize_dht_module_infos(module_infos, num_blocks, *, stale_after_seconds=120.0, now=None):
+    """Build structured per-layer and per-peer DHT discovery diagnostics."""
+    now = time.time() if now is None else float(now)
+    num_blocks = max(0, int(num_blocks))
+    layers_out = []
+    by_peer = {}
+    missing_layers = []
+
+    for idx in range(num_blocks):
+        info = module_infos[idx] if idx < len(module_infos) else None
+        servers = getattr(info, "servers", None) if info is not None else None
+        if servers is None and isinstance(info, dict):
+            servers = info.get("servers")
+        layer_peers = []
+        for peer_id, srv in (servers or {}).items():
+            pid = str(peer_id)
+            if isinstance(srv, dict):
+                state = str(srv.get("state", "unknown"))
+                throughput = srv.get("throughput")
+                last_seen = srv.get("last_seen_at") or srv.get("expiration_time")
+            else:
+                raw_state = getattr(srv, "state", "unknown")
+                state = getattr(raw_state, "name", str(raw_state))
+                throughput = getattr(srv, "throughput", None)
+                last_seen = getattr(srv, "last_seen_at", None)
+            stale = False
+            if isinstance(last_seen, (int, float)):
+                stale = (now - float(last_seen)) > float(stale_after_seconds)
+            if state.lower() in {"offline", "broken"}:
+                stale = True
+            entry = {
+                "peer_id": pid,
+                "state": state,
+                "throughput": round(float(throughput), 4) if isinstance(throughput, (int, float)) else None,
+                "last_seen_at": float(last_seen) if isinstance(last_seen, (int, float)) else None,
+                "stale": stale,
+            }
+            layer_peers.append(entry)
+            agg = by_peer.setdefault(
+                pid,
+                {
+                    "peer_id": pid,
+                    "layers": [],
+                    "state": state,
+                    "throughput": entry["throughput"],
+                    "last_seen_at": entry["last_seen_at"],
+                    "stale": stale,
+                },
+            )
+            agg["layers"].append(idx)
+            if stale:
+                agg["stale"] = True
+        healthy_count = sum(1 for p in layer_peers if not p["stale"])
+        if healthy_count == 0:
+            missing_layers.append(idx)
+        layers_out.append({
+            "layer": idx,
+            "advertiser_count": len(layer_peers),
+            "healthy_advertiser_count": healthy_count,
+            "peers": layer_peers,
+        })
+
+    advertisers = []
+    for agg in by_peer.values():
+        sorted_layers = sorted(set(agg["layers"]))
+        ranges = []
+        for layer_i in sorted_layers:
+            if ranges and ranges[-1][1] == layer_i:
+                ranges[-1][1] = layer_i + 1
+            else:
+                ranges.append([layer_i, layer_i + 1])
+        advertisers.append({
+            "peer_id": agg["peer_id"],
+            "layer_count": len(sorted_layers),
+            "ranges": ranges,
+            "state": agg["state"],
+            "throughput": agg["throughput"],
+            "last_seen_at": agg["last_seen_at"],
+            "stale": agg["stale"],
+        })
+    advertisers.sort(key=lambda a: (a["ranges"][0][0] if a["ranges"] else 10**9, a["peer_id"]))
+    return {
+        "inspected_at": now,
+        "num_blocks": num_blocks,
+        "coverage_complete": num_blocks > 0 and not missing_layers,
+        "missing_layers": missing_layers,
+        "advertiser_count": len(advertisers),
+        "stale_advertiser_count": sum(1 for a in advertisers if a["stale"]),
+        "advertisers": advertisers,
+        "layers": layers_out,
+    }
+
+
+def inspect_dht_prefix(prefix, num_blocks):
+    """Query live Petals DHT for all block advertisers under `prefix`."""
+    if dht is None or not dht.is_alive():
+        raise RuntimeError("Petals DHT is not ready")
+    from petals.utils.dht import get_remote_module_infos
+
+    uids = [f"{prefix}.{i}" for i in range(int(num_blocks))]
+    infos = get_remote_module_infos(dht, uids, latest=True)
+    summary = summarize_dht_module_infos(infos, int(num_blocks))
+    summary["prefix"] = prefix
+    return summary
+
+
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
@@ -186,6 +292,12 @@ class Handler(BaseHTTPRequestHandler):
                 if self.path == "/routes/probe" and re.fullmatch(r"[A-Za-z0-9]{16,128}", data.get("peer_id", "")):
                     return self.reply(200, relay_call(probe_route(data.get("id"), data["peer_id"])))
                 return self.reply(400, {"detail": "Invalid route request"})
+            if self.path == "/dht/inspect":
+                prefix = str(data.get("prefix") or "").strip()
+                num_blocks = int(data.get("num_blocks") or 0)
+                if not re.fullmatch(r"ct-(?:pool-)?[a-f0-9]{16,32}", prefix) or not 1 <= num_blocks <= 256:
+                    return self.reply(400, {"detail": "Valid DHT prefix and num_blocks (1-256) are required"})
+                return self.reply(200, inspect_dht_prefix(prefix, num_blocks))
             if self.path == "/cancel":
                 target_id = data.get("id")
                 with LOCK:

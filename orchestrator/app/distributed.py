@@ -824,6 +824,22 @@ def install(app, manager, get_user_models=None, get_node_owner=None, event_cb=No
 
     stale_stop_sent = {}
     reconcile_task = None
+    rebalance_history = []
+
+    def _record_rebalance(event_type, reason, *, pool_id=None, affected_nodes=None, details=None):
+        entry = {
+            "timestamp": time.time(),
+            "event": event_type,
+            "reason": reason,
+            "pool_id": pool_id,
+            "affected_nodes": list(affected_nodes or []),
+            "details": details or {},
+        }
+        rebalance_history.append(entry)
+        if len(rebalance_history) > 50:
+            del rebalance_history[:-50]
+        _emit("INFO", "rebalance", f"{event_type}: {reason}", details=entry)
+        return entry
 
     async def reconcile_stale_sessions():
         sender = getattr(manager, "send_to_seeder", None)
@@ -909,6 +925,72 @@ def install(app, manager, get_user_models=None, get_node_owner=None, event_cb=No
             "scheduler": scheduler.snapshot(),
             "pools": pool_manager.snapshot(),
             "peer_health": failure_detector.snapshot(),
+            "rebalance_history": rebalance_history[-10:],
+        }
+
+    @router.get("/dht")
+    async def dht_discovery(request: Request, prefix: Optional[str] = None, layers: Optional[int] = None):
+        """Return live Petals DHT layer advertisers, health, stale records, and rebalance history."""
+        targets = []
+        if prefix and layers:
+            targets.append({"kind": "query", "id": prefix, "prefix": prefix, "layers": int(layers)})
+        else:
+            for pool_snap in pool_manager.snapshot():
+                if pool_snap.get("state") in {"initializing", "ready", "degraded"}:
+                    targets.append({
+                        "kind": "pool",
+                        "id": pool_snap["pool_id"],
+                        "model_id": pool_snap["model_id"],
+                        "prefix": pool_snap["dht_prefix"],
+                        "layers": int(pool_snap["layers"]),
+                    })
+            for jid in list(running.keys()):
+                try:
+                    jobj = store.get(jid)
+                except Exception:
+                    continue
+                if jobj.get("prefix") and (jobj.get("spec") or {}).get("layers"):
+                    if not any(t["prefix"] == jobj["prefix"] for t in targets):
+                        targets.append({
+                            "kind": "job",
+                            "id": jid,
+                            "model_id": jobj["spec"].get("model_id"),
+                            "prefix": jobj["prefix"],
+                            "layers": int(jobj["spec"]["layers"]),
+                        })
+
+        inspections = []
+        for target in targets:
+            try:
+                dht_info = await asyncio.to_thread(
+                    gateway,
+                    "/dht/inspect",
+                    {"prefix": target["prefix"], "num_blocks": target["layers"]},
+                    20,
+                )
+                inspections.append({**target, **dht_info})
+            except Exception as exc:
+                inspections.append({**target, "error": str(exc)[:300], "coverage_complete": False})
+
+        return {
+            "inspected_at": time.time(),
+            "targets": inspections,
+            "peer_health": failure_detector.snapshot(),
+            "pools": pool_manager.snapshot(),
+            "rebalance_history": rebalance_history[-25:],
+        }
+
+    @router.post("/pools/rebalance")
+    async def trigger_pool_rebalance(request: Request, force: bool = False):
+        """Retire degraded or under-utilized idle persistent pools so next request re-runs CG-BP."""
+        principal = _principal(request)
+        if principal and not principal.is_operator and principal.role != "full_node":
+            raise HTTPException(403, "Operator or Full Node role required to trigger rebalancing")
+        events = await _rebalance_idle_pools(force=force)
+        return {
+            "rebalanced_count": len(events),
+            "events": events,
+            "pools": pool_manager.snapshot(),
         }
 
     def _owns_job(principal, job_obj: dict) -> bool:
@@ -1896,6 +1978,47 @@ def install(app, manager, get_user_models=None, get_node_owner=None, event_cb=No
                     except Exception:
                         pass
             pool_manager.remove_pool(pool.pool_id)
+            _record_rebalance("pool_idle_expired", "Expired idle persistent pool", pool_id=pool.pool_id, affected_nodes=list(pool.stages.keys()))
+
+    async def _rebalance_idle_pools(force: bool = False):
+        """Retire degraded idle pools (peer left) and optionally rebalance idle pools when new peers join."""
+        sender = getattr(manager, "send_to_seeder", None)
+        events = []
+        active_peer_ids = set(manager.active_seeders.keys())
+        for snap in pool_manager.snapshot():
+            pid = snap["pool_id"]
+            if snap["active_session_count"] > 0:
+                continue
+            stage_nodes = list((snap.get("stages") or {}).keys())
+            missing_nodes = [n for n in stage_nodes if n not in active_peer_ids]
+            unhealthy_nodes = [n for n in stage_nodes if not failure_detector.is_available(n)]
+            degraded = snap.get("state") == "degraded" or bool(missing_nodes) or bool(unhealthy_nodes)
+            extra_online_peers = active_peer_ids - set(stage_nodes)
+            should_retire = degraded or (force and bool(extra_online_peers))
+            if not should_retire:
+                continue
+            for nid in stage_nodes:
+                if callable(sender) and nid in active_peer_ids:
+                    try:
+                        await sender({"type": "petals_stop", "pool_id": pid, "job_id": "pool-" + pid}, nid)
+                    except Exception:
+                        pass
+            pool_manager.remove_pool(pid)
+            reason = (
+                f"Retired degraded idle pool (missing={missing_nodes}, unhealthy={unhealthy_nodes}) for fresh CG-BP re-planning"
+                if degraded
+                else f"Retired idle pool to rebalance across {len(active_peer_ids)} online providers (+{len(extra_online_peers)} new)"
+            )
+            events.append(
+                _record_rebalance(
+                    "pool_retired_for_rebalance",
+                    reason,
+                    pool_id=pid,
+                    affected_nodes=stage_nodes,
+                    details={"degraded": degraded, "new_peers": sorted(extra_online_peers)},
+                )
+            )
+        return events
 
     @app.on_event("startup")
     async def startup_reconciler():
@@ -1906,6 +2029,7 @@ def install(app, manager, get_user_models=None, get_node_owner=None, event_cb=No
                 try:
                     await reconcile_stale_sessions()
                     await _cleanup_idle_pools()
+                    await _rebalance_idle_pools(force=False)
                     if scheduler.snapshot()["queued_count"]:
                         await _drain_queue()
                 except Exception:
