@@ -1,5 +1,8 @@
-import React, { useMemo, useState } from 'react'
+import React, { useEffect, useMemo, useState } from 'react'
+import { useRouter } from 'next/router'
 import AdminLayout from '../components/AdminLayout'
+import AwsFleetPanel from '../components/AwsFleetPanel'
+import Icon from '../components/Icon'
 import Modal from '../components/Modal'
 import StatusBadge from '../components/StatusBadge'
 import { ConfirmDialog, CopyButton, Empty, ErrorNotice, Pagination, Section, Skeleton, Toolbar } from '../components/UI'
@@ -7,9 +10,18 @@ import { useAdmin } from '../lib/adminContext'
 import { apiRequest, formatBps, formatDate, formatNumber, formatUptime } from '../lib/api'
 
 type SortKey = 'name' | 'state' | 'ram' | 'cpu' | 'heartbeat'
+type DevicesView = 'all' | 'aws' | 'providers'
 
 export default function DevicesPage() {
+  const router = useRouter()
   const { nodes, error, refreshAll } = useAdmin()
+  const [view, setView] = useState<DevicesView>('all')
+  const [awsSummary, setAwsSummary] = useState<{ total: number; running: number; reachable: number; enrolled: number }>({
+    total: 0,
+    running: 0,
+    reachable: 0,
+    enrolled: 0,
+  })
   const [query, setQuery] = useState('')
   const [statusFilter, setStatusFilter] = useState('all')
   const [sortBy, setSortBy] = useState<SortKey>('state')
@@ -19,6 +31,12 @@ export default function DevicesPage() {
   const [actionResult, setActionResult] = useState<{ tone: 'neutral' | 'danger'; title: string; detail: string } | null>(null)
   const [confirmAction, setConfirmAction] = useState<{ type: 'disconnect' | 'pause' | 'resume'; node: any } | null>(null)
   const [busyNode, setBusyNode] = useState<string>('')
+
+  useEffect(() => {
+    const tab = String(router.query.tab || '').toLowerCase()
+    if (tab === 'aws') setView('aws')
+    else if (tab === 'providers') setView('providers')
+  }, [router.query.tab])
 
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase()
@@ -107,6 +125,47 @@ export default function DevicesPage() {
     >
       <ErrorNotice error={error} onRetry={() => void refreshAll()} />
 
+      <div className="view-tabs" role="tablist" aria-label="Device views">
+        <button
+          type="button"
+          role="tab"
+          aria-selected={view === 'all'}
+          className={`view-tab ${view === 'all' ? 'active' : ''}`}
+          onClick={() => setView('all')}
+        >
+          <Icon name="grid" size={14} />
+          All Devices &amp; AWS Fleet
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={view === 'aws'}
+          className={`view-tab ${view === 'aws' ? 'active' : ''}`}
+          onClick={() => setView('aws')}
+        >
+          <Icon name="cloud" size={14} />
+          AWS EC2 Fleet (SSH)
+          {awsSummary.total > 0 && (
+            <span className="view-tab-count">
+              {awsSummary.running}/{awsSummary.total}
+            </span>
+          )}
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={view === 'providers'}
+          className={`view-tab ${view === 'providers' ? 'active' : ''}`}
+          onClick={() => setView('providers')}
+        >
+          <Icon name="nodes" size={14} />
+          Registered Providers
+          <span className="view-tab-count">
+            {onlineCount}/{nodes.length}
+          </span>
+        </button>
+      </div>
+
       {actionResult && (
         <div className={`notice ${actionResult.tone}`} role="status">
           <div>
@@ -119,7 +178,11 @@ export default function DevicesPage() {
         </div>
       )}
 
-      <div className="metrics">
+      {(view === 'all' || view === 'aws') && <AwsFleetPanel onCountChange={setAwsSummary} />}
+
+      {(view === 'all' || view === 'providers') && (
+        <>
+          <div className="metrics">
         <div className="metric">
           <div className="metric-label"><span>Total Registered</span></div>
           <div className="metric-value">{nodes.length}</div>
@@ -291,6 +354,8 @@ export default function DevicesPage() {
           </>
         )}
       </Section>
+        </>
+      )}
 
       <Modal
         isOpen={Boolean(selected)}

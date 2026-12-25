@@ -237,6 +237,67 @@ td .button { white-space: nowrap; }
 .mobile-toggle { display: none; }
 .session-loading { min-height: 100vh; display: grid; place-items: center; color: var(--muted); }
 
+/* Devices sub-tabs & embedded AWS Fleet Cards */
+.view-tabs { display: inline-flex; gap: 4px; padding: 4px; background: var(--surface); border: 1px solid var(--border); border-radius: 8px; margin-bottom: 20px; flex-wrap: wrap; }
+.view-tab { border: 0; background: transparent; color: var(--muted); font-size: 11.5px; font-weight: 600; padding: 7px 14px; border-radius: 6px; display: inline-flex; align-items: center; gap: 6px; transition: background .15s, color .15s; }
+.view-tab:hover { background: var(--subtle); color: var(--ink); }
+.view-tab.active { background: var(--accent); color: #fff; }
+[data-theme='dark'] .view-tab.active { color: #131720; }
+.view-tab-count { font-size: 10px; padding: 1px 6px; border-radius: 999px; background: rgba(128, 138, 160, 0.16); }
+.view-tab.active .view-tab-count { background: rgba(255, 255, 255, 0.22); }
+[data-theme='dark'] .view-tab.active .view-tab-count { background: rgba(19, 23, 32, 0.18); }
+
+.fleet-toolbar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; margin-bottom: 16px; }
+.fleet-filter-pills { display: inline-flex; flex-wrap: wrap; gap: 4px; padding: 4px; background: var(--surface); border: 1px solid var(--border); border-radius: 8px; }
+.fleet-filter-pill { border: 0; background: transparent; color: var(--muted); font-size: 11px; font-weight: 600; padding: 5px 11px; border-radius: 6px; }
+.fleet-filter-pill:hover { background: var(--subtle); color: var(--ink); }
+.fleet-filter-pill.active { background: var(--accent); color: #fff; }
+[data-theme='dark'] .fleet-filter-pill.active { color: #131720; }
+
+.fleet-sync-bar { flex: 1 1 280px; display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 8px 14px; background: var(--surface); border: 1px solid var(--border); border-radius: 8px; font-size: 11.5px; color: var(--ink); }
+.fleet-cards-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(340px, 1fr)); gap: 16px; margin-bottom: 24px; }
+.fleet-card { position: relative; background: var(--surface); border: 1px solid var(--border); border-radius: 10px; padding: 18px 18px 16px; display: flex; flex-direction: column; gap: 13px; box-shadow: var(--shadow); overflow: hidden; transition: border-color .15s, transform .15s; }
+.fleet-card::before { content: ''; position: absolute; inset: 0 0 auto 0; height: 3px; background: var(--border); }
+.fleet-card.state-ok::before { background: linear-gradient(90deg, var(--green), var(--accent)); }
+.fleet-card.state-warn::before { background: var(--amber); }
+.fleet-card.state-err::before { background: var(--red); }
+.fleet-card:hover { border-color: var(--accent); transform: translateY(-1px); }
+
+.fleet-card-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 10px; }
+.fleet-card-title { margin: 0; font-size: 15px; font-weight: 800; font-family: Manrope, var(--font-sans); letter-spacing: -.2px; }
+.fleet-card-sub { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-top: 5px; font-size: 11px; color: var(--muted); }
+.fleet-ip-chip { display: inline-flex; align-items: center; padding: 1px 7px; border-radius: 5px; background: var(--subtle); border: 1px solid var(--border); color: var(--ink); font-family: ui-monospace, SFMono-Regular, Consolas, monospace; font-size: 11px; cursor: pointer; }
+.fleet-ip-chip:hover { border-color: var(--accent); color: var(--accent); }
+
+.fleet-meta-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+.fleet-tile { background: var(--subtle); border: 1px solid var(--border); border-radius: 7px; padding: 8px 10px; min-width: 0; }
+.fleet-tile-key { font-size: 9px; font-weight: 700; text-transform: uppercase; letter-spacing: .6px; color: var(--muted); }
+.fleet-tile-val { font-family: ui-monospace, SFMono-Regular, Consolas, monospace; font-size: 11px; color: var(--ink); margin-top: 3px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+
+.fleet-meter-group { display: flex; flex-direction: column; gap: 8px; }
+.fleet-meter-label { display: flex; justify-content: space-between; align-items: center; font-size: 11px; color: var(--muted); margin-bottom: 3px; }
+.fleet-meter-label strong { color: var(--ink); font-weight: 600; }
+.fleet-bar-track { width: 100%; height: 6px; background: var(--border); border-radius: 999px; overflow: hidden; }
+.fleet-bar-fill { height: 100%; border-radius: 999px; transition: width .3s ease; }
+.fleet-bar-fill.ok { background: var(--green); }
+.fleet-bar-fill.warn { background: var(--amber); }
+.fleet-bar-fill.err { background: var(--red); }
+
+.fleet-containers-box { background: var(--subtle); border: 1px solid var(--border); border-radius: 7px; padding: 9px 11px; font-size: 11px; }
+.fleet-containers-box.err-box { border-color: var(--red); color: var(--red); }
+.fleet-containers-head { display: flex; justify-content: space-between; align-items: center; font-size: 9.5px; font-weight: 700; text-transform: uppercase; letter-spacing: .5px; color: var(--muted); margin-bottom: 4px; }
+.fleet-containers-box.err-box .fleet-containers-head { color: var(--red); }
+
+.fleet-log-box { border: 1px solid var(--border); border-radius: 7px; overflow: hidden; background: #0f141e; color: #dbe2f0; }
+.fleet-log-head { display: flex; justify-content: space-between; align-items: center; padding: 5px 10px; background: #161d2b; border-bottom: 1px solid #242e42; font-family: ui-monospace, SFMono-Regular, Consolas, monospace; font-size: 10px; color: #94a3b8; }
+.fleet-log-expand { border: 1px solid #334155; background: #1e293b; color: #e2e8f0; border-radius: 5px; padding: 2px 8px; font-size: 10px; font-weight: 600; }
+.fleet-log-expand:hover { border-color: #8c85f5; color: #fff; }
+.fleet-log-pre { margin: 0; padding: 8px 10px; height: 82px; overflow: auto; font-family: ui-monospace, SFMono-Regular, Consolas, monospace; font-size: 10.5px; line-height: 1.45; color: #cbd5e1; white-space: pre-wrap; word-break: break-word; }
+
+.fleet-card-actions { display: flex; flex-direction: column; gap: 6px; margin-top: auto; padding-top: 10px; border-top: 1px solid var(--border); }
+.fleet-action-row { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 6px; }
+.fleet-action-row .button { width: 100%; }
+
 @keyframes pulse { 50% { opacity: .4; } }
 
 @media (max-width: 1100px) {
