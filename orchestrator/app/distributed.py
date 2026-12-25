@@ -543,7 +543,18 @@ def cached_affinity_placement(spec, peers, past_jobs):
     return None
 
 
-def placement(spec, peers, *, calibration=None, policy=None, diagnostics=None, target_requests=1, past_jobs=None):
+def placement(
+    spec,
+    peers,
+    *,
+    calibration=None,
+    policy=None,
+    diagnostics=None,
+    target_requests=1,
+    past_jobs=None,
+    persistent=False,
+    active_sessions=None,
+):
     """Auto uses Sun only with valid native and activation-path measurements."""
     from sun_runtime import sun_plan, CalibrationUnavailable
     from sun_optimizer import Infeasible
@@ -560,6 +571,7 @@ def placement(spec, peers, *, calibration=None, policy=None, diagnostics=None, t
             s_plan, s_ev = sun_plan(
                 spec, peers, provider_capacity, native_capacity, calibration,
                 baseline_plan=chosen_plan, target_requests=target_requests,
+                persistent=persistent, active_sessions=active_sessions,
             )
             note["sun_shadow_comparison"] = {
                 "sun_algorithm": s_ev.get("algorithm"),
@@ -631,7 +643,8 @@ def placement(spec, peers, *, calibration=None, policy=None, diagnostics=None, t
             except ValueError:
                 baseline = None
             plan, evidence = sun_plan(spec, peers, provider_capacity, native_capacity, calibration,
-                                      baseline_plan=baseline, target_requests=target_requests)
+                                      baseline_plan=baseline, target_requests=target_requests,
+                                      persistent=persistent, active_sessions=active_sessions)
             note.update(evidence, predicted_plan_valid=True, requested_policy=policy)
             if (policy == 'auto' and baseline is not None
                     and 'baseline_estimated_per_token_seconds' in evidence
@@ -1555,57 +1568,106 @@ def install(app, manager, get_user_models=None, get_node_owner=None, event_cb=No
             }
 
         sun_servers = None
-        target_r = 1
+        configured_target_r = max(1, int(os.getenv("COMPUTETORRENT_TARGET_REQUESTS", "1")))
+        if scheduler.execution_mode == "persistent":
+            configured_target_r = max(configured_target_r, 2)
+        target_r = configured_target_r
         try:
             sun_servers, _, _, _ = prepare_sun_servers(
                 resolved_spec, peers, provider_capacity, native_capacity, store.calibrations()
             )
-            suggested = suggest_request_target(sun_servers, resolved_spec["layers"], [max(1, len(running) + 1)])
+            demand_hint = max(configured_target_r, len(running) + scheduler.snapshot()["queued_count"] + 1)
+            suggested = suggest_request_target(sun_servers, resolved_spec["layers"], [demand_hint])
             if suggested:
                 target_r = suggested
         except (CalibrationUnavailable, Infeasible, ValueError):
             sun_servers = None
 
-        decision = {}
-        try:
-            plan = placement(
-                resolved_spec,
-                peers,
-                calibration=store.calibrations(),
-                diagnostics=decision,
-                target_requests=target_r,
-                past_jobs=store.all(),
-            )
-        except ValueError as exc:
-            # Only queue when the cluster *can* satisfy the job once busy peers free up.
-            # Otherwise fail fast with the exact planner reason instead of looping forever.
-            has_busy = (
-                scheduler.execution_mode == "ephemeral"
-                and any(
-                    n in scheduler.active_nodes() or i.get("busy") or i.get("state") == "busy"
-                    for n, i in all_connected.items()
-                )
-            )
-            if has_busy:
-                try:
-                    placement(
-                        resolved_spec,
-                        _cluster_peers_ignoring_busy(),
-                        calibration=store.calibrations(),
-                        diagnostics={},
-                        target_requests=target_r,
-                        past_jobs=store.all(),
-                    )
-                except ValueError as infeasible_exc:
-                    raise ValueError(
-                        f"{infeasible_exc} (also unschedulable right now: {exc})"
-                    ) from infeasible_exc
-                job["queue_reason"] = _dispatch_wait_reason(peers, len(all_connected))
-                return False, 1.0
-            raise ValueError(str(exc)) from exc
-
         pool_key = (resolved_spec["model_id"], resolved_spec["revision"])
-        admitted, _, est_wait = scheduler.try_reserve(
+        active_sessions = (
+            scheduler.active_sessions_for_pool(pool_key)
+            if scheduler.execution_mode == "persistent"
+            else None
+        )
+
+        decision = {}
+        reused_existing_pool = None
+        if scheduler.execution_mode == "persistent":
+            existing_pool = pool_manager.get_by_model(resolved_spec["model_id"], resolved_spec["revision"])
+            if (
+                existing_pool is not None
+                and existing_pool.state in {"initializing", "ready"}
+                and existing_pool.stages
+                and all(nid in all_connected for nid in existing_pool.stages)
+            ):
+                reused_existing_pool = existing_pool
+                ordered_stages = sorted(existing_pool.stages.values(), key=lambda st: (st.start, st.end, st.node_id))
+                plan = [
+                    {
+                        "node_id": st.node_id,
+                        "start": st.start,
+                        "end": st.end,
+                        "device": st.device,
+                        "peer_id": st.peer_id,
+                        "transport": st.transport,
+                        "allocation_basis": "sun_ws_rr_persistent_pool_reuse",
+                    }
+                    for st in ordered_stages
+                ]
+                decision.update(
+                    algorithm="sun_ws_rr_persistent_pool_reuse",
+                    execution_mode="persistent",
+                    pool_id=existing_pool.pool_id,
+                    pool_reused=True,
+                    active_pool_sessions=len(existing_pool.active_sessions),
+                    target_requests=existing_pool.target_requests,
+                    predicted_plan_valid=True,
+                    layer_ranges=[{"node_id": s["node_id"], "start": s["start"], "end": s["end"]} for s in plan],
+                    explanation="Routed concurrent request onto existing persistent model pool with KV-cache reservation.",
+                )
+
+        if reused_existing_pool is None:
+            try:
+                plan = placement(
+                    resolved_spec,
+                    peers,
+                    calibration=store.calibrations(),
+                    diagnostics=decision,
+                    target_requests=target_r,
+                    past_jobs=store.all(),
+                    persistent=(scheduler.execution_mode == "persistent"),
+                    active_sessions=active_sessions,
+                )
+            except ValueError as exc:
+                # Only queue when the cluster *can* satisfy the job once busy peers free up.
+                # Otherwise fail fast with the exact planner reason instead of looping forever.
+                has_busy = (
+                    scheduler.execution_mode == "ephemeral"
+                    and any(
+                        n in scheduler.active_nodes() or i.get("busy") or i.get("state") == "busy"
+                        for n, i in all_connected.items()
+                    )
+                )
+                if has_busy:
+                    try:
+                        placement(
+                            resolved_spec,
+                            _cluster_peers_ignoring_busy(),
+                            calibration=store.calibrations(),
+                            diagnostics={},
+                            target_requests=target_r,
+                            past_jobs=store.all(),
+                            persistent=False,
+                        )
+                    except ValueError as infeasible_exc:
+                        raise ValueError(
+                            f"{infeasible_exc} (also unschedulable right now: {exc})"
+                        ) from infeasible_exc
+                    job["queue_reason"] = _dispatch_wait_reason(peers, len(all_connected))
+                    return False, 1.0
+                raise ValueError(str(exc)) from exc
+
+        admitted, reserved_route, est_wait = scheduler.try_reserve(
             request_id=job["id"],
             pool_key=pool_key,
             plan=plan,
@@ -1615,8 +1677,17 @@ def install(app, manager, get_user_models=None, get_node_owner=None, event_cb=No
             target_requests=target_r,
         )
         if not admitted:
-            job["queue_reason"] = "Waiting for reserved peer/KV-cache capacity to free up"
+            job["queue_reason"] = (
+                f"Waiting for KV-cache capacity on persistent pool (est. wait {est_wait:.1f}s)"
+                if scheduler.execution_mode == "persistent"
+                else "Waiting for reserved peer/KV-cache capacity to free up"
+            )
             return False, est_wait
+
+        if reserved_route is not None:
+            decision.setdefault("estimated_per_token_seconds", reserved_route.per_token_seconds)
+            decision.setdefault("estimated_generation_seconds", reserved_route.completion_estimate_seconds)
+            decision["reserved_wait_seconds"] = round(reserved_route.wait_seconds, 6)
 
         if scheduler.execution_mode == "persistent":
             try:
@@ -1631,8 +1702,12 @@ def install(app, manager, get_user_models=None, get_node_owner=None, event_cb=No
                 job["persistent"] = True
                 job["pool_id"] = pool.pool_id
                 job["prefix"] = pool.dht_prefix
-            except Exception:
+                decision["pool_id"] = pool.pool_id
+                decision["pool_reused"] = bool(_reused)
+                decision["active_pool_sessions"] = len(pool.active_sessions)
+            except Exception as pool_exc:
                 scheduler.release(job["id"])
+                job["queue_reason"] = f"Waiting for persistent pool transition ({str(pool_exc)[:120]})"
                 return False, 1.0
 
         job["spec"] = resolved_spec

@@ -75,17 +75,32 @@ def prepare_sun_servers(spec, peers, capacity_fn, native_fn, calibration, now=No
     return servers, devices, capacities, evidence
 
 
-def sun_plan(spec, peers, capacity_fn, native_fn, calibration, now=None, baseline_plan=None, *, target_requests=1):
+def sun_plan(
+    spec,
+    peers,
+    capacity_fn,
+    native_fn,
+    calibration,
+    now=None,
+    baseline_plan=None,
+    *,
+    target_requests=1,
+    persistent=False,
+    active_sessions=None,
+):
     now = time.time() if now is None else now
+    target_r = max(1, int(target_requests))
     servers, devices, capacities, evidence = prepare_sun_servers(
         spec, peers, capacity_fn, native_fn, calibration, now=now
     )
-    placement=cg_block_placement(servers,spec['layers'],max(1,int(target_requests)),['coordinator'])
+    placement=cg_block_placement(servers,spec['layers'],target_r,['coordinator'])
     use_prefill=all(s.prefill_seconds is not None and s.prefill_latency is not None and 'coordinator' in s.prefill_latency for s in servers)
     output_tokens=spec.get('max_new_tokens',32)
     parameters=dict(output_tokens=output_tokens,waiting=True,
                     min_nodes=spec.get('min_peers',2),max_nodes=spec.get('max_peers',8),
-                    include_prefill=use_prefill)
+                    include_prefill=use_prefill,
+                    sessions=active_sessions if active_sessions else None,
+                    now=now)
     constrained=False
     try:
         route=shortest_route(servers,placement,spec['layers'],'coordinator',**parameters)
@@ -94,9 +109,10 @@ def sun_plan(spec, peers, capacity_fn, native_fn, calibration, now=None, baselin
         # the full model. This explicit extension allows a host prefix to be used.
         route=shortest_route(servers,placement,spec['layers'],'coordinator',allow_partial=True,**parameters)
         constrained=True
+    algo_name = 'sun_cg_bp_ws_rr_persistent' if persistent else 'sun_cg_bp_ws_rr_single_request'
     plan=[dict(node_id=s.node_id,start=s.start,end=s.end,device=devices[s.node_id],
                capacity_layers=capacities[s.node_id],allocation_weight=1/next(p.amortized_seconds for p in placement if p.node_id==s.node_id),
-               allocation_basis='sun_cg_bp_ws_rr_single_request',
+               allocation_basis=algo_name,
                proposed_host_start=s.host_start,proposed_host_end=s.host_end) for s in route.stages]
     by_id={server.node_id:server for server in servers}
     comm_per_token=sum(by_id[s.node_id].latency['coordinator'] for s in route.stages)
@@ -105,12 +121,14 @@ def sun_plan(spec, peers, capacity_fn, native_fn, calibration, now=None, baselin
         s.node_id:dict(
             block_bytes=(s.end-s.start)*by_id[s.node_id].block_bytes,
             cache_bytes=(s.end-s.start)*by_id[s.node_id].cache_bytes,
+            reserved_cache_bytes_target_r=target_r*(s.end-s.start)*by_id[s.node_id].cache_bytes,
             budget_bytes=by_id[s.node_id].memory_bytes,
-            utilization=round(((s.end-s.start)*(by_id[s.node_id].block_bytes+by_id[s.node_id].cache_bytes))/by_id[s.node_id].memory_bytes,4),
+            utilization=round(((s.end-s.start)*(by_id[s.node_id].block_bytes+target_r*by_id[s.node_id].cache_bytes))/by_id[s.node_id].memory_bytes,4),
         )
         for s in route.stages
     }
-    diagnostics=dict(algorithm='sun_cg_bp_ws_rr_single_request',target_requests=max(1,int(target_requests)),
+    diagnostics=dict(algorithm=algo_name,target_requests=target_r,
+                     execution_mode='persistent' if persistent else 'ephemeral',
                      topology='client-centric',
                      objective='estimated_total_per_token_latency_eq8' if use_prefill else 'estimated_decode_latency',
                      reference_placement=[asdict(p) for p in placement],
@@ -124,7 +142,8 @@ def sun_plan(spec, peers, capacity_fn, native_fn, calibration, now=None, baselin
                      memory_utilization_by_node=per_node_memory,
                      participant_constraint_extension=constrained,
                      include_prefill_eq8=use_prefill,
-                     materialization='processed ranges only; no persistent replica pool',
+                     materialization=('persistent shared pool (CG-BP + WS-RR)' if persistent
+                                      else 'processed ranges only; no persistent replica pool'),
                      latency_source='observed stage-RPC residual or positive linear fit',
                      paper_performance_guarantee_claimed=False,
                      calibration=evidence)
