@@ -771,8 +771,54 @@ _SAFE_PROFILE_KEYS = (
     "petals_image_ready", "petals_cuda_ready", "petals_enabled",
     "petals_protocol_version", "petals_network_revision",
     "petals_capacity_protocol", "petals_relay_protocol",
+    "petals_provider_build", "petals_runtime_digest", "petals_cuda_runtime_digest",
     "uptime_seconds", "latency_ms",
 )
+
+
+def provider_release_alignment(profile: dict, latest_manifest: Optional[dict]) -> dict:
+    """Compare a provider's reported build & runtime digest against the coordinator release manifest."""
+    prof = profile if isinstance(profile, dict) else {}
+    provider_build = str(prof.get("petals_provider_build") or "").strip() or None
+    cpu_digest = str(prof.get("petals_runtime_digest") or "").strip() or None
+    cuda_digest = str(prof.get("petals_cuda_runtime_digest") or "").strip() or None
+    if not isinstance(latest_manifest, dict):
+        return {
+            "aligned": True,
+            "stale_build": False,
+            "stale_runtime_digest": False,
+            "provider_build": provider_build,
+            "expected_build": None,
+            "runtime_digest_matched": None,
+            "warning": None,
+        }
+    expected_build = str(latest_manifest.get("version") or latest_manifest.get("petals_provider_build") or "").strip() or None
+    expected_cpu = str(latest_manifest.get("cpu_runtime_digest") or "").strip() or None
+    expected_cuda = str(latest_manifest.get("cuda_runtime_digest") or "").strip() or None
+
+    stale_build = bool(expected_build and provider_build != expected_build)
+    digest_checks = []
+    if expected_cpu and cpu_digest:
+        digest_checks.append(cpu_digest == expected_cpu)
+    if expected_cuda and cuda_digest:
+        digest_checks.append(cuda_digest == expected_cuda)
+    runtime_digest_matched = all(digest_checks) if digest_checks else None
+    stale_runtime_digest = (runtime_digest_matched is False)
+
+    warnings = []
+    if stale_build:
+        warnings.append(f"Provider build {provider_build or 'unknown'} differs from latest release {expected_build}")
+    if stale_runtime_digest:
+        warnings.append("Provider Petals runtime digest does not match latest published release")
+    return {
+        "aligned": not stale_build and not stale_runtime_digest,
+        "stale_build": stale_build,
+        "stale_runtime_digest": stale_runtime_digest,
+        "provider_build": provider_build,
+        "expected_build": expected_build,
+        "runtime_digest_matched": runtime_digest_matched,
+        "warning": "; ".join(warnings) if warnings else None,
+    }
 
 
 def sanitize_shared_profile(profile: dict) -> dict:
@@ -926,11 +972,15 @@ def install(app, manager, get_user_models=None, get_node_owner=None, event_cb=No
             state = await asyncio.to_thread(gateway, "/health")
         except Exception:
             state = {"status": "unavailable", "detail": "Start the Petals gateway with the local Compose stack"}
+        manifest_reader = getattr(app.state, "read_provider_update_manifest", None)
+        latest_manifest = manifest_reader() if callable(manifest_reader) else None
+        strict_digest = os.getenv("COMPUTETORRENT_REQUIRE_LATEST_PROVIDER_DIGEST", "0").strip().lower() in {"1", "true", "yes"}
         providers = []
         for node, info in manager.seeder_info.items():
             if node not in manager.active_seeders:
                 continue
             profile = info.get("profile", {})
+            alignment = provider_release_alignment(profile, latest_manifest)
             reason = None
             if (profile.get("petals_protocol_version") != 1
                     or profile.get("petals_network_revision") != PETALS_NETWORK_REVISION):
@@ -941,6 +991,8 @@ def install(app, manager, get_user_models=None, get_node_owner=None, event_cb=No
                 reason = "Start the Docker runtime on this provider"
             elif info.get("busy") or info.get("state") in {"paused", "busy"}:
                 reason = "Provider is busy or paused"
+            elif strict_digest and alignment.get("stale_runtime_digest"):
+                reason = "Provider runtime digest is out of date; update the provider app"
             elif provider_capacity(CATALOG["bigscience/bloom-560m"], info)[0] == 0:
                 reason = "No verified layer capacity; refresh RAM, memory limit, disk and GPU telemetry"
             owner_id = get_node_owner(node) if callable(get_node_owner) else None
@@ -956,11 +1008,24 @@ def install(app, manager, get_user_models=None, get_node_owner=None, event_cb=No
                 "layer_ready": reason is None,
                 "layer_reason": reason,
                 "runtime_installed": bool(profile.get("petals_image_ready")),
+                "release_alignment": alignment,
             })
         return {
             **state,
             "providers": providers,
             "required_network_revision": PETALS_NETWORK_REVISION,
+            "expected_provider_release": (
+                {
+                    "version": latest_manifest.get("version"),
+                    "sha256": latest_manifest.get("sha256"),
+                    "cpu_runtime_digest": latest_manifest.get("cpu_runtime_digest"),
+                    "cuda_runtime_digest": latest_manifest.get("cuda_runtime_digest"),
+                    "signed": bool(latest_manifest.get("signed")),
+                    "checksum_verified": bool(latest_manifest.get("checksum_verified")),
+                }
+                if isinstance(latest_manifest, dict)
+                else None
+            ),
             "scheduler": scheduler.snapshot(),
             "pools": pool_manager.snapshot(),
             "peer_health": failure_detector.snapshot(),
