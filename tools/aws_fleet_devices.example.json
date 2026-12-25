@@ -1,0 +1,20 @@
+[
+  {
+    "id": "device-1",
+    "name": "AWS Device 1",
+    "ip": "203.0.113.11",
+    "user": "ubuntu"
+  },
+  {
+    "id": "device-2",
+    "name": "AWS Device 2",
+    "ip": "203.0.113.12",
+    "user": "ubuntu"
+  },
+  {
+    "id": "device-3",
+    "name": "AWS Device 3",
+    "ip": "203.0.113.13",
+    "user": "ubuntu"
+  }
+]

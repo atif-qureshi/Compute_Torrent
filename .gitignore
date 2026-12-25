@@ -29,3 +29,6 @@ Website/ComputeTorrent-Provider-Installer.zip
 Website/ComputeTorrent-Provider-Installer/
 
 08-provider-node/05-desktop-app-shell/dist_build/
+
+# Local AWS provider device inventory (contains live EC2 public IPs)
+tools/aws_fleet_devices.json
