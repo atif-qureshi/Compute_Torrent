@@ -13,6 +13,7 @@ const NAV_GROUPS = [
     items: [
       ['/dashboard', 'Overview', 'grid'],
       ['/devices', 'Devices', 'nodes'],
+      ['/aws-fleet', 'AWS Fleet', 'cloud'],
       ['/tasks', 'Tasks & Execution', 'model'],
     ],
   },

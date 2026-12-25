@@ -85,6 +85,7 @@ const paths: Record<string, React.ReactNode> = {
     </>
   ),
   moon: <path d="M20 15a8 8 0 0 1-11-11 8 8 0 1 0 11 11Z" />,
+  cloud: <path d="M17.5 19H9a7 7 0 1 1 6.71-9h1.79a4.5 4.5 0 1 1 0 9Z" />,
 }
 
 export default function Icon({ name, size = 18 }: { name: string; size?: number }) {

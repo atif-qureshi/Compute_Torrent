@@ -44,6 +44,7 @@ USER_RE = re.compile(r"^[a-zA-Z0-9._\-]{1,64}$")
 def resolve_ssh_key() -> Path:
     candidates = [
         Path.home() / ".ssh" / "ct-key.pem",
+        Path(r"D:\pem_key\ct-key.pem"),
         Path(r"D:\downloads\ct-key.pem"),
         Path.home() / "Downloads" / "ct-key.pem",
     ]
@@ -431,101 +432,95 @@ cd ~/Compute_Torrent/08-provider-node/05-desktop-app-shell
 
 
 HTML_PAGE = r"""<!DOCTYPE html>
-<html lang="en">
+<html lang="en" data-theme="dark">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="color-scheme" content="light dark">
-  <title>ComputeTorrent · AWS Fleet Portal</title>
+  <meta name="color-scheme" content="dark light">
+  <title>ComputeTorrent · AWS Fleet Command Center</title>
   <style>
     :root {
-      --bg-light: #f4f6fb;
-      --bg-dark: #0b1020;
-      --surface-light: #ffffff;
-      --surface-dark: #131b2e;
-      --surface-alt-light: #eef2fa;
-      --surface-alt-dark: #1b2540;
-      --border-light: #d5dce9;
-      --border-dark: #2a3656;
-      --text-light: #111827;
-      --text-dark: #edf2ff;
-      --muted-light: #4b5563;
-      --muted-dark: #9aa7c7;
-      --brand-light: #4f46e5;
-      --brand-dark: #818cf8;
-      --brand-contrast-light: #ffffff;
-      --brand-contrast-dark: #0b1020;
-      --ok-light: #15803d;
-      --ok-dark: #4ade80;
-      --warn-light: #b45309;
-      --warn-dark: #fbbf24;
-      --err-light: #b91c1c;
-      --err-dark: #f87171;
-
-      --bg: var(--bg-light);
-      --surface: var(--surface-light);
-      --surface-alt: var(--surface-alt-light);
-      --border: var(--border-light);
-      --text: var(--text-light);
-      --muted: var(--muted-light);
-      --brand: var(--brand-light);
-      --brand-contrast: var(--brand-contrast-light);
-      --ok: var(--ok-light);
-      --warn: var(--warn-light);
-      --err: var(--err-light);
-
-      color-scheme: light dark;
-      accent-color: var(--brand);
+      --bg: #070b14;
+      --bg-glow-1: rgba(99, 102, 241, 0.14);
+      --bg-glow-2: rgba(14, 165, 233, 0.10);
+      --surface: rgba(15, 23, 42, 0.86);
+      --surface-solid: #0f172a;
+      --surface-alt: rgba(30, 41, 59, 0.72);
+      --surface-hover: rgba(51, 65, 85, 0.55);
+      --border: rgba(148, 163, 184, 0.16);
+      --border-strong: rgba(148, 163, 184, 0.28);
+      --text: #f1f5f9;
+      --text-soft: #cbd5e1;
+      --muted: #94a3b8;
+      --brand: #6366f1;
+      --brand-2: #38bdf8;
+      --brand-soft: rgba(99, 102, 241, 0.16);
+      --brand-contrast: #ffffff;
+      --ok: #34d399;
+      --ok-soft: rgba(52, 211, 153, 0.14);
+      --warn: #fbbf24;
+      --warn-soft: rgba(251, 191, 36, 0.14);
+      --err: #fb7185;
+      --err-soft: rgba(251, 113, 133, 0.14);
+      --shadow: 0 12px 32px rgba(2, 6, 23, 0.45);
+      --shadow-sm: 0 4px 14px rgba(2, 6, 23, 0.28);
+      --term-bg: #050811;
+      --term-text: #cbd5e1;
+      --radius: 16px;
+      --radius-sm: 10px;
     }
 
-    @media (prefers-color-scheme: dark) {
-      :root {
-        --bg: var(--bg-dark);
-        --surface: var(--surface-dark);
-        --surface-alt: var(--surface-alt-dark);
-        --border: var(--border-dark);
-        --text: var(--text-dark);
-        --muted: var(--muted-dark);
-        --brand: var(--brand-dark);
-        --brand-contrast: var(--brand-contrast-dark);
-        --ok: var(--ok-dark);
-        --warn: var(--warn-dark);
-        --err: var(--err-dark);
-      }
-    }
-
-    @supports (color: light-dark(white, black)) {
-      :root {
-        --bg: light-dark(var(--bg-light), var(--bg-dark));
-        --surface: light-dark(var(--surface-light), var(--surface-dark));
-        --surface-alt: light-dark(var(--surface-alt-light), var(--surface-alt-dark));
-        --border: light-dark(var(--border-light), var(--border-dark));
-        --text: light-dark(var(--text-light), var(--text-dark));
-        --muted: light-dark(var(--muted-light), var(--muted-dark));
-        --brand: light-dark(var(--brand-light), var(--brand-dark));
-        --brand-contrast: light-dark(var(--brand-contrast-light), var(--brand-contrast-dark));
-        --ok: light-dark(var(--ok-light), var(--ok-dark));
-        --warn: light-dark(var(--warn-light), var(--warn-dark));
-        --err: light-dark(var(--err-light), var(--err-dark));
-      }
+    html[data-theme="light"] {
+      --bg: #f1f5f9;
+      --bg-glow-1: rgba(79, 70, 229, 0.08);
+      --bg-glow-2: rgba(14, 165, 233, 0.07);
+      --surface: rgba(255, 255, 255, 0.92);
+      --surface-solid: #ffffff;
+      --surface-alt: #f8fafc;
+      --surface-hover: #eef2ff;
+      --border: rgba(15, 23, 42, 0.10);
+      --border-strong: rgba(15, 23, 42, 0.20);
+      --text: #0f172a;
+      --text-soft: #334155;
+      --muted: #64748b;
+      --brand: #4f46e5;
+      --brand-2: #0284c7;
+      --brand-soft: rgba(79, 70, 229, 0.10);
+      --brand-contrast: #ffffff;
+      --ok: #059669;
+      --ok-soft: rgba(5, 150, 105, 0.12);
+      --warn: #d97706;
+      --warn-soft: rgba(217, 119, 6, 0.12);
+      --err: #e11d48;
+      --err-soft: rgba(225, 29, 72, 0.10);
+      --shadow: 0 10px 28px rgba(15, 23, 42, 0.08);
+      --shadow-sm: 0 2px 10px rgba(15, 23, 42, 0.05);
+      --term-bg: #0b1120;
+      --term-text: #dbeafe;
     }
 
     *, *::before, *::after { box-sizing: border-box; }
 
     body {
       margin: 0;
-      font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+      min-height: 100vh;
+      font-family: "Inter", system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
       line-height: 1.45;
-      background: var(--bg);
       color: var(--text);
-      padding: 1.25rem;
+      background-color: var(--bg);
+      background-image:
+        radial-gradient(ellipse 80% 50% at 15% -10%, var(--bg-glow-1), transparent 60%),
+        radial-gradient(ellipse 70% 45% at 88% -5%, var(--bg-glow-2), transparent 55%);
+      background-attachment: fixed;
+      padding: 1.4rem 1.25rem 2.5rem;
     }
 
     .container {
-      max-width: 1280px;
+      max-width: 1360px;
       margin-inline: auto;
     }
 
+    /* Header */
     header {
       display: flex;
       flex-wrap: wrap;
@@ -533,54 +528,208 @@ HTML_PAGE = r"""<!DOCTYPE html>
       justify-content: space-between;
       gap: 1rem;
       margin-block-end: 1.25rem;
+      padding-bottom: 1rem;
+      border-bottom: 1px solid var(--border);
+    }
+
+    .brand-block {
+      display: flex;
+      align-items: center;
+      gap: 0.85rem;
+    }
+
+    .brand-logo {
+      width: 44px;
+      height: 44px;
+      border-radius: 12px;
+      background: linear-gradient(135deg, var(--brand), var(--brand-2));
+      display: grid;
+      place-items: center;
+      color: #fff;
+      box-shadow: 0 8px 20px rgba(99, 102, 241, 0.35);
+      flex-shrink: 0;
     }
 
     .title-wrap h1 {
       margin: 0;
-      font-size: 1.5rem;
-      letter-spacing: -0.02em;
+      font-size: 1.35rem;
+      font-weight: 700;
+      letter-spacing: -0.025em;
+      display: flex;
+      align-items: center;
+      gap: 0.55rem;
+      flex-wrap: wrap;
+    }
+
+    .env-chip {
+      font-size: 0.7rem;
+      font-weight: 700;
+      letter-spacing: 0.06em;
+      text-transform: uppercase;
+      padding: 0.2rem 0.55rem;
+      border-radius: 999px;
+      background: var(--brand-soft);
+      color: var(--brand-2);
+      border: 1px solid color-mix(in srgb, var(--brand) 35%, transparent);
     }
 
     .title-wrap p {
-      margin: 0.2rem 0 0;
+      margin: 0.15rem 0 0;
       color: var(--muted);
-      font-size: 0.92rem;
+      font-size: 0.86rem;
     }
 
     .header-links {
       display: flex;
       flex-wrap: wrap;
       align-items: center;
-      gap: 0.65rem;
+      gap: 0.55rem;
     }
 
-    .pill-link {
-      display: inline-flex;
-      align-items: center;
-      gap: 0.4rem;
-      padding: 0.55rem 0.9rem;
-      border-radius: 0.6rem;
+    /* Buttons & Links */
+    button, .pill-link {
+      font: inherit;
+      font-size: 0.85rem;
+      font-weight: 600;
+      min-height: 38px;
+      padding: 0.45rem 0.9rem;
+      border-radius: var(--radius-sm);
       border: 1px solid var(--border);
       background: var(--surface);
       color: var(--text);
       text-decoration: none;
-      font-weight: 600;
-      font-size: 0.9rem;
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 0.42rem;
+      white-space: nowrap;
+      transition: transform 0.12s ease, border-color 0.15s ease, background-color 0.15s ease, box-shadow 0.15s ease;
     }
 
-    .pill-link:hover { border-color: var(--brand); }
+    button:hover:not(:disabled), .pill-link:hover {
+      border-color: var(--border-strong);
+      background: var(--surface-hover);
+      transform: translateY(-1px);
+    }
 
+    button:active:not(:disabled) { transform: translateY(0); }
+    button:disabled { opacity: 0.52; cursor: progress; transform: none; }
+
+    button.primary {
+      background: linear-gradient(135deg, var(--brand), #4f46e5);
+      color: var(--brand-contrast);
+      border-color: transparent;
+      box-shadow: 0 4px 14px rgba(99, 102, 241, 0.32);
+    }
+
+    button.primary:hover:not(:disabled) {
+      filter: brightness(1.08);
+      box-shadow: 0 6px 18px rgba(99, 102, 241, 0.42);
+    }
+
+    button.soft-brand {
+      background: var(--brand-soft);
+      color: var(--text);
+      border-color: color-mix(in srgb, var(--brand) 35%, var(--border));
+    }
+
+    button.danger {
+      color: var(--err);
+      background: var(--err-soft);
+      border-color: color-mix(in srgb, var(--err) 35%, transparent);
+    }
+
+    button.danger:hover:not(:disabled) {
+      background: color-mix(in srgb, var(--err) 22%, transparent);
+      border-color: color-mix(in srgb, var(--err) 55%, transparent);
+    }
+
+    button.compact {
+      min-height: 33px;
+      padding: 0.3rem 0.65rem;
+      font-size: 0.78rem;
+      border-radius: 8px;
+    }
+
+    button.icon-btn {
+      padding: 0.45rem 0.65rem;
+    }
+
+    input:focus-visible, button:focus-visible, a:focus-visible {
+      outline: 2px solid var(--brand-2);
+      outline-offset: 2px;
+    }
+
+    /* Summary KPI Strip */
+    .summary-strip {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+      gap: 0.85rem;
+      margin-block-end: 1.15rem;
+    }
+
+    .stat-box {
+      background: var(--surface);
+      backdrop-filter: blur(12px);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 0.95rem 1.1rem;
+      box-shadow: var(--shadow-sm);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 0.75rem;
+    }
+
+    .stat-label {
+      font-size: 0.73rem;
+      font-weight: 700;
+      color: var(--muted);
+      text-transform: uppercase;
+      letter-spacing: 0.06em;
+    }
+
+    .stat-value {
+      font-size: 1.45rem;
+      font-weight: 800;
+      letter-spacing: -0.03em;
+      margin-block-start: 0.15rem;
+    }
+
+    .stat-sub {
+      font-size: 0.76rem;
+      color: var(--muted);
+      margin-top: 0.15rem;
+    }
+
+    .stat-icon {
+      width: 40px;
+      height: 40px;
+      border-radius: 11px;
+      display: grid;
+      place-items: center;
+      flex-shrink: 0;
+    }
+
+    .stat-icon.ok { background: var(--ok-soft); color: var(--ok); }
+    .stat-icon.brand { background: var(--brand-soft); color: var(--brand-2); }
+    .stat-icon.warn { background: var(--warn-soft); color: var(--warn); }
+
+    /* Control Deck */
     .panel {
       background: var(--surface);
+      backdrop-filter: blur(14px);
       border: 1px solid var(--border);
-      border-radius: 0.9rem;
-      padding: 1.15rem 1.25rem;
-      margin-block-end: 1.25rem;
+      border-radius: var(--radius);
+      padding: 1.1rem 1.25rem;
+      margin-block-end: 1.1rem;
+      box-shadow: var(--shadow-sm);
     }
 
     .control-grid {
       display: grid;
-      grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+      grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));
       gap: 1rem;
       align-items: end;
     }
@@ -588,17 +737,17 @@ HTML_PAGE = r"""<!DOCTYPE html>
     .field {
       display: flex;
       flex-direction: column;
-      gap: 0.3rem;
+      gap: 0.32rem;
     }
 
     .field label {
-      font-size: 0.85rem;
+      font-size: 0.8rem;
       font-weight: 600;
-      color: var(--text);
+      color: var(--text-soft);
     }
 
     .hint {
-      font-size: 0.78rem;
+      font-size: 0.75rem;
       color: var(--muted);
     }
 
@@ -612,58 +761,22 @@ HTML_PAGE = r"""<!DOCTYPE html>
     input[type="url"] {
       width: 100%;
       font: inherit;
-      font-size: max(0.95rem, 1em);
-      min-height: 44px;
-      padding: 0.5rem 0.75rem;
-      border-radius: 0.55rem;
+      font-size: 0.88rem;
+      min-height: 40px;
+      padding: 0.45rem 0.75rem;
+      border-radius: var(--radius-sm);
       border: 1px solid var(--border);
       background: var(--surface-alt);
       color: var(--text);
+      transition: border-color 0.15s ease, box-shadow 0.15s ease;
     }
 
-    input:focus-visible,
-    button:focus-visible,
-    a:focus-visible {
-      outline: 3px solid var(--brand);
-      outline-offset: 2px;
-    }
-
-    button {
-      font: inherit;
-      font-size: 0.9rem;
-      font-weight: 600;
-      min-height: 44px;
-      padding: 0.5rem 0.95rem;
-      border-radius: 0.55rem;
-      border: 1px solid var(--border);
-      background: var(--surface-alt);
-      color: var(--text);
-      cursor: pointer;
-      display: inline-flex;
-      align-items: center;
-      justify-content: center;
-      gap: 0.4rem;
-      white-space: nowrap;
-    }
-
-    button:hover:not(:disabled) { border-color: var(--brand); }
-    button:disabled { opacity: 0.55; cursor: progress; }
-
-    button.primary {
-      background: var(--brand);
-      color: var(--brand-contrast);
+    input[type="text"]:focus,
+    input[type="password"]:focus,
+    input[type="url"]:focus {
       border-color: var(--brand);
-    }
-
-    button.danger {
-      color: var(--err);
-      border-color: color-mix(in srgb, var(--err) 45%, var(--border));
-    }
-
-    button.compact {
-      min-height: 36px;
-      padding: 0.35rem 0.7rem;
-      font-size: 0.82rem;
+      box-shadow: 0 0 0 3px var(--brand-soft);
+      outline: none;
     }
 
     .actions-bar {
@@ -672,7 +785,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
       align-items: center;
       justify-content: space-between;
       gap: 0.75rem;
-      margin-block-start: 1rem;
+      margin-block-start: 0.95rem;
       padding-block-start: 0.9rem;
       border-top: 1px solid var(--border);
     }
@@ -681,78 +794,141 @@ HTML_PAGE = r"""<!DOCTYPE html>
       display: flex;
       flex-wrap: wrap;
       align-items: center;
-      gap: 0.55rem;
+      gap: 0.5rem;
     }
 
     .checkbox-inline {
       display: inline-flex;
       align-items: center;
       gap: 0.45rem;
-      font-size: 0.88rem;
+      font-size: 0.82rem;
+      color: var(--text-soft);
+      padding: 0.35rem 0.7rem;
+      border-radius: 999px;
+      background: var(--surface-alt);
+      border: 1px solid var(--border);
       cursor: pointer;
       user-select: none;
     }
 
     .checkbox-inline input[type="checkbox"] {
-      width: 1.1rem;
-      height: 1.1rem;
+      width: 0.95rem;
+      height: 0.95rem;
+      accent-color: var(--brand);
       margin: 0;
     }
 
-    .banner {
-      padding: 0.7rem 0.95rem;
-      border-radius: 0.65rem;
+    /* Toolbar: Filters + Status Banner */
+    .fleet-toolbar {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 0.75rem;
+      margin-block-end: 1rem;
+    }
+
+    .filter-pills {
+      display: inline-flex;
+      flex-wrap: wrap;
+      gap: 0.35rem;
+      padding: 0.25rem;
+      background: var(--surface);
       border: 1px solid var(--border);
-      background: var(--surface-alt);
-      font-size: 0.9rem;
-      margin-block-end: 1.1rem;
+      border-radius: 12px;
+    }
+
+    .filter-pill {
+      min-height: 30px;
+      padding: 0.25rem 0.75rem;
+      font-size: 0.78rem;
+      font-weight: 600;
+      border-radius: 8px;
+      border: 1px solid transparent;
+      background: transparent;
+      color: var(--muted);
+    }
+
+    .filter-pill:hover { transform: none; color: var(--text); background: var(--surface-alt); }
+    .filter-pill.active {
+      background: var(--brand);
+      color: #fff;
+      box-shadow: 0 2px 8px rgba(99, 102, 241, 0.3);
+    }
+
+    .banner {
+      flex: 1 1 320px;
+      padding: 0.52rem 0.85rem;
+      border-radius: 12px;
+      border: 1px solid var(--border);
+      background: var(--surface);
+      font-size: 0.83rem;
       display: flex;
       align-items: center;
       justify-content: space-between;
       gap: 0.75rem;
     }
 
-    .summary-strip {
-      display: grid;
-      grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
-      gap: 0.75rem;
-      margin-block-end: 1.25rem;
+    .banner-left {
+      display: inline-flex;
+      align-items: center;
+      gap: 0.5rem;
+      min-width: 0;
     }
 
-    .stat-box {
-      background: var(--surface);
-      border: 1px solid var(--border);
-      border-radius: 0.75rem;
-      padding: 0.8rem 1rem;
+    .spinner {
+      width: 14px;
+      height: 14px;
+      border: 2px solid var(--border-strong);
+      border-top-color: var(--brand-2);
+      border-radius: 50%;
+      animation: spin 0.75s linear infinite;
+      flex-shrink: 0;
+      display: none;
     }
 
-    .stat-label {
-      font-size: 0.78rem;
-      color: var(--muted);
-      text-transform: uppercase;
-      letter-spacing: 0.04em;
-    }
+    .banner.loading .spinner { display: inline-block; }
 
-    .stat-value {
-      font-size: 1.35rem;
-      font-weight: 700;
-      margin-block-start: 0.15rem;
-    }
+    @keyframes spin { to { transform: rotate(360deg); } }
 
+    /* Cards Grid */
     .cards-grid {
       display: grid;
-      grid-template-columns: repeat(auto-fit, minmax(340px, 1fr));
+      grid-template-columns: repeat(auto-fill, minmax(365px, 1fr));
       gap: 1rem;
     }
 
     .card {
+      position: relative;
       background: var(--surface);
+      backdrop-filter: blur(12px);
       border: 1px solid var(--border);
-      border-radius: 0.9rem;
-      padding: 1.05rem 1.1rem;
+      border-radius: var(--radius);
+      padding: 1.05rem 1.1rem 1rem;
       display: flex;
       flex-direction: column;
       gap: 0.85rem;
+      box-shadow: var(--shadow-sm);
+      overflow: hidden;
+      transition: transform 0.16s ease, border-color 0.18s ease, box-shadow 0.18s ease;
+    }
+
+    .card::before {
+      content: "";
+      position: absolute;
+      inset: 0 0 auto 0;
+      height: 3px;
+      background: var(--border);
+    }
+
+    .card.state-ok::before { background: linear-gradient(90deg, var(--ok), var(--brand-2)); }
+    .card.state-warn::before { background: linear-gradient(90deg, var(--warn), #f97316); }
+    .card.state-err::before { background: linear-gradient(90deg, var(--err), #f43f5e); }
+
+    .card:hover {
+      transform: translateY(-2px);
+      border-color: var(--border-strong);
+      box-shadow: var(--shadow);
     }
 
     .card-head {
@@ -762,166 +938,373 @@ HTML_PAGE = r"""<!DOCTYPE html>
       gap: 0.6rem;
     }
 
+    .card-title-wrap { min-width: 0; }
+
     .card-title {
       margin: 0;
-      font-size: 1.1rem;
+      font-size: 1.04rem;
+      font-weight: 700;
+      letter-spacing: -0.015em;
+      display: flex;
+      align-items: center;
+      gap: 0.45rem;
     }
 
     .card-sub {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 0.35rem;
+      margin-block-start: 0.28rem;
       font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-      font-size: 0.8rem;
+      font-size: 0.75rem;
       color: var(--muted);
-      margin-block-start: 0.15rem;
     }
+
+    .ip-chip {
+      display: inline-flex;
+      align-items: center;
+      gap: 0.25rem;
+      padding: 0.1rem 0.45rem;
+      border-radius: 6px;
+      background: var(--surface-alt);
+      border: 1px solid var(--border);
+      color: var(--text-soft);
+      cursor: pointer;
+      transition: border-color 0.15s ease, color 0.15s ease;
+    }
+
+    .ip-chip:hover { border-color: var(--brand-2); color: var(--brand-2); }
 
     .badge {
       display: inline-flex;
       align-items: center;
-      gap: 0.35rem;
-      padding: 0.25rem 0.6rem;
+      gap: 0.38rem;
+      padding: 0.24rem 0.62rem;
       border-radius: 999px;
-      font-size: 0.78rem;
+      font-size: 0.73rem;
       font-weight: 700;
-      border: 1px solid var(--border);
+      border: 1px solid transparent;
       white-space: nowrap;
+      flex-shrink: 0;
     }
 
-    .badge.ok { color: var(--ok); border-color: color-mix(in srgb, var(--ok) 45%, var(--border)); }
-    .badge.warn { color: var(--warn); border-color: color-mix(in srgb, var(--warn) 45%, var(--border)); }
-    .badge.err { color: var(--err); border-color: color-mix(in srgb, var(--err) 45%, var(--border)); }
+    .badge-dot {
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      background: currentColor;
+    }
+
+    .badge.ok {
+      color: var(--ok);
+      background: var(--ok-soft);
+      border-color: color-mix(in srgb, var(--ok) 35%, transparent);
+    }
+
+    .badge.ok .badge-dot {
+      box-shadow: 0 0 0 0 color-mix(in srgb, var(--ok) 70%, transparent);
+      animation: pulse-ok 2s infinite;
+    }
+
+    @keyframes pulse-ok {
+      0% { box-shadow: 0 0 0 0 rgba(52, 211, 153, 0.55); }
+      70% { box-shadow: 0 0 0 6px rgba(52, 211, 153, 0); }
+      100% { box-shadow: 0 0 0 0 rgba(52, 211, 153, 0); }
+    }
+
+    .badge.warn {
+      color: var(--warn);
+      background: var(--warn-soft);
+      border-color: color-mix(in srgb, var(--warn) 35%, transparent);
+    }
+
+    .badge.err {
+      color: var(--err);
+      background: var(--err-soft);
+      border-color: color-mix(in srgb, var(--err) 35%, transparent);
+    }
 
     .meta-grid {
       display: grid;
       grid-template-columns: 1fr 1fr;
-      gap: 0.5rem 0.75rem;
-      font-size: 0.84rem;
+      gap: 0.55rem;
     }
 
-    .meta-key { color: var(--muted); font-size: 0.76rem; }
+    .meta-tile {
+      background: var(--surface-alt);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 0.5rem 0.65rem;
+      min-width: 0;
+    }
+
+    .meta-key {
+      color: var(--muted);
+      font-size: 0.7rem;
+      font-weight: 600;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+    }
+
     .meta-val {
       font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-      font-size: 0.8rem;
-      word-break: break-all;
+      font-size: 0.77rem;
+      color: var(--text);
+      margin-top: 0.15rem;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
     }
 
+    /* Sleek Custom Resource Bars */
     .meter-group {
       display: flex;
       flex-direction: column;
-      gap: 0.5rem;
+      gap: 0.55rem;
     }
 
     .meter-row {
       display: flex;
       flex-direction: column;
-      gap: 0.2rem;
+      gap: 0.25rem;
     }
 
     .meter-label {
       display: flex;
       justify-content: space-between;
-      font-size: 0.8rem;
+      align-items: center;
+      font-size: 0.76rem;
       color: var(--muted);
     }
 
-    progress {
+    .meter-label strong { color: var(--text-soft); font-weight: 600; }
+
+    .bar-track {
       width: 100%;
-      height: 0.55rem;
+      height: 7px;
       border-radius: 999px;
+      background: var(--surface-alt);
+      overflow: hidden;
+      border: 1px solid var(--border);
     }
 
-    @supports not (accent-color: auto) {
-      progress {
-        -webkit-appearance: none;
-        appearance: none;
-        border: none;
-        background: var(--surface-alt);
-      }
-      progress::-webkit-progress-bar {
-        background: var(--surface-alt);
-        border-radius: 999px;
-      }
-      progress::-webkit-progress-value {
-        background: var(--brand);
-        border-radius: 999px;
-      }
+    .bar-fill {
+      height: 100%;
+      border-radius: 999px;
+      background: linear-gradient(90deg, var(--brand), var(--brand-2));
+      transition: width 0.35s ease;
+    }
+
+    .bar-fill.ok { background: linear-gradient(90deg, #10b981, #34d399); }
+    .bar-fill.warn { background: linear-gradient(90deg, #f59e0b, #fbbf24); }
+    .bar-fill.err { background: linear-gradient(90deg, #f43f5e, #fb7185); }
+
+    .cpu-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-size: 0.76rem;
+      color: var(--muted);
+      padding-top: 0.1rem;
     }
 
     .containers-box {
       background: var(--surface-alt);
-      border-radius: 0.55rem;
+      border: 1px solid var(--border);
+      border-radius: 10px;
       padding: 0.55rem 0.7rem;
-      font-size: 0.8rem;
+      font-size: 0.78rem;
     }
 
-    .containers-box strong { display: block; margin-block-end: 0.25rem; font-size: 0.76rem; color: var(--muted); }
+    .containers-box.err-box {
+      background: var(--err-soft);
+      border-color: color-mix(in srgb, var(--err) 30%, transparent);
+    }
+
+    .containers-box strong {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      margin-block-end: 0.28rem;
+      font-size: 0.72rem;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+      color: var(--muted);
+    }
+
+    .containers-box.err-box strong { color: var(--err); }
 
     .container-item {
       font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-      font-size: 0.76rem;
-      padding-block: 0.15rem;
+      font-size: 0.74rem;
+      color: var(--text-soft);
+      padding-block: 0.12rem;
+      word-break: break-word;
     }
 
-    .log-preview {
-      background: #0b1020;
-      color: #dbe7ff;
-      color-scheme: dark;
-      border-radius: 0.55rem;
-      padding: 0.6rem 0.7rem;
+    /* Terminal Preview */
+    .log-box {
+      border-radius: 10px;
+      overflow: hidden;
+      border: 1px solid var(--border);
+      background: var(--term-bg);
+    }
+
+    .log-box-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 0.3rem 0.65rem;
+      background: rgba(255, 255, 255, 0.04);
+      border-bottom: 1px solid rgba(255, 255, 255, 0.07);
       font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-      font-size: 0.74rem;
-      line-height: 1.35;
-      max-height: 110px;
+      font-size: 0.7rem;
+      color: #94a3b8;
+    }
+
+    .log-expand-btn {
+      min-height: 22px;
+      padding: 0.1rem 0.45rem;
+      font-size: 0.68rem;
+      background: rgba(255, 255, 255, 0.06);
+      color: #cbd5e1;
+      border: 1px solid rgba(255, 255, 255, 0.10);
+      border-radius: 6px;
+    }
+
+    .log-expand-btn:hover { background: rgba(255, 255, 255, 0.14); transform: none; }
+
+    .log-preview {
+      color: var(--term-text);
+      padding: 0.55rem 0.7rem;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 0.72rem;
+      line-height: 1.4;
+      height: 86px;
       overflow: auto;
       white-space: pre-wrap;
       word-break: break-word;
       margin: 0;
     }
 
+    /* Organized 2-row Card Actions (no awkward orphan button) */
     .card-actions {
       display: flex;
-      flex-wrap: wrap;
-      gap: 0.45rem;
+      flex-direction: column;
+      gap: 0.4rem;
       margin-block-start: auto;
-      padding-block-start: 0.5rem;
+      padding-block-start: 0.65rem;
       border-top: 1px solid var(--border);
     }
 
+    .action-row {
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 0.4rem;
+    }
+
+    .action-row button {
+      width: 100%;
+    }
+
+    /* Dialogs */
     dialog {
       max-width: min(760px, 94vw);
       width: 100%;
-      border-radius: 0.9rem;
-      border: 1px solid var(--border);
-      background: var(--surface);
+      border-radius: var(--radius);
+      border: 1px solid var(--border-strong);
+      background: var(--surface-solid);
       color: var(--text);
       padding: 1.25rem;
+      box-shadow: var(--shadow);
     }
 
     dialog::backdrop {
-      background: rgba(0, 0, 0, 0.58);
+      background: rgba(2, 6, 23, 0.68);
+      backdrop-filter: blur(4px);
     }
 
     .dialog-head {
       display: flex;
       justify-content: space-between;
       align-items: center;
-      margin-block-end: 0.9rem;
+      gap: 0.75rem;
+      margin-block-end: 0.95rem;
+      padding-bottom: 0.7rem;
+      border-bottom: 1px solid var(--border);
     }
 
-    .dialog-head h2 { margin: 0; font-size: 1.15rem; }
+    .dialog-head h2 { margin: 0; font-size: 1.08rem; }
 
     .dialog-log {
-      background: #0b1020;
-      color: #e5edff;
-      color-scheme: dark;
-      padding: 0.85rem;
-      border-radius: 0.6rem;
+      background: var(--term-bg);
+      color: var(--term-text);
+      padding: 0.9rem;
+      border-radius: 10px;
+      border: 1px solid var(--border);
       font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-      font-size: 0.8rem;
-      max-height: 60vh;
+      font-size: 0.79rem;
+      line-height: 1.45;
+      max-height: 62vh;
       overflow: auto;
       white-space: pre-wrap;
       word-break: break-word;
       margin: 0;
+    }
+
+    .bulk-ip-list {
+      display: flex;
+      flex-direction: column;
+      gap: 0.65rem;
+      margin-block-end: 1rem;
+    }
+
+    .bulk-ip-row {
+      display: grid;
+      grid-template-columns: 165px 1fr;
+      gap: 0.65rem;
+      align-items: center;
+    }
+
+    .bulk-ip-row label {
+      font-size: 0.84rem;
+      font-weight: 600;
+      color: var(--text-soft);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .toast {
+      position: fixed;
+      right: 1.25rem;
+      bottom: 1.25rem;
+      background: var(--surface-solid);
+      color: var(--text);
+      border: 1px solid var(--border-strong);
+      border-radius: 10px;
+      padding: 0.6rem 0.95rem;
+      font-size: 0.82rem;
+      font-weight: 600;
+      box-shadow: var(--shadow);
+      opacity: 0;
+      transform: translateY(10px);
+      pointer-events: none;
+      transition: opacity 0.2s ease, transform 0.2s ease;
+      z-index: 50;
+    }
+
+    .toast.show { opacity: 1; transform: translateY(0); }
+
+    .empty-state {
+      grid-column: 1 / -1;
+      text-align: center;
+      padding: 2.5rem 1rem;
+      color: var(--muted);
+      background: var(--surface);
+      border: 1px dashed var(--border-strong);
+      border-radius: var(--radius);
     }
 
     .visually-hidden {
@@ -935,20 +1318,94 @@ HTML_PAGE = r"""<!DOCTYPE html>
       border: 0;
       white-space: nowrap;
     }
+
+    @media (max-width: 640px) {
+      .cards-grid { grid-template-columns: 1fr; }
+      .bulk-ip-row { grid-template-columns: 1fr; gap: 0.25rem; }
+    }
   </style>
 </head>
 <body>
   <div class="container">
     <header>
-      <div class="title-wrap">
-        <h1>ComputeTorrent · AWS Fleet Portal</h1>
-        <p>Control &amp; monitor all your AWS virtual provider devices in one tab — zero RDP lag.</p>
+      <div class="brand-block">
+        <div class="brand-logo" aria-hidden="true">
+          <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round">
+            <rect x="2" y="3" width="20" height="6" rx="2"/>
+            <rect x="2" y="15" width="20" height="6" rx="2"/>
+            <line x1="6" y1="6" x2="6.01" y2="6"/>
+            <line x1="6" y1="18" x2="6.01" y2="18"/>
+            <line x1="12" y1="9" x2="12" y2="15"/>
+          </svg>
+        </div>
+        <div class="title-wrap">
+          <h1>
+            ComputeTorrent Fleet Portal
+            <span class="env-chip">AWS Testbed</span>
+          </h1>
+          <p>Monitor, deploy, and control all AWS EC2 provider nodes over parallel SSH.</p>
+        </div>
       </div>
+
       <div class="header-links">
-        <a class="pill-link" href="http://3.107.53.87:3000" target="_blank" rel="noopener">Open Live Portal ↗</a>
-        <button type="button" id="add-device-btn">+ Add / Edit Device</button>
+        <a class="pill-link" href="http://3.107.53.87:3000" target="_blank" rel="noopener">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/><polyline points="15 3 21 3 21 9"/><line x1="10" y1="14" x2="21" y2="3"/></svg>
+          Live Portal
+        </a>
+        <button type="button" class="soft-brand" id="bulk-ip-btn">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 20h9"/><path d="M16.5 3.5a2.121 2.121 0 1 1 3 3L7 19l-4 1 1-4Z"/></svg>
+          Bulk Edit IPs
+        </button>
+        <button type="button" id="add-device-btn">+ Add Device</button>
+        <button type="button" class="icon-btn" id="theme-toggle-btn" title="Switch light/dark theme" aria-label="Switch theme">☀️</button>
       </div>
     </header>
+
+    <section class="summary-strip" aria-label="Fleet Totals">
+      <div class="stat-box">
+        <div>
+          <div class="stat-label">Online &amp; Running</div>
+          <div class="stat-value" id="stat-running">—</div>
+          <div class="stat-sub" id="stat-reachable-sub">Polling nodes…</div>
+        </div>
+        <div class="stat-icon ok" aria-hidden="true">
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/></svg>
+        </div>
+      </div>
+
+      <div class="stat-box">
+        <div>
+          <div class="stat-label">Enrolled Nodes</div>
+          <div class="stat-value" id="stat-enrolled">—</div>
+          <div class="stat-sub" id="stat-petals-sub">Petals runtime check</div>
+        </div>
+        <div class="stat-icon brand" aria-hidden="true">
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
+        </div>
+      </div>
+
+      <div class="stat-box">
+        <div>
+          <div class="stat-label">Combined RAM</div>
+          <div class="stat-value" id="stat-ram">—</div>
+          <div class="stat-sub" id="stat-ram-sub">Across reachable nodes</div>
+        </div>
+        <div class="stat-icon brand" aria-hidden="true">
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><rect x="4" y="4" width="16" height="16" rx="2"/><rect x="9" y="9" width="6" height="6"/><path d="M9 1v3M15 1v3M9 20v3M15 20v3M20 9h3M20 14h3M1 9h3M1 14h3"/></svg>
+        </div>
+      </div>
+
+      <div class="stat-box">
+        <div>
+          <div class="stat-label">Active Docker Jobs</div>
+          <div class="stat-value" id="stat-containers">—</div>
+          <div class="stat-sub" id="stat-cpu-sub">Total cluster vCPUs</div>
+        </div>
+        <div class="stat-icon warn" aria-hidden="true">
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><polygon points="12 2 2 7 12 12 22 7 12 2"/><polyline points="2 17 12 22 22 17"/><polyline points="2 12 12 17 22 12"/></svg>
+        </div>
+      </div>
+    </section>
 
     <section class="panel" aria-labelledby="fleet-controls-heading">
       <h2 id="fleet-controls-heading" class="visually-hidden">Fleet Connection Controls</h2>
@@ -966,11 +1423,11 @@ HTML_PAGE = r"""<!DOCTYPE html>
               spellcheck="false"
               required
             >
-            <span class="hint">Pre-filled with your live AWS coordinator.</span>
+            <span class="hint">Pre-filled with your live AWS coordinator endpoint.</span>
           </div>
 
           <div class="field">
-            <label for="enrollment-code">Enrollment Code (for unenrolled devices)</label>
+            <label for="enrollment-code">Enrollment Code (optional for already-enrolled devices)</label>
             <div class="input-row">
               <input
                 type="password"
@@ -980,52 +1437,59 @@ HTML_PAGE = r"""<!DOCTYPE html>
                 autocorrect="off"
                 autocapitalize="none"
                 spellcheck="false"
-                placeholder="Paste your enrollment code here"
+                placeholder="Paste enrollment code only for new / reset devices"
                 aria-describedby="enroll-hint"
               >
               <button type="button" id="toggle-code-btn" aria-pressed="false" aria-label="Show enrollment code">Show</button>
             </div>
-            <span id="enroll-hint" class="hint">Memory-only (never saved to disk). Needed once for Device 2 &amp; Device 3.</span>
+            <span id="enroll-hint" class="hint">Memory-only (never saved to disk). Already-enrolled nodes reconnect automatically.</span>
           </div>
         </div>
 
         <div class="actions-bar">
           <div class="actions-group">
-            <button type="submit" class="primary" id="connect-all-btn">Connect / Enroll All Devices</button>
-            <button type="button" id="refresh-all-btn">Refresh Status</button>
-            <button type="button" class="danger" id="stop-all-btn">Stop All Providers</button>
+            <button type="submit" class="primary" id="connect-all-btn">
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4"><polygon points="5 3 19 12 5 21 5 3"/></svg>
+              Connect / Enroll All
+            </button>
+            <button type="button" id="refresh-all-btn">
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg>
+              Refresh
+            </button>
+            <button type="button" id="update-all-btn" class="soft-brand">
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
+              Git Pull All
+            </button>
+            <button type="button" class="danger" id="stop-all-btn">
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><rect x="6" y="6" width="12" height="12" rx="2"/></svg>
+              Stop All
+            </button>
           </div>
+
           <label class="checkbox-inline" for="auto-refresh-chk">
             <input type="checkbox" id="auto-refresh-chk" checked>
-            <span>Auto-refresh every 10s</span>
+            <span>Auto-refresh (10s)</span>
           </label>
         </div>
       </form>
     </section>
 
-    <div id="status-banner" class="banner" role="status" aria-live="polite">
-      <span id="banner-text">Loading AWS devices…</span>
-      <span id="last-updated" class="hint"></span>
-    </div>
+    <div class="fleet-toolbar">
+      <div class="filter-pills" role="tablist" aria-label="Filter devices">
+        <button type="button" class="filter-pill active" data-filter="all">All (<span id="cnt-all">0</span>)</button>
+        <button type="button" class="filter-pill" data-filter="running">Running (<span id="cnt-running">0</span>)</button>
+        <button type="button" class="filter-pill" data-filter="stopped">Stopped (<span id="cnt-stopped">0</span>)</button>
+        <button type="button" class="filter-pill" data-filter="unreachable">Unreachable (<span id="cnt-err">0</span>)</button>
+      </div>
 
-    <section class="summary-strip" aria-label="Fleet Totals">
-      <div class="stat-box">
-        <div class="stat-label">Online &amp; Running</div>
-        <div class="stat-value" id="stat-running">—</div>
+      <div id="status-banner" class="banner" role="status" aria-live="polite">
+        <span class="banner-left">
+          <span class="spinner" aria-hidden="true"></span>
+          <span id="banner-text">Loading AWS devices…</span>
+        </span>
+        <span id="last-updated" class="hint"></span>
       </div>
-      <div class="stat-box">
-        <div class="stat-label">Enrolled Devices</div>
-        <div class="stat-value" id="stat-enrolled">—</div>
-      </div>
-      <div class="stat-box">
-        <div class="stat-label">Combined RAM</div>
-        <div class="stat-value" id="stat-ram">—</div>
-      </div>
-      <div class="stat-box">
-        <div class="stat-label">Active Docker Jobs</div>
-        <div class="stat-value" id="stat-containers">—</div>
-      </div>
-    </section>
+    </div>
 
     <main id="cards-grid" class="cards-grid" aria-label="AWS Provider Devices"></main>
   </div>
@@ -1034,7 +1498,10 @@ HTML_PAGE = r"""<!DOCTYPE html>
   <dialog id="logs-dialog" aria-labelledby="logs-dialog-title">
     <div class="dialog-head">
       <h2 id="logs-dialog-title">Device Logs</h2>
-      <button type="button" class="compact" id="close-logs-btn">Close</button>
+      <div class="actions-group">
+        <button type="button" class="compact" id="copy-logs-btn">Copy</button>
+        <button type="button" class="compact" id="close-logs-btn">Close</button>
+      </div>
     </div>
     <pre id="logs-dialog-content" class="dialog-log"></pre>
   </dialog>
@@ -1049,11 +1516,11 @@ HTML_PAGE = r"""<!DOCTYPE html>
       <input type="hidden" id="edit-device-id" name="id" value="">
       <div class="field" style="margin-block-end: 0.85rem;">
         <label for="dev-name">Device Name</label>
-        <input type="text" id="dev-name" name="name" placeholder="e.g. AWS Device 4" required>
+        <input type="text" id="dev-name" name="name" placeholder="e.g. Testbed_Device_6" required>
       </div>
       <div class="field" style="margin-block-end: 0.85rem;">
         <label for="dev-ip">Public IPv4 Address</label>
-        <input type="text" id="dev-ip" name="ip" placeholder="e.g. 203.0.113.11" autocorrect="off" autocapitalize="none" spellcheck="false" required>
+        <input type="text" id="dev-ip" name="ip" placeholder="e.g. 3.27.229.137" autocorrect="off" autocapitalize="none" spellcheck="false" required>
         <span class="hint">Update this whenever AWS assigns a new Public IP after Stop/Start.</span>
       </div>
       <div class="field" style="margin-block-end: 1rem;">
@@ -1067,10 +1534,29 @@ HTML_PAGE = r"""<!DOCTYPE html>
     </form>
   </dialog>
 
+  <!-- Bulk Edit IPs Modal -->
+  <dialog id="bulk-ip-dialog" aria-labelledby="bulk-ip-title">
+    <div class="dialog-head">
+      <h2 id="bulk-ip-title">Bulk Update AWS Public IPs</h2>
+      <button type="button" class="compact" id="close-bulk-ip-btn">Close</button>
+    </div>
+    <p class="hint" style="margin: 0 0 0.85rem;">Paste new Public IPv4 addresses after restarting your EC2 instances, then save all at once.</p>
+    <form id="bulk-ip-form">
+      <div id="bulk-ip-list" class="bulk-ip-list"></div>
+      <div class="actions-group" style="justify-content: flex-end;">
+        <button type="button" id="cancel-bulk-ip-btn">Cancel</button>
+        <button type="submit" class="primary">Save All IPs &amp; Refresh</button>
+      </div>
+    </form>
+  </dialog>
+
+  <div id="toast" class="toast" role="status" aria-live="polite"></div>
+
   <script>
-    const state = { devices: [], busy: false, timer: null };
+    const state = { devices: [], busy: false, timer: null, filter: "all" };
 
     const grid = document.getElementById("cards-grid");
+    const statusBanner = document.getElementById("status-banner");
     const bannerText = document.getElementById("banner-text");
     const lastUpdated = document.getElementById("last-updated");
     const coordInput = document.getElementById("coordinator-url");
@@ -1079,8 +1565,10 @@ HTML_PAGE = r"""<!DOCTYPE html>
     const fleetForm = document.getElementById("fleet-form");
     const connectAllBtn = document.getElementById("connect-all-btn");
     const refreshAllBtn = document.getElementById("refresh-all-btn");
+    const updateAllBtn = document.getElementById("update-all-btn");
     const stopAllBtn = document.getElementById("stop-all-btn");
     const autoRefreshChk = document.getElementById("auto-refresh-chk");
+    const themeToggleBtn = document.getElementById("theme-toggle-btn");
 
     const logsDialog = document.getElementById("logs-dialog");
     const logsTitle = document.getElementById("logs-dialog-title");
@@ -1088,10 +1576,44 @@ HTML_PAGE = r"""<!DOCTYPE html>
     const deviceDialog = document.getElementById("device-dialog");
     const deviceForm = document.getElementById("device-form");
     const deleteDeviceBtn = document.getElementById("delete-device-btn");
+    const bulkIpDialog = document.getElementById("bulk-ip-dialog");
+    const bulkIpList = document.getElementById("bulk-ip-list");
+    const bulkIpForm = document.getElementById("bulk-ip-form");
+    const toastEl = document.getElementById("toast");
 
-    function setBanner(msg) {
-      bannerText.textContent = msg;
+    let toastTimer = null;
+    function showToast(msg) {
+      toastEl.textContent = msg;
+      toastEl.classList.add("show");
+      if (toastTimer) clearTimeout(toastTimer);
+      toastTimer = setTimeout(() => toastEl.classList.remove("show"), 2200);
     }
+
+    function setBanner(msg, loading = false) {
+      bannerText.textContent = msg;
+      statusBanner.classList.toggle("loading", loading);
+    }
+
+    function copyText(text, label = "Copied") {
+      if (!text) return;
+      navigator.clipboard?.writeText(text).then(() => showToast(`${label}: ${text}`)).catch(() => {});
+    }
+
+    // Theme handling
+    function applyTheme(theme) {
+      document.documentElement.setAttribute("data-theme", theme);
+      themeToggleBtn.textContent = theme === "dark" ? "☀️" : "🌙";
+      try { localStorage.setItem("ct_fleet_theme", theme); } catch (_) {}
+    }
+    try {
+      applyTheme(localStorage.getItem("ct_fleet_theme") || "dark");
+    } catch (_) {
+      applyTheme("dark");
+    }
+    themeToggleBtn.addEventListener("click", () => {
+      const cur = document.documentElement.getAttribute("data-theme") || "dark";
+      applyTheme(cur === "dark" ? "light" : "dark");
+    });
 
     async function apiPost(url, payload = {}) {
       const res = await fetch(url, {
@@ -1104,17 +1626,39 @@ HTML_PAGE = r"""<!DOCTYPE html>
       return data;
     }
 
+    function barTone(pct) {
+      const n = Number(pct) || 0;
+      if (n >= 85) return "err";
+      if (n >= 68) return "warn";
+      return "ok";
+    }
+
     function updateSummary(devices) {
       const total = devices.length;
-      const running = devices.filter(d => d.running).length;
+      const reachable = devices.filter(d => d.reachable).length;
+      const running = devices.filter(d => d.reachable && d.running).length;
+      const stopped = devices.filter(d => d.reachable && !d.running).length;
+      const unreachable = total - reachable;
       const enrolled = devices.filter(d => d.enrolled).length;
+      const petalsReady = devices.filter(d => d.petals_ready).length;
       const totalRam = devices.reduce((acc, d) => acc + (Number(d.ram_total_gb) || 0), 0);
+      const usedRam = devices.reduce((acc, d) => acc + (Number(d.ram_used_gb) || 0), 0);
+      const totalCpus = devices.reduce((acc, d) => acc + (Number(d.cpu_cores) || 0), 0);
       const totalContainers = devices.reduce((acc, d) => acc + ((d.containers && d.containers.length) || 0), 0);
 
       document.getElementById("stat-running").textContent = `${running} / ${total}`;
+      document.getElementById("stat-reachable-sub").textContent = `${reachable} reachable · ${stopped} standby`;
       document.getElementById("stat-enrolled").textContent = `${enrolled} / ${total}`;
+      document.getElementById("stat-petals-sub").textContent = `${petalsReady} / ${total} Petals image ready`;
       document.getElementById("stat-ram").textContent = `${totalRam.toFixed(1)} GB`;
+      document.getElementById("stat-ram-sub").textContent = totalRam > 0 ? `${usedRam.toFixed(1)} GB used · ${(totalRam - usedRam).toFixed(1)} GB free` : "No reachable nodes";
       document.getElementById("stat-containers").textContent = String(totalContainers);
+      document.getElementById("stat-cpu-sub").textContent = `${totalCpus} total vCPUs online`;
+
+      document.getElementById("cnt-all").textContent = String(total);
+      document.getElementById("cnt-running").textContent = String(running);
+      document.getElementById("cnt-stopped").textContent = String(stopped);
+      document.getElementById("cnt-err").textContent = String(unreachable);
     }
 
     function el(tag, props = {}, children = []) {
@@ -1122,6 +1666,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
       for (const [k, v] of Object.entries(props)) {
         if (k === "className") node.className = v;
         else if (k === "textContent") node.textContent = v;
+        else if (k === "title") node.title = v;
         else node.setAttribute(k, v);
       }
       for (const child of children) {
@@ -1131,102 +1676,165 @@ HTML_PAGE = r"""<!DOCTYPE html>
       return node;
     }
 
+    function matchesFilter(dev) {
+      if (state.filter === "running") return dev.reachable && dev.running;
+      if (state.filter === "stopped") return dev.reachable && !dev.running;
+      if (state.filter === "unreachable") return !dev.reachable;
+      return true;
+    }
+
     function renderCards(devices) {
       state.devices = devices;
       updateSummary(devices);
       grid.replaceChildren();
 
-      for (const dev of devices) {
+      const filtered = devices.filter(matchesFilter);
+      if (filtered.length === 0) {
+        grid.appendChild(el("div", { className: "empty-state", textContent: `No devices match filter "${state.filter}".` }));
+        return;
+      }
+
+      for (const dev of filtered) {
         let badgeClass = "err";
-        let badgeLabel = "● Unreachable";
+        let stateClass = "state-err";
+        let badgeLabel = "Unreachable";
         if (dev.reachable) {
           if (dev.running && dev.enrolled) {
             badgeClass = "ok";
-            badgeLabel = "● Connected & Running";
+            stateClass = "state-ok";
+            badgeLabel = "Connected & Running";
           } else if (dev.running && !dev.enrolled) {
             badgeClass = "warn";
-            badgeLabel = "● Running (Needs Enroll)";
+            stateClass = "state-warn";
+            badgeLabel = "Running · Needs Enroll";
           } else if (dev.enrolled) {
             badgeClass = "warn";
-            badgeLabel = "○ Stopped (Enrolled)";
+            stateClass = "state-warn";
+            badgeLabel = "Standby · Enrolled";
           } else {
             badgeClass = "warn";
-            badgeLabel = "○ Ready (Not Enrolled)";
+            stateClass = "state-warn";
+            badgeLabel = "Ready · Not Enrolled";
           }
         }
 
+        const ipChip = el("span", { className: "ip-chip", title: "Click to copy Public IP", textContent: dev.ip });
+        ipChip.addEventListener("click", () => copyText(dev.ip, "Copied IP"));
+
+        const subChildren = [ipChip];
+        if (dev.private_ip) subChildren.push(el("span", { textContent: `LAN ${dev.private_ip}` }));
+        if (dev.ssh_ms) subChildren.push(el("span", { textContent: `${dev.ssh_ms}ms` }));
+
         const head = el("div", { className: "card-head" }, [
-          el("div", {}, [
+          el("div", { className: "card-title-wrap" }, [
             el("h3", { className: "card-title", textContent: dev.name }),
-            el("div", {
-              className: "card-sub",
-              textContent: `${dev.ip}${dev.private_ip ? " · LAN " + dev.private_ip : ""}${dev.ssh_ms ? " · " + dev.ssh_ms + "ms" : ""}`,
-            }),
+            el("div", { className: "card-sub" }, subChildren),
           ]),
-          el("span", { className: `badge ${badgeClass}`, textContent: badgeLabel }),
+          el("span", { className: `badge ${badgeClass}` }, [
+            el("span", { className: "badge-dot" }),
+            document.createTextNode(badgeLabel),
+          ]),
         ]);
 
-        const card = el("article", { className: "card" }, [head]);
+        const card = el("article", { className: `card ${stateClass}` }, [head]);
 
         if (!dev.reachable) {
           card.appendChild(
-            el("div", { className: "containers-box" }, [
+            el("div", { className: "containers-box err-box" }, [
               el("strong", { textContent: "SSH Connection Error" }),
-              el("div", { className: "container-item", textContent: dev.error || "Instance unreachable (is it Stopped in AWS?)" }),
+              el("div", { className: "container-item", textContent: dev.error || "Instance unreachable (check if Stopped or IP changed in AWS)" }),
             ])
           );
         } else {
+          const nodeValEl = el("div", {
+            className: "meta-val",
+            title: dev.node_id ? `Click to copy: ${dev.node_id}` : "Not enrolled yet",
+            textContent: dev.node_id || "Not enrolled yet",
+          });
+          if (dev.node_id) {
+            nodeValEl.style.cursor = "pointer";
+            nodeValEl.addEventListener("click", () => copyText(dev.node_id, "Node ID"));
+          }
+
           const meta = el("div", { className: "meta-grid" }, [
-            el("div", {}, [
-              el("div", { className: "meta-key", textContent: "Node ID" }),
-              el("div", { className: "meta-val", textContent: dev.node_id || "Not enrolled yet" }),
+            el("div", { className: "meta-tile" }, [
+              el("div", { className: "meta-key", textContent: "Node Identity" }),
+              nodeValEl,
             ]),
-            el("div", {}, [
-              el("div", { className: "meta-key", textContent: "Git / Petals Image" }),
-              el("div", { className: "meta-val", textContent: `${dev.git_commit || "?"} · ${dev.petals_ready ? "Image Ready" : "Not Built"}` }),
+            el("div", { className: "meta-tile" }, [
+              el("div", { className: "meta-key", textContent: "Commit · Runtime" }),
+              el("div", {
+                className: "meta-val",
+                title: `${dev.git_commit || "?"} · ${dev.petals_ready ? "Petals Image Ready" : "Not Built"}`,
+                textContent: `${dev.git_commit || "?"} · ${dev.petals_ready ? "Petals Ready" : "Not Built"}`,
+              }),
             ]),
           ]);
           card.appendChild(meta);
 
+          const ramPct = Math.min(100, Math.max(0, Number(dev.ram_pct) || 0));
+          const diskPct = Math.min(100, Math.max(0, Number(dev.disk_pct) || 0));
+          const ramFill = el("div", { className: `bar-fill ${barTone(ramPct)}` });
+          ramFill.style.width = `${ramPct}%`;
+          const diskFill = el("div", { className: `bar-fill ${barTone(diskPct)}` });
+          diskFill.style.width = `${diskPct}%`;
+
           const meters = el("div", { className: "meter-group" }, [
             el("div", { className: "meter-row" }, [
               el("div", { className: "meter-label" }, [
-                el("span", { textContent: `RAM (${dev.ram_used_gb} / ${dev.ram_total_gb} GB)` }),
-                el("span", { textContent: `${dev.ram_pct}%` }),
+                el("span", {}, [el("strong", { textContent: "RAM" }), document.createTextNode(` ${dev.ram_used_gb} / ${dev.ram_total_gb} GB`)]),
+                el("strong", { textContent: `${ramPct}%` }),
               ]),
-              el("progress", { max: "100", value: String(dev.ram_pct || 0) }),
+              el("div", { className: "bar-track" }, [ramFill]),
             ]),
             el("div", { className: "meter-row" }, [
               el("div", { className: "meter-label" }, [
-                el("span", { textContent: `Disk (${dev.disk_free_gb} GB free of ${dev.disk_total_gb} GB)` }),
-                el("span", { textContent: `${dev.disk_pct}%` }),
+                el("span", {}, [el("strong", { textContent: "Disk" }), document.createTextNode(` ${dev.disk_free_gb} GB free / ${dev.disk_total_gb} GB`)]),
+                el("strong", { textContent: `${diskPct}%` }),
               ]),
-              el("progress", { max: "100", value: String(dev.disk_pct || 0) }),
+              el("div", { className: "bar-track" }, [diskFill]),
             ]),
-            el("div", { className: "meter-label" }, [
+            el("div", { className: "cpu-row" }, [
               el("span", { textContent: `CPU: ${dev.cpu_cores} vCPU` }),
-              el("span", { textContent: `Load (1m): ${dev.load_1m}` }),
+              el("span", { textContent: `1m Load: ${dev.load_1m}` }),
             ]),
           ]);
           card.appendChild(meters);
 
+          const cCount = (dev.containers || []).length;
           const cBox = el("div", { className: "containers-box" }, [
-            el("strong", { textContent: `Running Docker Containers (${(dev.containers || []).length})` }),
+            el("strong", {}, [
+              document.createTextNode("Docker Containers"),
+              el("span", { textContent: String(cCount) }),
+            ]),
           ]);
-          if (dev.containers && dev.containers.length > 0) {
+          if (cCount > 0) {
             for (const c of dev.containers) {
-              cBox.appendChild(el("div", { className: "container-item", textContent: `${c.name} (${c.image}) — ${c.status}` }));
+              cBox.appendChild(el("div", { className: "container-item", textContent: `▸ ${c.name} (${c.image}) — ${c.status}` }));
             }
           } else {
-            cBox.appendChild(el("div", { className: "container-item", textContent: "Idle — waiting for inference jobs" }));
+            cBox.appendChild(el("div", { className: "container-item", textContent: "Idle — ready for Petals inference layers" }));
           }
           card.appendChild(cBox);
 
+          const expandBtn = el("button", { type: "button", className: "log-expand-btn", textContent: "Expand ⤢" });
+          expandBtn.addEventListener("click", () => {
+            logsTitle.textContent = `${dev.name} (${dev.ip}) · /tmp/provider.log`;
+            logsContent.textContent = dev.log_tail || "(Log is empty)";
+            logsDialog.showModal();
+          });
+
           card.appendChild(
-            el("pre", {
-              className: "log-preview",
-              textContent: dev.log_tail || "(No provider log output yet)",
-            })
+            el("div", { className: "log-box" }, [
+              el("div", { className: "log-box-head" }, [
+                el("span", { textContent: "/tmp/provider.log" }),
+                expandBtn,
+              ]),
+              el("pre", {
+                className: "log-preview",
+                textContent: dev.log_tail || "(No provider log output yet)",
+              }),
+            ])
           );
         }
 
@@ -1260,29 +1868,43 @@ HTML_PAGE = r"""<!DOCTYPE html>
           }
         });
 
-        card.appendChild(el("div", { className: "card-actions" }, [startBtn, stopBtn, logsBtn, editBtn, updateBtn, resetBtn]));
+        card.appendChild(
+          el("div", { className: "card-actions" }, [
+            el("div", { className: "action-row" }, [startBtn, stopBtn, logsBtn]),
+            el("div", { className: "action-row" }, [editBtn, updateBtn, resetBtn]),
+          ])
+        );
         grid.appendChild(card);
       }
     }
 
+    document.querySelectorAll(".filter-pill").forEach(btn => {
+      btn.addEventListener("click", () => {
+        document.querySelectorAll(".filter-pill").forEach(b => b.classList.remove("active"));
+        btn.classList.add("active");
+        state.filter = btn.dataset.filter || "all";
+        renderCards(state.devices);
+      });
+    });
+
     async function refreshAll(silent = false) {
       if (state.busy) return;
-      if (!silent) setBanner("Polling all AWS devices over SSH…");
+      if (!silent) setBanner("Polling all AWS devices over SSH…", true);
       try {
         const res = await fetch("/api/status");
         const data = await res.json();
         renderCards(data.devices || []);
         lastUpdated.textContent = `Updated ${new Date().toLocaleTimeString()}`;
-        if (!silent) setBanner("All devices refreshed.");
+        if (!silent) setBanner("All devices synced.", false);
       } catch (err) {
-        setBanner(`Refresh failed: ${err.message}`);
+        setBanner(`Refresh failed: ${err.message}`, false);
       }
     }
 
     async function runDeviceAction(dev, action) {
       if (state.busy) return;
       state.busy = true;
-      setBanner(`Running "${action}" on ${dev.name} (${dev.ip})…`);
+      setBanner(`Running "${action}" on ${dev.name} (${dev.ip})…`, true);
       try {
         const payload = {
           id: dev.id,
@@ -1293,12 +1915,13 @@ HTML_PAGE = r"""<!DOCTYPE html>
         const updated = state.devices.map(d => (d.id === dev.id ? res.device : d));
         renderCards(updated);
         if (res.device.action_error) {
-          setBanner(`${dev.name}: ${res.device.action_error}`);
+          setBanner(`${dev.name}: ${res.device.action_error}`, false);
         } else {
-          setBanner(`${dev.name}: "${action}" completed.`);
+          setBanner(`${dev.name}: "${action}" completed.`, false);
+          showToast(`${dev.name}: ${action} done`);
         }
       } catch (err) {
-        setBanner(`Action failed on ${dev.name}: ${err.message}`);
+        setBanner(`Action failed on ${dev.name}: ${err.message}`, false);
       } finally {
         state.busy = false;
       }
@@ -1309,7 +1932,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
       if (state.busy) return;
       state.busy = true;
       connectAllBtn.disabled = true;
-      setBanner("Connecting & enrolling all AWS devices in parallel (takes ~10s)…");
+      setBanner("Connecting & enrolling all AWS devices in parallel (~10s)…", true);
       try {
         const res = await apiPost("/api/connect-all", {
           coordinator_url: coordInput.value.trim(),
@@ -1317,12 +1940,33 @@ HTML_PAGE = r"""<!DOCTYPE html>
         });
         renderCards(res.devices || []);
         const enrolledCount = (res.devices || []).filter(d => d.enrolled && d.running).length;
-        setBanner(`Done! ${enrolledCount} / ${(res.devices || []).length} devices running & enrolled.`);
+        setBanner(`Done! ${enrolledCount} / ${(res.devices || []).length} devices running & enrolled.`, false);
+        showToast(`${enrolledCount} devices connected`);
       } catch (err) {
-        setBanner(`Connect All failed: ${err.message}`);
+        setBanner(`Connect All failed: ${err.message}`, false);
       } finally {
         state.busy = false;
         connectAllBtn.disabled = false;
+      }
+    });
+
+    updateAllBtn.addEventListener("click", async () => {
+      if (state.busy) return;
+      if (!confirm("Pull latest git main & rebuild Petals CPU runtime on ALL reachable devices?")) return;
+      state.busy = true;
+      updateAllBtn.disabled = true;
+      setBanner("Running git pull & runtime build on all AWS devices in parallel…", true);
+      try {
+        const res = await apiPost("/api/update-all", {});
+        renderCards(res.devices || []);
+        const okCount = (res.devices || []).filter(d => d.action_ok).length;
+        setBanner(`Updated ${okCount} / ${(res.devices || []).length} devices to latest main.`, false);
+        showToast(`Git Pull complete on ${okCount} devices`);
+      } catch (err) {
+        setBanner(`Git Pull All failed: ${err.message}`, false);
+      } finally {
+        state.busy = false;
+        updateAllBtn.disabled = false;
       }
     });
 
@@ -1330,13 +1974,14 @@ HTML_PAGE = r"""<!DOCTYPE html>
       if (state.busy) return;
       state.busy = true;
       stopAllBtn.disabled = true;
-      setBanner("Stopping providers on all AWS devices…");
+      setBanner("Stopping providers on all AWS devices…", true);
       try {
         const res = await apiPost("/api/stop-all", {});
         renderCards(res.devices || []);
-        setBanner("Stopped providers on all AWS devices.");
+        setBanner("Stopped providers on all AWS devices.", false);
+        showToast("All providers stopped");
       } catch (err) {
-        setBanner(`Stop All failed: ${err.message}`);
+        setBanner(`Stop All failed: ${err.message}`, false);
       } finally {
         state.busy = false;
         stopAllBtn.disabled = false;
@@ -1354,11 +1999,12 @@ HTML_PAGE = r"""<!DOCTYPE html>
     });
 
     document.getElementById("close-logs-btn").addEventListener("click", () => logsDialog.close());
+    document.getElementById("copy-logs-btn").addEventListener("click", () => copyText(logsContent.textContent, "Logs copied"));
     document.getElementById("close-device-btn").addEventListener("click", () => deviceDialog.close());
 
     function openDeviceModal(dev = null) {
       document.getElementById("edit-device-id").value = dev ? dev.id : "";
-      document.getElementById("dev-name").value = dev ? dev.name : `AWS Device ${state.devices.length + 1}`;
+      document.getElementById("dev-name").value = dev ? dev.name : `Testbed_Device_${state.devices.length + 1}`;
       document.getElementById("dev-ip").value = dev ? dev.ip : "";
       document.getElementById("dev-user").value = dev ? (dev.user || "ubuntu") : "ubuntu";
       document.getElementById("device-dialog-title").textContent = dev ? `Edit ${dev.name}` : "Add New AWS Device";
@@ -1367,6 +2013,48 @@ HTML_PAGE = r"""<!DOCTYPE html>
     }
 
     document.getElementById("add-device-btn").addEventListener("click", () => openDeviceModal(null));
+
+    // Bulk Edit IPs modal
+    document.getElementById("bulk-ip-btn").addEventListener("click", () => {
+      bulkIpList.replaceChildren();
+      for (const dev of state.devices) {
+        const input = el("input", {
+          type: "text",
+          value: dev.ip,
+          placeholder: "Public IPv4",
+          "data-id": dev.id,
+          autocorrect: "off",
+          autocapitalize: "none",
+          spellcheck: "false",
+          required: "true",
+        });
+        bulkIpList.appendChild(
+          el("div", { className: "bulk-ip-row" }, [
+            el("label", { textContent: dev.name }),
+            input,
+          ])
+        );
+      }
+      bulkIpDialog.showModal();
+    });
+    document.getElementById("close-bulk-ip-btn").addEventListener("click", () => bulkIpDialog.close());
+    document.getElementById("cancel-bulk-ip-btn").addEventListener("click", () => bulkIpDialog.close());
+
+    bulkIpForm.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const updates = [];
+      bulkIpList.querySelectorAll("input[data-id]").forEach(inp => {
+        updates.push({ id: inp.dataset.id, ip: inp.value.trim() });
+      });
+      try {
+        await apiPost("/api/devices/bulk-ips", { updates });
+        bulkIpDialog.close();
+        showToast("Updated all Public IPs");
+        await refreshAll(false);
+      } catch (err) {
+        setBanner(`Bulk IP update failed: ${err.message}`, false);
+      }
+    });
 
     deviceForm.addEventListener("submit", async (e) => {
       e.preventDefault();
@@ -1378,9 +2066,10 @@ HTML_PAGE = r"""<!DOCTYPE html>
           user: document.getElementById("dev-user").value.trim() || "ubuntu",
         });
         deviceDialog.close();
+        showToast("Device saved");
         await refreshAll(false);
       } catch (err) {
-        setBanner(`Save failed: ${err.message}`);
+        setBanner(`Save failed: ${err.message}`, false);
       }
     });
 
@@ -1390,9 +2079,10 @@ HTML_PAGE = r"""<!DOCTYPE html>
       try {
         await apiPost("/api/devices/delete", { id });
         deviceDialog.close();
+        showToast("Device removed");
         await refreshAll(false);
       } catch (err) {
-        setBanner(`Delete failed: ${err.message}`);
+        setBanner(`Delete failed: ${err.message}`, false);
       }
     });
 
@@ -1418,9 +2108,33 @@ class PortalHandler(BaseHTTPRequestHandler):
         # Keep daemon console clean
         pass
 
+    def _send_cors_headers(self) -> None:
+        origin = (self.headers.get("Origin") or "").strip()
+        if origin and (
+            origin.startswith("http://localhost:")
+            or origin.startswith("http://127.0.0.1:")
+            or origin.startswith("http://3.107.53.87:")
+            or origin.startswith("https://")
+            or origin.startswith("http://")
+        ):
+            self.send_header("Access-Control-Allow-Origin", origin)
+            self.send_header("Vary", "Origin")
+        else:
+            self.send_header("Access-Control-Allow-Origin", "*")
+        self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+        self.send_header("Access-Control-Allow-Headers", "Content-Type, Authorization")
+        self.send_header("Access-Control-Allow-Private-Network", "true")
+
+    def do_OPTIONS(self) -> None:
+        self.send_response(HTTPStatus.NO_CONTENT)
+        self._send_cors_headers()
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
     def _send_json(self, payload: dict, status: int = 200) -> None:
         body = json.dumps(payload).encode("utf-8")
         self.send_response(status)
+        self._send_cors_headers()
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
@@ -1476,6 +2190,36 @@ class PortalHandler(BaseHTTPRequestHandler):
             with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, len(devices))) as pool:
                 results = list(pool.map(stop_device_provider, devices))
             self._send_json({"devices": results})
+            return
+
+        if path == "/api/update-all":
+            devices = load_devices()
+            with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, len(devices))) as pool:
+                results = list(pool.map(update_device_runtime, devices))
+            self._send_json({"devices": results})
+            return
+
+        if path == "/api/devices/bulk-ips":
+            updates = body.get("updates")
+            if not isinstance(updates, list):
+                self._send_json({"error": "Invalid updates list"}, status=400)
+                return
+            by_id = {}
+            for item in updates:
+                if not isinstance(item, dict):
+                    continue
+                did = str(item.get("id") or "").strip()
+                ip = str(item.get("ip") or "").strip()
+                if not did or not IP_RE.match(ip):
+                    self._send_json({"error": f"Invalid IP '{ip}' for device '{did}'"}, status=400)
+                    return
+                by_id[did] = ip
+            devices = load_devices()
+            for d in devices:
+                if d["id"] in by_id:
+                    d["ip"] = by_id[d["id"]]
+            save_devices(devices)
+            self._send_json({"devices": devices})
             return
 
         if path.startswith("/api/device/"):
