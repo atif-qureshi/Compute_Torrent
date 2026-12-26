@@ -1,11 +1,11 @@
-export const ACTIVE = new Set(['queued', 'resolving', 'profiling_capacity', 'loading', 'downloading_model', 'connecting_layers', 'running', 'benchmarking'])
+export const ACTIVE = new Set(['queued', 'resolving', 'profiling_capacity', 'loading', 'downloading_model', 'connecting_layers', 'running', 'recovering', 'benchmarking'])
 export const isActive = (status?: string) => ACTIVE.has(status || '')
 export const statusLabel = (status?: string) => ({
   healthy: 'Healthy', ready: 'Ready', online: 'Connected', idle: 'Available', busy: 'Working',
   offline: 'Disconnected', revoked: 'Revoked', paused: 'Paused', queued: 'Queued',
   resolving: 'Resolving model', profiling_capacity: 'Measuring capacity', loading: 'Preparing layers',
   downloading_model: 'Preparing model', connecting_layers: 'Connecting layers',
-  running: 'Generating', serving: 'Serving layers',
+  running: 'Generating', recovering: 'Recovering provider', serving: 'Serving layers',
   benchmarking: 'Measuring performance', completed: 'Completed', failed: 'Failed', cancelled: 'Cancelled',
   stopped: 'Stopped', sent: 'Starting runtime', assigning: 'Assigning layers', unavailable: 'Unavailable',
   connecting: 'Connecting', preparing_runtime: 'Preparing runtime', starting_container: 'Starting container', starting: 'Starting',
