@@ -138,16 +138,30 @@ class Mux:
                 elif op == DATA:
                     if not state["writer"] or state["remote_fin"] or not payload:
                         raise ValueError("Relay stream is not open")
-                    state["writer"].write(payload)
-                    await asyncio.wait_for(state["writer"].drain(), 30)
+                    try:
+                        if state["writer"].is_closing():
+                            await self.drop(sid, notify=True)
+                            continue
+                        state["writer"].write(payload)
+                        await asyncio.wait_for(state["writer"].drain(), 30)
+                    except (OSError, RuntimeError, asyncio.TimeoutError):
+                        await self.drop(sid, notify=True)
                 elif op == FIN:
                     if not state["writer"]:
                         raise ValueError("Relay stream is not open")
                     state["remote_fin"] = True
-                    if state["writer"].can_write_eof():
-                        state["writer"].write_eof()
-                    else:
-                        raise ValueError("TCP half-close unavailable")
+                    try:
+                        if state["writer"].is_closing():
+                            await self.drop(sid)
+                            continue
+                        if state["writer"].can_write_eof():
+                            state["writer"].write_eof()
+                        else:
+                            await self.drop(sid, notify=True)
+                            continue
+                    except (OSError, RuntimeError):
+                        await self.drop(sid, notify=True)
+                        continue
                     if state["local_fin"]:
                         await self.drop(sid)
                 else:

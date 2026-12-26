@@ -81,7 +81,8 @@ def main():
     def lease_watchdog():
         while not cancelled.is_set():
             if relay_handle and relay_handle.failed.is_set():
-                stop_reason[0] = "WSS relay connection dropped while loading or serving layers"
+                detail = f" ({relay_handle.error})" if getattr(relay_handle, "error", None) else ""
+                stop_reason[0] = f"WSS relay connection dropped while loading or serving layers{detail}"
                 stop()
                 return
             lease_ts = _read_lease_ts()
