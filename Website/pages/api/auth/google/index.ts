@@ -4,12 +4,12 @@ import type { NextApiRequest, NextApiResponse } from 'next'
 const STATE_COOKIE = 'ct_google_oauth_state'
 const VALID_ROLES = new Set(['requester', 'worker', 'full_node'])
 
-function getSecret(): string {
+function getStateSigningKey(): string {
   return (
     process.env.COMPUTETORRENT_SESSION_SECRET ||
     process.env.COMPUTETORRENT_JWT_SECRET ||
-    'ct-google-oauth-fallback'
-  )
+    ''
+  ).trim()
 }
 
 function resolveRedirectUri(req: NextApiRequest): string {
@@ -29,7 +29,8 @@ export default function googleAuthStart(req: NextApiRequest, res: NextApiRespons
 
   const clientId = (process.env.GOOGLE_CLIENT_ID || '').trim()
   const clientSecret = (process.env.GOOGLE_CLIENT_SECRET || '').trim()
-  if (!clientId || !clientSecret) {
+  const signingKey = getStateSigningKey()
+  if (!clientId || !clientSecret || !signingKey) {
     return res.redirect(302, '/login?error=google_not_configured')
   }
 
@@ -44,7 +45,7 @@ export default function googleAuthStart(req: NextApiRequest, res: NextApiRespons
     JSON.stringify({ nonce, next: nextPath, role, exp: Date.now() + 10 * 60 * 1000 }),
     'utf8'
   ).toString('base64url')
-  const sig = createHmac('sha256', getSecret()).update(statePayload).digest('hex')
+  const sig = createHmac('sha256', signingKey).update(statePayload).digest('hex')
   const signedState = `${statePayload}.${sig}`
 
   const secure = process.env.COMPUTETORRENT_COOKIE_SECURE === 'true' ? '; Secure' : ''

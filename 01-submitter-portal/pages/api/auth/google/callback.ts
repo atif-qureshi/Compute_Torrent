@@ -4,19 +4,19 @@ import { orchestratorApiBase, setUserSession } from '../../../../lib/session'
 
 const STATE_COOKIE = 'ct_google_oauth_state'
 
-function getSecret(): string {
+function getStateSigningKey(): string {
   return (
     process.env.COMPUTETORRENT_SESSION_SECRET ||
     process.env.COMPUTETORRENT_JWT_SECRET ||
-    'ct-google-oauth-fallback'
-  )
+    ''
+  ).trim()
 }
 
 function resolveRedirectUri(req: NextApiRequest): string {
   const configured = (process.env.GOOGLE_REDIRECT_URI || '').trim()
   if (configured) return configured
   const protoHeader = String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim()
-  const hostHeader = String(req.headers['x-forwarded-host'] || req.headers.host || 'localhost:3000').split(',')[0].trim()
+  const hostHeader = String(req.headers['x-forwarded-host'] || req.headers.host || 'localhost:3001').split(',')[0].trim()
   const proto = protoHeader || 'http'
   return `${proto}://${hostHeader}/api/auth/google/callback`
 }
@@ -43,7 +43,8 @@ export default async function googleAuthCallback(req: NextApiRequest, res: NextA
 
   const clientId = (process.env.GOOGLE_CLIENT_ID || '').trim()
   const clientSecret = (process.env.GOOGLE_CLIENT_SECRET || '').trim()
-  if (!clientId || !clientSecret) {
+  const signingKey = getStateSigningKey()
+  if (!clientId || !clientSecret || !signingKey) {
     return failRedirect(res, 'google_not_configured')
   }
 
@@ -59,7 +60,7 @@ export default async function googleAuthCallback(req: NextApiRequest, res: NextA
     return failRedirect(res, 'google_state_invalid')
   }
   const [payloadB64, providedSig] = parts
-  const expectedSig = createHmac('sha256', getSecret()).update(payloadB64).digest('hex')
+  const expectedSig = createHmac('sha256', signingKey).update(payloadB64).digest('hex')
   try {
     const a = Buffer.from(providedSig, 'hex')
     const b = Buffer.from(expectedSig, 'hex')
