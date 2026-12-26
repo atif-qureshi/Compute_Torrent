@@ -27,11 +27,13 @@ class ModelPreflightTests(unittest.TestCase):
             "model_type": "bloom",
             "architectures": ["BloomForCausalLM"],
             "n_layer": 24,
-            "hidden_size": 1024,
-            "n_head": 16,
+            "n_embed": 1024,
+            "num_attention_heads": 16,
             "torch_dtype": "float16",
         })
         self.assertEqual(bloom["adapter_id"], "petals-bloom-v1")
+        self.assertEqual(bloom["hidden_size"], 1024)
+        self.assertEqual(bloom["head_dim"], 64)
 
     def test_rejects_prequantized_gptq_awq_and_unsupported_dtype(self):
         with self.assertRaisesRegex(ValueError, "Unsupported pre-quantized checkpoint format 'gptq'"):

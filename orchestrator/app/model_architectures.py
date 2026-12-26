@@ -115,20 +115,28 @@ def inspect_hf_config(config: Any) -> dict:
             f"Petals adapter '{adapter.adapter_id}' does not support architecture(s) "
             f"{', '.join(architectures)}"
         )
-    # BLOOM's Transformers config uses the original names `n_layer` and
-    # `n_head`; Llama-style configs generally use `num_hidden_layers` and
-    # `num_attention_heads`. Normalize both forms before capacity planning.
+    # BLOOM's Transformers config uses the original names `n_layer`, `n_embed`,
+    # and `n_head`; Llama-style configs generally use `num_hidden_layers`,
+    # `hidden_size`, and `num_attention_heads`. Normalize both forms before
+    # capacity planning.
     layers_value = config.get("num_hidden_layers")
     if layers_value is None:
         layers_value = config.get("n_layer")
+    hidden_value = config.get("hidden_size")
+    if hidden_value is None:
+        hidden_value = config.get("n_embed")
+    if hidden_value is None:
+        hidden_value = config.get("d_model")
     heads_value = config.get("num_attention_heads")
     if heads_value is None:
         heads_value = config.get("n_head")
     try:
         layers = int(layers_value)
-        hidden_size = int(config.get("hidden_size"))
+        hidden_size = int(hidden_value)
     except (TypeError, ValueError) as exc:
-        raise ValueError("Model config must define integer num_hidden_layers (or n_layer) and hidden_size") from exc
+        raise ValueError(
+            "Model config must define integer num_hidden_layers (or n_layer) and hidden_size (or n_embed)"
+        ) from exc
     if layers <= 0 or hidden_size <= 0:
         raise ValueError("Model config layer count and hidden size must be positive")
     num_heads = heads_value
