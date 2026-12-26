@@ -617,7 +617,6 @@ _PUBLIC_API_PATHS = {
     "/api/public/stats",
     "/api/auth/register",
     "/api/auth/login",
-    "/api/auth/google",
     "/api/admin/login",
     "/api/seeders/enroll",
     "/api/network/bootstrap",
@@ -1006,11 +1005,6 @@ async def login_user(payload: LoginRequest):
     }
 
 
-class GoogleAuthRequest(BaseModel):
-    id_token: str
-    role: str = "full_node"
-
-
 class UpdateProfileRequest(BaseModel):
     name: Optional[str] = None
     avatar_url: Optional[str] = None
@@ -1020,172 +1014,6 @@ class UpdateProfileRequest(BaseModel):
 class ChangePasswordRequest(BaseModel):
     current_password: Optional[str] = None
     new_password: str
-
-
-def _verify_google_id_token(id_token: str, expected_client_id: str) -> dict:
-    """Verify a Google OAuth ID token via Google's official tokeninfo endpoint."""
-    from urllib.parse import urlencode
-    url = "https://oauth2.googleapis.com/tokeninfo?" + urlencode({"id_token": id_token})
-    req = urllib.request.Request(url, headers={"Accept": "application/json"})
-    try:
-        with urllib.request.urlopen(req, timeout=12) as resp:
-            info = json.loads(resp.read().decode("utf-8"))
-    except Exception as exc:
-        raise HTTPException(status_code=401, detail=f"Google token verification failed: {str(exc)[:180]}") from exc
-    if not isinstance(info, dict):
-        raise HTTPException(status_code=401, detail="Invalid Google token payload")
-    aud = str(info.get("aud") or "").strip()
-    if aud != expected_client_id:
-        raise HTTPException(status_code=401, detail="Google token audience mismatch")
-    iss = str(info.get("iss") or "").strip()
-    if iss not in {"https://accounts.google.com", "accounts.google.com"}:
-        raise HTTPException(status_code=401, detail="Invalid Google token issuer")
-    try:
-        exp = int(info.get("exp") or 0)
-    except (TypeError, ValueError):
-        exp = 0
-    if exp <= int(time.time()):
-        raise HTTPException(status_code=401, detail="Google token has expired")
-    email_verified = str(info.get("email_verified") or "").strip().lower() in {"true", "1"}
-    email = str(info.get("email") or "").strip().lower()
-    if not email_verified or not email or "@" not in email or len(email) > 160:
-        raise HTTPException(status_code=401, detail="A verified Google email address is required")
-    return {
-        "email": email,
-        "name": str(info.get("name") or info.get("given_name") or email.split("@", 1)[0]).strip()[:80] or "Google User",
-        "picture": _sanitize_avatar_url(info.get("picture")),
-        "sub": str(info.get("sub") or ""),
-    }
-
-
-@app.post("/api/auth/google")
-async def google_auth_user(payload: GoogleAuthRequest):
-    expected_client_id = os.getenv("GOOGLE_CLIENT_ID", "").strip()
-    if not expected_client_id:
-        raise HTTPException(
-            status_code=503,
-            detail="Google sign-in is not configured on the coordinator (set GOOGLE_CLIENT_ID in .env)",
-        )
-    raw_token = (payload.id_token or "").strip()
-    if not raw_token or len(raw_token) > 8192:
-        raise HTTPException(status_code=400, detail="Missing or invalid Google ID token")
-
-    claims = await asyncio.to_thread(_verify_google_id_token, raw_token, expected_client_id)
-    email = claims["email"]
-    display_name = claims["name"]
-    picture_url = claims.get("picture")
-    if len(display_name) < 2:
-        display_name = (email.split("@", 1)[0] + " user")[:80]
-
-    user = _lookup_user_by_email(email)
-    if user:
-        current_avatar = user.get("avatar_url")
-        should_sync_avatar = bool(
-            picture_url
-            and (
-                not current_avatar
-                or "googleusercontent.com" in str(current_avatar)
-            )
-            and current_avatar != picture_url
-        )
-        if should_sync_avatar:
-            user["avatar_url"] = picture_url
-            if DB_AVAILABLE:
-                db = get_db()
-                try:
-                    row = db.query(User).filter(User.id == user["id"]).first()
-                    if row:
-                        row.avatar_url = picture_url
-                        db.commit()
-                except Exception:
-                    db.rollback()
-                finally:
-                    db.close()
-            elif user["id"] in MOCK_USERS:
-                MOCK_USERS[user["id"]]["avatar_url"] = picture_url
-        jwt_token = create_access_token(user["id"], user["email"], user["name"], user["role"])
-        node_token = unseal_node_token(user.get("node_api_token_sealed", "")) if user["role"] in WORKER_ROLES else None
-        return {
-            "access_token": jwt_token,
-            "token_type": "bearer",
-            "user": _serialize_user(user),
-            "node_api_token": node_token,
-            "is_new_user": False,
-        }
-
-    chosen_role = payload.role if payload.role in VALID_ROLES else "full_node"
-    user_id = f"usr-{uuid.uuid4().hex[:16]}"
-    pw_hash = hash_password(secrets.token_urlsafe(32))
-    node_token = generate_node_api_token()
-    node_token_hash = hash_token(node_token)
-    node_token_sealed = seal_node_token(node_token)
-    created_at = datetime.utcnow()
-
-    if DB_AVAILABLE:
-        db = get_db()
-        try:
-            db.add(User(
-                id=user_id,
-                email=email,
-                name=display_name,
-                password_hash=pw_hash,
-                role=chosen_role,
-                avatar_url=picture_url,
-                auth_provider="google",
-                node_api_token_hash=node_token_hash,
-                node_api_token_sealed=node_token_sealed,
-                created_at=created_at,
-            ))
-            db.add(CreditLedger(
-                account_id=user_id,
-                entry_type="grant",
-                amount=100,
-                description="Initial workspace credit grant (Google Sign-In)",
-            ))
-            db.commit()
-        except Exception:
-            db.rollback()
-            raise HTTPException(status_code=503, detail="Could not create Google-linked account")
-        finally:
-            db.close()
-    else:
-        MOCK_USERS[user_id] = {
-            "id": user_id,
-            "email": email,
-            "name": display_name,
-            "password_hash": pw_hash,
-            "role": chosen_role,
-            "avatar_url": picture_url,
-            "auth_provider": "google",
-            "node_api_token_hash": node_token_hash,
-            "node_api_token_sealed": node_token_sealed,
-            "created_at": created_at.isoformat(),
-        }
-        MOCK_CREDIT_LEDGER.append({
-            "account_id": user_id,
-            "entry_type": "grant",
-            "amount": 100,
-            "task_id": None,
-            "description": "Initial workspace credit grant (Google Sign-In)",
-            "created_at": created_at.isoformat(),
-        })
-
-    jwt_token = create_access_token(user_id, email, display_name, chosen_role)
-    return {
-        "access_token": jwt_token,
-        "token_type": "bearer",
-        "user": _serialize_user({
-            "id": user_id,
-            "email": email,
-            "name": display_name,
-            "role": chosen_role,
-            "avatar_url": picture_url,
-            "auth_provider": "google",
-            "created_at": created_at.isoformat(),
-        }),
-        "node_api_token": node_token if chosen_role in WORKER_ROLES else None,
-        "is_new_user": True,
-    }
 
 
 @app.get("/api/auth/me")

@@ -54,7 +54,6 @@ export default function ProfilePage() {
     }
   }, [user?.id, user?.name, user?.avatar_url, user?.role])
 
-  const isGoogle = user?.auth_provider === 'google'
   const isOperator = user?.role === 'operator'
   const canUseNodeToken = user?.role === 'worker' || user?.role === 'full_node' || isOperator
   const onlineNodes = nodes.filter(connected).length
@@ -104,7 +103,7 @@ export default function ProfilePage() {
       setPwNotice({ tone: 'danger', text: 'New password and confirmation do not match.' })
       return
     }
-    if (!isGoogle && !currentPassword) {
+    if (!currentPassword) {
       setPwNotice({ tone: 'danger', text: 'Enter your current password to verify this change.' })
       return
     }
@@ -113,7 +112,7 @@ export default function ProfilePage() {
       await request('/api/auth/profile', {
         method: 'POST',
         body: JSON.stringify({
-          current_password: currentPassword || undefined,
+          current_password: currentPassword,
           new_password: newPassword,
         }),
       })
@@ -122,9 +121,7 @@ export default function ProfilePage() {
       setConfirmPassword('')
       setPwNotice({
         tone: 'positive',
-        text: isGoogle
-          ? 'Backup password saved. You can now sign in with either Google or Email & Password.'
-          : 'Password updated successfully.',
+        text: 'Password updated successfully.',
       })
     } catch (err: any) {
       setPwNotice({ tone: 'danger', text: err?.message || 'Could not update password.' })
@@ -151,7 +148,7 @@ export default function ProfilePage() {
   return (
     <AppLayout
       title="Profile"
-      subtitle="Manage your public identity, Google-linked profile photo, workspace role, password, and node credentials."
+      subtitle="Manage your public identity, profile photo, workspace role, password, and node credentials."
       actions={
         <>
           <Link href="/hub" className="button secondary">
@@ -179,22 +176,10 @@ export default function ProfilePage() {
           <div className="profile-hero-info">
             <div className="profile-badges">
               <span className="role-pill">{user?.role_label || user?.role || 'Member'}</span>
-              {isGoogle ? (
-                <span className="provider-badge google">
-                  <svg width="13" height="13" viewBox="0 0 24 24" aria-hidden="true">
-                    <path fill="#4285F4" d="M23.49 12.27c0-.79-.07-1.54-.19-2.27H12v4.51h6.47a5.54 5.54 0 0 1-2.4 3.63v3h3.88c2.27-2.09 3.54-5.17 3.54-8.87Z" />
-                    <path fill="#34A853" d="M12 24c3.24 0 5.95-1.07 7.94-2.91l-3.88-3c-1.08.72-2.46 1.15-4.06 1.15-3.12 0-5.77-2.11-6.72-4.95H1.28v3.09A12 12 0 0 0 12 24Z" />
-                    <path fill="#FBBC05" d="M5.28 14.29A7.2 7.2 0 0 1 4.9 12c0-.79.14-1.56.38-2.29V6.62H1.28a12 12 0 0 0 0 10.76l4-3.09Z" />
-                    <path fill="#EA4335" d="M12 4.76c1.76 0 3.34.61 4.58 1.8l3.44-3.44C17.95 1.19 15.24 0 12 0A12 12 0 0 0 1.28 6.62l4 3.09c.95-2.84 3.6-4.95 6.72-4.95Z" />
-                  </svg>
-                  Connected with Google
-                </span>
-              ) : (
-                <span className="provider-badge">
-                  <Icon name="shield" size={13} />
-                  {isOperator ? 'Operator Session' : 'Email & Password'}
-                </span>
-              )}
+              <span className="provider-badge">
+                <Icon name="shield" size={13} />
+                {isOperator ? 'Operator Session' : 'Email & Password'}
+              </span>
               <StatusBadge status="ready" label="Active workspace" />
             </div>
             <h2>{user?.name || 'Workspace Member'}</h2>
@@ -246,11 +231,7 @@ export default function ProfilePage() {
       <div className="grid-equal">
         <Section
           title="Profile details"
-          note={
-            isGoogle
-              ? 'Your Google profile picture syncs automatically when you sign in, or you can customize it below.'
-              : 'Update how your name, photo, and workspace role appear across ComputeTorrent.'
-          }
+          note="Update how your name, photo, and workspace role appear across ComputeTorrent."
         >
           <div className="panel-body">
             {isOperator ? (
@@ -259,7 +240,7 @@ export default function ProfilePage() {
                 <div>
                   <strong>Operator session</strong>
                   <p>
-                    You are signed in using the local operator password. Create a personal user account or sign in with Google to customize profile fields.
+                    You are signed in using the local operator password. Register a personal account to customize profile fields.
                   </p>
                 </div>
               </div>
@@ -322,7 +303,7 @@ export default function ProfilePage() {
                       type="url"
                       value={avatarUrl}
                       onChange={(e) => setAvatarUrl(e.target.value)}
-                      placeholder="https://lh3.googleusercontent.com/..."
+                      placeholder="https://example.com/avatar.png"
                       style={{ flex: 1, minWidth: 0 }}
                     />
                     {avatarUrl && (
@@ -335,11 +316,7 @@ export default function ProfilePage() {
                       </button>
                     )}
                   </div>
-                  <small>
-                    {isGoogle
-                      ? 'Automatically populated from your Google account. Paste any HTTPS image URL to override, or clear to use initials.'
-                      : 'Optional HTTPS image URL for your workspace avatar.'}
-                  </small>
+                  <small>Optional HTTPS image URL for your workspace avatar. Leave blank to use initials.</small>
                 </label>
 
                 <div className="field">
@@ -375,17 +352,13 @@ export default function ProfilePage() {
         <div className="stack">
           <Section
             title="Sign-in & security"
-            note={
-              isGoogle
-                ? 'Signed in via Google OAuth 2.0. You can also set an optional backup password below.'
-                : 'Keep your workspace protected with a strong password (minimum 8 characters).'
-            }
+            note="Keep your workspace protected with a strong password (minimum 8 characters)."
           >
             <div className="panel-body">
               <div className="fact" style={{ paddingTop: 0 }}>
                 <dt>Primary sign-in method</dt>
                 <dd style={{ display: 'flex', alignItems: 'center', gap: 8, marginTop: 4 }}>
-                  <strong>{isGoogle ? 'Google Account (OAuth 2.0)' : isOperator ? 'Operator Credentials' : 'Email & Password'}</strong>
+                  <strong>{isOperator ? 'Operator Credentials' : 'Email & Password'}</strong>
                   <span className="badge positive">Verified</span>
                 </dd>
               </div>
@@ -405,21 +378,19 @@ export default function ProfilePage() {
                     </div>
                   )}
 
-                  {!isGoogle && (
-                    <label className="field">
-                      Current password
-                      <input
-                        type="password"
-                        value={currentPassword}
-                        onChange={(e) => setCurrentPassword(e.target.value)}
-                        autoComplete="current-password"
-                        required
-                      />
-                    </label>
-                  )}
+                  <label className="field">
+                    Current password
+                    <input
+                      type="password"
+                      value={currentPassword}
+                      onChange={(e) => setCurrentPassword(e.target.value)}
+                      autoComplete="current-password"
+                      required
+                    />
+                  </label>
 
                   <label className="field">
-                    {isGoogle ? 'Set backup password' : 'New password'}
+                    New password
                     <input
                       type="password"
                       value={newPassword}
@@ -447,12 +418,10 @@ export default function ProfilePage() {
                   </label>
 
                   <div className="form-actions">
-                    <span style={{ fontSize: 11, color: 'var(--muted)' }}>
-                      {isGoogle ? 'Optional for Google accounts.' : 'Takes effect on next login.'}
-                    </span>
+                    <span style={{ fontSize: 11, color: 'var(--muted)' }}>Takes effect on next login.</span>
                     <button type="submit" className="button secondary" disabled={pwSaving}>
                       <Icon name="shield" size={14} />
-                      {pwSaving ? 'Updating…' : isGoogle ? 'Save backup password' : 'Update password'}
+                      {pwSaving ? 'Updating…' : 'Update password'}
                     </button>
                   </div>
                 </form>

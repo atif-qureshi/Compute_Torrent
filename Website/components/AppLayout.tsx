@@ -173,7 +173,6 @@ export default function AppLayout({
   const role = user?.role || 'requester'
   const roleLabel = user?.role_label || ROLE_LABELS[role] || role
   const canJoinNode = role === 'worker' || role === 'full_node' || role === 'operator'
-  const isGoogleAccount = user?.auth_provider === 'google'
 
   const nav = (
     <>
@@ -313,7 +312,6 @@ export default function AppLayout({
                 </div>
                 <div className="account-popover-meta">
                   <span className="badge">{roleLabel}</span>
-                  {isGoogleAccount && <span className="badge positive">Google</span>}
                 </div>
                 <Link href="/profile">
                   <Icon name="user" size={15} />

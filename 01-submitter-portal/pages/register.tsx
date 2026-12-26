@@ -106,20 +106,6 @@ export default function Register() {
             <h1>Register for ComputeTorrent</h1>
             <p>Choose your role to configure your Download Hub and workspace permissions.</p>
 
-            <a
-              className="google-btn"
-              href={`/api/auth/google?role=${encodeURIComponent(role)}&next=/hub`}
-            >
-              <svg width="18" height="18" viewBox="0 0 24 24" aria-hidden="true">
-                <path fill="#4285F4" d="M23.49 12.27c0-.79-.07-1.55-.2-2.27H12v4.3h6.45c-.28 1.48-1.12 2.74-2.38 3.58v2.98h3.85c2.25-2.07 3.57-5.13 3.57-8.59Z" />
-                <path fill="#34A853" d="M12 24c3.24 0 5.95-1.07 7.93-2.91l-3.85-2.98c-1.07.72-2.44 1.14-4.08 1.14-3.14 0-5.8-2.12-6.75-4.97H1.27v3.08A12 12 0 0 0 12 24Z" />
-                <path fill="#FBBC05" d="M5.25 14.28A7.2 7.2 0 0 1 4.87 12c0-.79.14-1.56.38-2.28V6.64H1.27A12 12 0 0 0 0 12c0 1.94.46 3.77 1.27 5.36l3.98-3.08Z" />
-                <path fill="#EA4335" d="M12 4.75c1.76 0 3.34.61 4.58 1.8l3.44-3.44C17.95 1.19 15.24 0 12 0A12 12 0 0 0 1.27 6.64l3.98 3.08c.95-2.85 3.61-4.97 6.75-4.97Z" />
-              </svg>
-              Continue with Google
-            </a>
-            <div className="auth-divider">or register with email</div>
-
             <form onSubmit={submit}>
               <label className="field" htmlFor="reg-name">
                 Full name
