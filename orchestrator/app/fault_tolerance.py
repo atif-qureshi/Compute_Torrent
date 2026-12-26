@@ -253,7 +253,7 @@ class RecoveryPolicy:
         max_retries: int = 3,
         base_backoff_seconds: float = 0.5,
         max_backoff_seconds: float = 8.0,
-        max_recovery_duration_seconds: float = 120.0,
+        max_recovery_duration_seconds: float = 600.0,
     ) -> None:
         self.max_retries = max(0, int(max_retries))
         self.base_backoff_seconds = max(0.0, float(base_backoff_seconds))

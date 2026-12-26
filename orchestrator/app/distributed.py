@@ -845,6 +845,7 @@ def install(app, manager, get_user_models=None, get_node_owner=None, event_cb=No
     recovery_policy = RecoveryPolicy(
         max_retries=int(os.getenv("COMPUTETORRENT_MAX_RECOVERY_RETRIES", "3")),
         base_backoff_seconds=float(os.getenv("COMPUTETORRENT_RECOVERY_BACKOFF_SECONDS", "0.5")),
+        max_recovery_duration_seconds=float(os.getenv("COMPUTETORRENT_MAX_RECOVERY_DURATION_SECONDS", "600")),
     )
     dispatch_lock = asyncio.Lock()
     queue_drain_lock = asyncio.Lock()
@@ -1550,10 +1551,23 @@ def install(app, manager, get_user_models=None, get_node_owner=None, event_cb=No
                 deadline = time.monotonic() + 3600
                 failed_mid_node = None
                 mid_error = None
+                stale_hb_limit = max(15.0, float(os.getenv("COMPUTETORRENT_INFERENCE_HEARTBEAT_TIMEOUT", "25")))
                 while time.monotonic() < deadline:
-                    missing = [stage["node_id"] for stage in job["plan"]
-                               if (stage["node_id"] not in manager.active_seeders
-                                   or manager.active_seeders[stage["node_id"]] is not assigned_sessions[stage["node_id"]])]
+                    missing = []
+                    for stage in job["plan"]:
+                        nid = stage["node_id"]
+                        if (nid not in manager.active_seeders
+                                or manager.active_seeders[nid] is not assigned_sessions[nid]):
+                            missing.append(nid)
+                            continue
+                        age_fn = getattr(manager, "control_age", None)
+                        age = age_fn(nid) if callable(age_fn) else None
+                        if isinstance(age, (int, float)) and age >= stale_hb_limit:
+                            missing.append(nid)
+                            continue
+                        p_live = manager.seeder_info.get(nid, {}).get("profile", {}).get("petals", {})
+                        if p_live.get("job_id") == job["id"] and (p_live.get("status") in {"failed", "stopped"} or p_live.get("error")):
+                            missing.append(nid)
                     if missing:
                         failed_mid_node = missing[0]
                         failure_detector.record_disconnect(failed_mid_node, reason="disconnected_during_inference")
@@ -1568,6 +1582,22 @@ def install(app, manager, get_user_models=None, get_node_owner=None, event_cb=No
                     if response["status"] in {"completed", "failed"}:
                         if response["status"] == "failed" and recovery_policy.is_recoverable(str(response.get("error") or "")):
                             mid_error = str(response.get("error") or "gateway failure")
+                            # Identify the failing stage node even if its TCP WebSocket hasn't closed yet
+                            # (e.g. sudden power loss / internet cut without TCP FIN).
+                            for stage in job["plan"]:
+                                nid = stage["node_id"]
+                                pid = stage.get("peer_id") or ""
+                                age_fn = getattr(manager, "control_age", None)
+                                age = age_fn(nid) if callable(age_fn) else None
+                                p_live = manager.seeder_info.get(nid, {}).get("profile", {}).get("petals", {})
+                                if (
+                                    (pid and pid in mid_error)
+                                    or (isinstance(age, (int, float)) and age >= 12.0)
+                                    or (p_live.get("job_id") == job["id"] and (p_live.get("status") in {"failed", "stopped"} or p_live.get("error")))
+                                ):
+                                    failed_mid_node = nid
+                                    failure_detector.record_disconnect(nid, reason="inferred_dead_from_gateway_error")
+                                    break
                             break
                         prev_metrics = {k: v for k, v in (job.get("metrics") or {}).items() if k in {"capacity_inference_rps_total", "weights_bytes"}}
                         job.update(response)
@@ -1699,22 +1729,39 @@ def install(app, manager, get_user_models=None, get_node_owner=None, event_cb=No
                         raise RuntimeError(f"{mid_error}. No healthy replica or replacement provider is available.")
                     rep_nid = rep["node_id"]
                     if not rep.get("reused_replica"):
+                        # Release old failed provider's lease / busy flag cleanly
+                        if not is_persistent and failed_mid_node in manager.seeder_info:
+                            manager.seeder_info[failed_mid_node]["busy"] = False
+                        old_mid_lease = relay_leases.pop(failed_mid_node, None)
+                        if old_mid_lease:
+                            try:
+                                await asyncio.to_thread(gateway, "/routes/release", {"id": old_mid_lease["id"]}, 10)
+                            except Exception:
+                                pass
                         assigned_sessions[rep_nid] = manager.active_seeders[rep_nid]
                         reserved_nodes.add(rep_nid)
                         if not is_persistent:
                             manager.seeder_info[rep_nid]["busy"] = True
+                        job["stage_status"][rep_nid] = {"status": "assigning"}
+                        store.save(job)
                         msg = await assignment(rep, health)
                         ok = await manager.send_to_seeder(msg, rep_nid)
                         if not ok:
                             raise RuntimeError(f"Replacement provider {rep_nid} failed during recovery dispatch")
-                        # Wait briefly for replacement stage to report serving
+                        # Wait for replacement stage to download assigned layers and report serving
                         rep_deadline = time.monotonic() + 300
                         while time.monotonic() < rep_deadline:
+                            if rep_nid not in manager.active_seeders or manager.active_seeders[rep_nid] is not assigned_sessions[rep_nid]:
+                                raise RuntimeError(f"Replacement provider {rep_nid} disconnected during recovery")
                             p = manager.seeder_info.get(rep_nid, {}).get("profile", {}).get("petals", {})
-                            if p.get("peer_id") and p.get("status") == "serving":
-                                rep["peer_id"] = p["peer_id"]
-                                rep["transport"] = p.get("transport", "direct")
-                                break
+                            if p.get("job_id") == job["id"]:
+                                job["stage_status"][rep_nid] = p
+                                if p.get("error") or p.get("status") == "failed":
+                                    raise RuntimeError(f"Replacement provider {rep_nid} failed during recovery: {p.get('error') or 'layer load failed'}")
+                                if p.get("peer_id") and p.get("status") == "serving":
+                                    rep["peer_id"] = p["peer_id"]
+                                    rep["transport"] = p.get("transport", "direct")
+                                    break
                             await asyncio.sleep(1)
                         else:
                             raise RuntimeError(f"Replacement provider {rep_nid} did not become ready during recovery")
