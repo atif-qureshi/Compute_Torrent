@@ -128,6 +128,51 @@ class SunPredictionVsActualTests(unittest.TestCase):
         self.assertAlmostEqual(ev["per_token_error_pct"], 0.0)
         self.assertAlmostEqual(ev["sun_vs_baseline_predicted_speedup_pct"], 20.0)
 
+    def test_prepare_sun_servers_skips_uncalibrated_standby_nodes(self):
+        now = 1_700_000_000.0
+        spec = {"model_id": "HuggingFaceTB/SmolLM-1.7B", "revision": "rev1", "layers": 24, "min_peers": 2}
+        peers = {
+            f"n{i}": {
+                "profile": {
+                    "petals_runtime_digest": "sha256:abc",
+                    "cpu_limit": 2,
+                    "memory_limit_gb": 6.0,
+                    "free_ram_gb": 6.0,
+                },
+                "client_ip": f"10.0.0.{i}",
+                "server_host": "3.107.53.87",
+                "network_mode": "WAN",
+            }
+            for i in range(1, 5)
+        }
+        cap_fn = lambda _s, _i: (8, "cpu")
+        native_fn = lambda _s, _i: {
+            "available_bytes": 6 * 2**30,
+            "reserve_bytes": 512 * 2**20,
+            "block_bytes": 200 * 2**20,
+            "cache_bytes_per_block": 8 * 2**20,
+            "inference_rps": 50.0,
+        }
+        # Calibrate only n1 & n2; leave n3 & n4 as uncalibrated standby nodes
+        cal = {}
+        for nid in ("n1", "n2"):
+            k = sun_runtime.calibration_key(spec, nid, peers[nid], "cpu")
+            cal[k] = {
+                "measured_at": now - 10,
+                "estimated_round_trip_seconds": 0.02,
+                "estimated_block_seconds": 0.02,
+                "source": "gateway-stage-rpc-residual-v1",
+                "transport": "wss",
+            }
+        servers, devices, _, _ = sun_runtime.prepare_sun_servers(spec, peers, cap_fn, native_fn, cal, now=now)
+        self.assertEqual(sorted(s.node_id for s in servers), ["n1", "n2"])
+        self.assertEqual(devices["n1"], "cpu")
+
+        # When fewer than min_peers are calibrated, CalibrationUnavailable is raised
+        only_one = {next(iter(cal)): next(iter(cal.values()))}
+        with self.assertRaises(sun_runtime.CalibrationUnavailable):
+            sun_runtime.prepare_sun_servers(spec, peers, cap_fn, native_fn, only_one, now=now)
+
 
 if __name__ == "__main__":
     unittest.main()

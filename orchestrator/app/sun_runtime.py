@@ -33,23 +33,31 @@ def prepare_sun_servers(spec, peers, capacity_fn, native_fn, calibration, now=No
     """Build validated Sun Server models from live peer telemetry and calibration."""
     now = time.time() if now is None else now
     servers, devices, capacities, evidence = [], {}, {}, {}
+    uncalibrated_reasons = []
     for node, info in peers.items():
         cap, device = capacity_fn(spec, info)
         if cap <= 0:
             continue
         native = native_fn(spec, info)
         if not native:
-            raise CalibrationUnavailable(f'{node}: matching fresh native block measurement is missing')
-        key = calibration_key(spec, node, info, device)
+            uncalibrated_reasons.append(f'{node}: matching fresh native block measurement is missing')
+            continue
+        try:
+            key = calibration_key(spec, node, info, device)
+        except CalibrationUnavailable as exc:
+            uncalibrated_reasons.append(str(exc))
+            continue
         record = calibration.get(key)
         measured_at = record.get('measured_at') if isinstance(record, dict) else None
         if type(measured_at) not in (int, float) or not math.isfinite(measured_at) or not 0 <= now - measured_at <= 900:
-            raise CalibrationUnavailable(f'{node}: fresh model-activation link calibration is missing')
+            uncalibrated_reasons.append(f'{node}: fresh model-activation link calibration is missing')
+            continue
         latency = record.get('estimated_round_trip_seconds')
         if (type(latency) not in (int, float) or not math.isfinite(latency) or latency < 0
                 or record.get('source') not in {'gateway-stage-rpc-residual-v1', 'gateway-stage-linear-fit-v1'}
                 or record.get('transport') not in {'direct', 'wss'}):
-            raise CalibrationUnavailable(f'{node}: invalid activation calibration')
+            uncalibrated_reasons.append(f'{node}: invalid activation calibration')
+            continue
         profile = info['profile']
         memory = (float(profile.get('gpu_free_mib', 0)) * 2**20 if device == 'cuda' else
                   min(float(profile.get('free_ram_gb', 0)), float(profile.get('memory_limit_gb', 0))) * 2**30)
@@ -58,7 +66,8 @@ def prepare_sun_servers(spec, peers, capacity_fn, native_fn, calibration, now=No
             continue
         compute = record.get('estimated_block_seconds', 1 / float(native['inference_rps']))
         if type(compute) not in (int, float) or not math.isfinite(compute) or compute <= 0:
-            raise CalibrationUnavailable(f'{node}: invalid calibrated compute cost')
+            uncalibrated_reasons.append(f'{node}: invalid calibrated compute cost')
+            continue
         prefill_block = record.get('estimated_prefill_block_seconds')
         prefill_rtt = record.get('estimated_prefill_round_trip_seconds')
         has_prefill = (type(prefill_block) in (int, float) and math.isfinite(prefill_block) and prefill_block > 0
@@ -71,6 +80,8 @@ def prepare_sun_servers(spec, peers, capacity_fn, native_fn, calibration, now=No
     if len({(s.block_bytes, s.cache_bytes) for s in servers}) > 1:
         raise CalibrationUnavailable('Worker block/cache byte measurements are incompatible')
     if len(servers) < spec.get('min_peers', 2):
+        if uncalibrated_reasons:
+            raise CalibrationUnavailable('; '.join(uncalibrated_reasons[:3]))
         raise Infeasible('Insufficient measured Sun candidates')
     return servers, devices, capacities, evidence
 

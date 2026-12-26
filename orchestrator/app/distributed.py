@@ -626,8 +626,8 @@ def placement(
                 note.setdefault("baseline_estimated_per_token_seconds", s_ev["baseline_estimated_per_token_seconds"])
             if "estimated_per_token_seconds" in s_ev:
                 note.setdefault("estimated_per_token_seconds", s_ev["estimated_per_token_seconds"])
-        except (CalibrationUnavailable, Infeasible, ValueError):
-            pass
+        except (CalibrationUnavailable, Infeasible, ValueError) as exc:
+            note["sun_shadow_reason"] = str(exc)[:300]
 
     reused_plan = cached_affinity_placement(spec, peers, past_jobs) if policy != 'sun' else None
     if reused_plan is not None:
