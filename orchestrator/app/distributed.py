@@ -1333,6 +1333,77 @@ def install(app, manager, get_user_models=None, get_node_owner=None, event_cb=No
             connect_timeout = max(15.0, float(os.getenv("COMPUTETORRENT_CONNECT_TIMEOUT_SECONDS", "120")))
             stage_connect_started = {stage["node_id"]: time.monotonic() for stage in plan}
             pre_download_statuses = {"assigning", "sent", "preparing_runtime", "starting_container", "starting", "connecting"}
+            failed_setup_nodes = set()
+            setup_replacements = 0
+            max_setup_replacements = max(2, len(plan))
+
+            async def _replace_setup_stage(stage, failed_nid, reason_code, detail_error):
+                nonlocal setup_replacements
+                failed_setup_nodes.add(failed_nid)
+                # Best-effort cleanup of the failed stage on the original provider
+                if not is_persistent:
+                    if failed_nid in manager.seeder_info:
+                        manager.seeder_info[failed_nid]["busy"] = False
+                    if failed_nid in manager.active_seeders:
+                        try:
+                            await manager.send_to_seeder({"type": "petals_stop", "job_id": job["id"]}, failed_nid)
+                        except Exception:
+                            pass
+                old_lease = relay_leases.pop(failed_nid, None)
+                if old_lease:
+                    try:
+                        await asyncio.to_thread(gateway, "/routes/release", {"id": old_lease["id"]}, 10)
+                    except Exception:
+                        pass
+                if setup_replacements >= max_setup_replacements:
+                    return False
+                assigned_nodes = {s["node_id"] for s in plan if s["node_id"] != failed_nid}
+                active_peers = {
+                    n: info for n, info in manager.seeder_info.items()
+                    if n in manager.active_seeders
+                }
+                replacement = replacement_stage(job["spec"], stage, active_peers, assigned_nodes | failed_setup_nodes)
+                if not replacement:
+                    return False
+                setup_replacements += 1
+                replacement_id = replacement["node_id"]
+                dev_event = {
+                    "timestamp": time.time(),
+                    "reason": reason_code,
+                    "from_node": failed_nid,
+                    "to_node": replacement_id,
+                    "start": stage["start"],
+                    "end": stage["end"],
+                    "error": str(detail_error)[:300],
+                }
+                job.setdefault("optimizer", {}).setdefault("execution_deviations", []).append(dev_event)
+                job["optimizer"]["predicted_plan_valid"] = False
+                job.setdefault("recovery_events", []).append(dev_event)
+                stage.update(replacement)
+                assigned_sessions[replacement_id] = manager.active_seeders[replacement_id]
+                reserved_nodes.add(replacement_id)
+                if not is_persistent:
+                    manager.seeder_info[replacement_id]["busy"] = True
+                job["stage_status"][replacement_id] = {"status": "assigning"}
+                stage_connect_started[replacement_id] = time.monotonic()
+                _emit(
+                    "WARNING",
+                    "block",
+                    f"Replaced provider {failed_nid} -> {replacement_id} for layers {stage['start']}-{stage['end'] - 1} during setup ({reason_code})",
+                    node_id=replacement_id,
+                    task_id=job["id"],
+                )
+                store.save(job)
+                message = await assignment(stage, health)
+                ok = await manager.send_to_seeder(message, replacement_id)
+                if not ok:
+                    job["stage_status"][replacement_id] = {"status": "delivery_failed"}
+                    store.save(job)
+                    raise RuntimeError(f"Replacement provider {replacement_id} disconnected during reassignment")
+                job["stage_status"][replacement_id] = {"status": "sent"}
+                store.save(job)
+                return True
+
             while time.monotonic() < deadline:
                 reassigned = False
                 ready = []
@@ -1342,39 +1413,18 @@ def install(app, manager, get_user_models=None, get_node_owner=None, event_cb=No
                             or job["stage_status"].get(stage["node_id"], {}).get("status") == "delivery_failed"):
                         disconnected_id = stage["node_id"]
                         print(f"[RECOVERY] Layer provider {disconnected_id} disconnected during stage setup. Searching for replacement...")
-                        delivery_failed = job["stage_status"].get(disconnected_id, {}).get("status") == "delivery_failed"
                         job["stage_status"][disconnected_id] = {"status": "disconnected"}
                         store.save(job)
-
-                        # Find eligible replacement among active seeders not currently in the plan
-                        assigned_nodes = {s["node_id"] for s in plan if s["node_id"] != disconnected_id}
-                        replacement = replacement_stage(job["spec"], stage,
-                            {n: info for n, info in manager.seeder_info.items()
-                             if n in manager.active_seeders},
-                            assigned_nodes | ({disconnected_id} if delivery_failed else set()))
-                        if replacement:
-                            replacement_id = replacement["node_id"]
-                            job.setdefault('optimizer', {}).setdefault('execution_deviations', []).append({
-                                'reason': 'provider_replaced_before_generation', 'from_node': disconnected_id,
-                                'to_node': replacement_id, 'start': stage['start'], 'end': stage['end']})
-                            job['optimizer']['predicted_plan_valid'] = False
-                            stage.update(replacement)
-                            assigned_sessions[replacement_id] = manager.active_seeders[replacement_id]
-                            reserved_nodes.add(replacement_id)
-                            manager.seeder_info[replacement_id]["busy"] = True
-                            job["stage_status"][replacement_id] = {"status": "assigning"}
-                            stage_connect_started[replacement_id] = time.monotonic()
-                            store.save(job)
-                            message = await assignment(stage, health)
-                            ok = await manager.send_to_seeder(message, replacement_id)
-                            if not ok:
-                                raise RuntimeError(f"Replacement provider {replacement_id} disconnected during reassignment")
-                            job["stage_status"][replacement_id] = {"status": "sent"}
-                            store.save(job)
+                        replaced = await _replace_setup_stage(
+                            stage,
+                            disconnected_id,
+                            "provider_replaced_before_generation",
+                            f"Provider {disconnected_id} disconnected during stage setup",
+                        )
+                        if replaced:
                             reassigned = True
                             break
-                        else:
-                            raise RuntimeError(f"Layer provider {disconnected_id} disconnected and no alternative provider is available to host layers {stage['start']}-{stage['end']}. Reconnect providers and resubmit.")
+                        raise RuntimeError(f"Layer provider {disconnected_id} disconnected and no alternative provider is available to host layers {stage['start']}-{stage['end']}. Reconnect providers and resubmit.")
 
                     existing_stage = existing_pool.stages.get(stage["node_id"]) if existing_pool else None
                     if (
@@ -1393,10 +1443,19 @@ def install(app, manager, get_user_models=None, get_node_owner=None, event_cb=No
                     if p.get("job_id") == job["id"] or (is_persistent and pool_id and p.get("pool_id") == pool_id):
                         merged_p = {**p, **({"progress": lp} if isinstance(lp, dict) and lp and "progress" not in p else {})}
                         job["stage_status"][nid] = merged_p
-                        if merged_p.get("error"):
-                            raise RuntimeError(f"Provider {nid}: {merged_p['error']}")
-                        if merged_p.get("status") == "failed":
-                            raise RuntimeError(f"Provider {nid} failed during layer preparation (no error detail reported)")
+                        if merged_p.get("error") or merged_p.get("status") == "failed":
+                            err_detail = merged_p.get("error") or "failed during layer preparation (no error detail reported)"
+                            print(f"[RECOVERY] Layer provider {nid} failed during stage setup ({err_detail}). Searching for replacement...")
+                            replaced = await _replace_setup_stage(
+                                stage,
+                                nid,
+                                "provider_setup_error_replaced",
+                                err_detail,
+                            )
+                            if replaced:
+                                reassigned = True
+                                break
+                            raise RuntimeError(f"Provider {nid}: {err_detail}")
                         if merged_p.get("status") not in pre_download_statuses:
                             stage_connect_started.pop(nid, None)
                         if merged_p.get("peer_id") and merged_p.get("status") == "serving" and merged_p.get("network_revision") == PETALS_NETWORK_REVISION:
@@ -1431,6 +1490,15 @@ def install(app, manager, get_user_models=None, get_node_owner=None, event_cb=No
                             )
                             job["stage_status"][nid] = {**cur_state, "status": "failed", "error": err_msg}
                             store.save(job)
+                            replaced = await _replace_setup_stage(
+                                stage,
+                                nid,
+                                "provider_setup_timeout_replaced",
+                                err_msg,
+                            )
+                            if replaced:
+                                reassigned = True
+                                break
                             raise RuntimeError(err_msg)
 
                 if reassigned:
