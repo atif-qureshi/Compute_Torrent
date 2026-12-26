@@ -20,6 +20,7 @@ type AdminContextValue = {
   lastSyncedAt: number | null
   error: string
   refreshAll: () => Promise<void>
+  patchNodeLocal: (nodeId: string, patch: Record<string, any>) => void
   signOut: () => Promise<void>
 }
 
@@ -123,16 +124,20 @@ export function AdminProvider({ children }: { children: React.ReactNode }) {
     }
   }, [isLoginPage])
 
-  // REST initial load + adaptive polling fallback (5s when WS isn't connected, 15s full sync when WS is connected)
+  // REST initial load + adaptive polling fallback (2s when WS isn't connected, 15s full sync for tasks/analytics when WS streams nodes live)
   useEffect(() => {
     if (isLoginPage || !user) return
     void refreshAll()
-    const intervalMs = wsState === 'connected' ? 12000 : 5000
+    const intervalMs = wsState === 'connected' ? 15000 : 2000
     const timer = setInterval(() => {
       void refreshAll()
     }, intervalMs)
     return () => clearInterval(timer)
   }, [isLoginPage, user, wsState, refreshAll])
+
+  const patchNodeLocal = useCallback((nodeId: string, patch: Record<string, any>) => {
+    setNodes((prev) => prev.map((n) => (n.node_id === nodeId ? { ...n, ...patch } : n)))
+  }, [])
 
   // Fetch initial log history once when authenticated
   useEffect(() => {
@@ -177,7 +182,11 @@ export function AdminProvider({ children }: { children: React.ReactNode }) {
             const msg = JSON.parse(event.data)
             if (msg.type === 'init') {
               if (msg.overview) setOverview(msg.overview)
+              if (Array.isArray(msg.nodes)) setNodes(msg.nodes)
               if (Array.isArray(msg.logs)) appendEvents(msg.logs)
+              setLastSyncedAt(Date.now())
+            } else if (msg.type === 'nodes_snapshot') {
+              if (Array.isArray(msg.nodes)) setNodes(msg.nodes)
               setLastSyncedAt(Date.now())
             } else if (msg.type === 'log_event' && msg.event) {
               if (!streamPausedRef.current) {
@@ -185,6 +194,7 @@ export function AdminProvider({ children }: { children: React.ReactNode }) {
               }
             } else if (msg.type === 'telemetry_snapshot') {
               if (msg.overview) setOverview(msg.overview)
+              if (Array.isArray(msg.nodes)) setNodes(msg.nodes)
               if (msg.analytics_point) {
                 setAnalytics((prev: any) => {
                   if (!prev) return prev
@@ -261,6 +271,7 @@ export function AdminProvider({ children }: { children: React.ReactNode }) {
         lastSyncedAt,
         error,
         refreshAll,
+        patchNodeLocal,
         signOut,
       }}
     >

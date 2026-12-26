@@ -87,6 +87,9 @@ class AdminTelemetryHub:
         self._seq = 0
         self._geo_cache: Dict[str, dict] = {}
         self._sampler_task: Optional[asyncio.Task] = None
+        self._nodes_push_task: Optional[asyncio.Task] = None
+        self._nodes_push_dirty = False
+        self._last_nodes_push = 0.0
 
     def emit(
         self,
@@ -112,7 +115,44 @@ class AdminTelemetryHub:
         }
         self.events.append(entry)
         self._schedule_broadcast({"type": "log_event", "event": entry})
+        if node_id or (entry["category"] in {"network", "heartbeat", "block", "admin", "task"}):
+            self.schedule_nodes_push(immediate=entry["category"] in {"network", "admin", "block"})
         return entry
+
+    def schedule_nodes_push(self, *, immediate: bool = False) -> None:
+        if not self.ws_clients:
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        if immediate:
+            loop.create_task(self._push_nodes_now())
+            return
+        self._nodes_push_dirty = True
+        if self._nodes_push_task is None or self._nodes_push_task.done():
+            self._nodes_push_task = loop.create_task(self._coalesced_nodes_push())
+
+    async def _push_nodes_now(self) -> None:
+        if not self.ws_clients:
+            return
+        try:
+            nodes = await asyncio.to_thread(self.build_nodes)
+            self._last_nodes_push = time.monotonic()
+            await self.broadcast({"type": "nodes_snapshot", "nodes": nodes, "ts": time.time()})
+        except Exception:
+            pass
+
+    async def _coalesced_nodes_push(self) -> None:
+        try:
+            await asyncio.sleep(0.15)
+            if self._nodes_push_dirty and self.ws_clients:
+                self._nodes_push_dirty = False
+                await self._push_nodes_now()
+        except asyncio.CancelledError:
+            pass
+        except Exception:
+            pass
 
     def _schedule_broadcast(self, payload: dict) -> None:
         if not self.ws_clients:
@@ -638,20 +678,25 @@ class AdminTelemetryHub:
         tick = 0
         while True:
             try:
-                point = await asyncio.to_thread(self.sample_analytics_point)
                 if self.ws_clients:
-                    overview = await asyncio.to_thread(self.build_overview, tick % 3 == 0)
-                    await self.broadcast({
+                    nodes = await asyncio.to_thread(self.build_nodes)
+                    payload: Dict[str, Any] = {
                         "type": "telemetry_snapshot",
-                        "overview": overview,
-                        "analytics_point": point,
-                    })
+                        "nodes": nodes,
+                        "ts": time.time(),
+                    }
+                    if tick % 2 == 0:
+                        payload["overview"] = await asyncio.to_thread(self.build_overview, tick % 6 == 0)
+                        payload["analytics_point"] = await asyncio.to_thread(self.sample_analytics_point)
+                    await self.broadcast(payload)
+                elif tick % 3 == 0:
+                    await asyncio.to_thread(self.sample_analytics_point)
                 tick += 1
             except asyncio.CancelledError:
                 raise
             except Exception:
                 pass
-            await asyncio.sleep(3)
+            await asyncio.sleep(1.0)
 
 
 def install_admin(app, deps: Dict[str, Any]) -> AdminTelemetryHub:
@@ -936,8 +981,10 @@ def install_admin(app, deps: Dict[str, Any]) -> AdminTelemetryHub:
             init_payload = {
                 "type": "init",
                 "logs": list(hub.events)[-250:],
+                "nodes": await asyncio.to_thread(hub.build_nodes),
                 "overview": await asyncio.to_thread(hub.build_overview, True),
                 "analytics_point": hub.analytics_history[-1] if hub.analytics_history else await asyncio.to_thread(hub.sample_analytics_point),
+                "ts": time.time(),
             }
             await websocket.send_text(json.dumps(init_payload, default=str))
             hub.ws_clients.add(websocket)

@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react'
+import React, { useEffect, useMemo, useState } from 'react'
 import AdminLayout from '../components/AdminLayout'
 import Icon from '../components/Icon'
 import Modal from '../components/Modal'
@@ -33,7 +33,7 @@ function barTone(pct: number): 'ok' | 'warn' | 'err' {
 }
 
 export default function DevicesPage() {
-  const { nodes, logs, error, loading, lastSyncedAt, refreshAll } = useAdmin()
+  const { nodes, logs, wsState, error, loading, lastSyncedAt, refreshAll, patchNodeLocal } = useAdmin()
   const [filter, setFilter] = useState<FilterMode>('online')
   const [query, setQuery] = useState('')
   const [selected, setSelected] = useState<any>(null)
@@ -42,6 +42,22 @@ export default function DevicesPage() {
   const [confirmAction, setConfirmAction] = useState<{ type: 'disconnect' | 'pause' | 'resume'; node: any } | null>(null)
   const [busyNode, setBusyNode] = useState<string>('')
   const [copiedNote, setCopiedNote] = useState<string>('')
+  const [nowMs, setNowMs] = useState<number>(() => Date.now())
+
+  useEffect(() => {
+    const id = setInterval(() => setNowMs(Date.now()), 1000)
+    return () => clearInterval(id)
+  }, [])
+
+  // Keep open Inspect / Logs modals synced live with incoming WebSocket node updates
+  const liveSelected = useMemo(
+    () => (selected ? nodes.find((n) => n.node_id === selected.node_id) || selected : null),
+    [selected, nodes]
+  )
+  const liveLogsNode = useMemo(
+    () => (logsNode ? nodes.find((n) => n.node_id === logsNode.node_id) || logsNode : null),
+    [logsNode, nodes]
+  )
 
   const copyQuick = (value: string, label: string) => {
     if (!value || typeof navigator === 'undefined') return
@@ -132,6 +148,10 @@ export default function DevicesPage() {
 
   async function executeControl(type: 'ping' | 'pause' | 'resume' | 'disconnect', node: any) {
     setBusyNode(`${node.node_id}:${type}`)
+    // Optimistic instant UI feedback before round-trip completes
+    if (type === 'pause') patchNodeLocal(node.node_id, { state: 'paused', admin_paused: true })
+    else if (type === 'resume') patchNodeLocal(node.node_id, { state: 'idle', admin_paused: false })
+    else if (type === 'disconnect') patchNodeLocal(node.node_id, { connected: false, state: 'offline' })
     try {
       const res = await apiRequest(`/api/admin/nodes/${encodeURIComponent(node.node_id)}/${type}`, {
         method: 'POST',
@@ -141,11 +161,14 @@ export default function DevicesPage() {
         title: `${type.toUpperCase()} executed on ${node.device_name || node.node_id}`,
         detail: typeof res === 'object' ? JSON.stringify(res) : String(res || 'OK'),
       })
-      await refreshAll()
+      if (wsState !== 'connected') {
+        await refreshAll()
+      }
       if (selected?.node_id === node.node_id && type === 'disconnect') {
         setSelected(null)
       }
     } catch (err: any) {
+      await refreshAll()
       setActionResult({
         tone: 'danger',
         title: `Action failed for ${node.device_name || node.node_id}`,
@@ -276,11 +299,16 @@ export default function DevicesPage() {
         </label>
 
         <div className="fleet-sync-bar" role="status" aria-live="polite" style={{ flex: '0 1 auto' }}>
-          <span>{loading ? 'Syncing telemetry…' : 'All devices synced.'}</span>
+          <span className="inline-actions" style={{ gap: 6 }}>
+            <StatusBadge
+              status={wsState === 'connected' ? 'connected' : wsState === 'reconnecting' ? 'reconnecting' : 'polling'}
+              label={wsState === 'connected' ? 'Instant WS Live' : wsState === 'reconnecting' ? 'Reconnecting…' : 'Fast Poll (2s)'}
+            />
+          </span>
           <small>
             {lastSyncedAt
-              ? `Updated ${new Date(lastSyncedAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' })}`
-              : ''}
+              ? `Synced ${Math.max(0, Math.round((nowMs - lastSyncedAt) / 1000))}s ago`
+              : 'Connecting…'}
           </small>
         </div>
       </div>
@@ -402,7 +430,7 @@ export default function DevicesPage() {
 
                 <div className="fleet-containers-box">
                   <div className="fleet-containers-head">
-                    <span>Compute &amp; Workload</span>
+                    <span>Compute &amp; Active Stage</span>
                     <span>{n.tasks_completed ?? 0} tasks</span>
                   </div>
                   <div className="mono">
@@ -410,15 +438,41 @@ export default function DevicesPage() {
                       ? `${hw.gpu_model} (${hw.vram_mib ? `${Math.round(hw.vram_mib / 1024)} GB VRAM` : 'GPU'})`
                       : hw.cpu_model || 'CPU Compute Node'}
                   </div>
-                  <div className="mono" style={{ color: 'var(--muted)', marginTop: 2 }}>
-                    {!n.connected
-                      ? `Offline · last seen ${formatDate(n.last_heartbeat)}`
-                      : n.state === 'busy' || n.state === 'working'
-                      ? 'Active — executing distributed layers / tasks'
-                      : n.state === 'paused'
-                      ? 'Paused — excluded from new assignments'
-                      : `Idle — ready for Petals inference layers · HB ${n.control_age_seconds ?? 0}s ago`}
-                  </div>
+                  {n.petals && n.petals.status && !['idle', 'stopped'].includes(String(n.petals.status)) ? (
+                    <>
+                      <div className="mono" style={{ color: 'var(--accent)', marginTop: 3, fontWeight: 600 }}>
+                        {n.petals.start != null && n.petals.end != null
+                          ? `Layers ${n.petals.start}–${Number(n.petals.end) - 1} · `
+                          : ''}
+                        {String(n.petals.status).replace(/_/g, ' ')}
+                        {n.petals.transport ? ` (${n.petals.transport})` : ''}
+                        {n.layer_progress?.percent != null ? ` · ${n.layer_progress.percent}%` : ''}
+                        {n.layer_progress?.speed_bps ? ` · ${formatBps(n.layer_progress.speed_bps)}` : ''}
+                      </div>
+                      {n.layer_progress?.percent != null && (
+                        <div className="fleet-bar-track" style={{ marginTop: 4 }}>
+                          <div
+                            className="fleet-bar-fill ok"
+                            style={{ width: `${Math.min(100, Math.max(0, Number(n.layer_progress.percent) || 0))}%` }}
+                          />
+                        </div>
+                      )}
+                    </>
+                  ) : (
+                    <div className="mono" style={{ color: 'var(--muted)', marginTop: 2 }}>
+                      {!n.connected
+                        ? `Offline · last seen ${formatDate(n.last_heartbeat)}`
+                        : n.state === 'busy' || n.state === 'working'
+                        ? 'Active — executing distributed layers / tasks'
+                        : n.state === 'paused'
+                        ? 'Paused — excluded from new assignments'
+                        : `Idle — ready for Petals layers · HB ${
+                            n.control_age_seconds != null
+                              ? `${(Number(n.control_age_seconds) + (lastSyncedAt ? Math.max(0, (nowMs - lastSyncedAt) / 1000) : 0)).toFixed(0)}s`
+                              : 'live'
+                          } ago`}
+                    </div>
+                  )}
                 </div>
 
                 <div className="fleet-log-box">
@@ -494,26 +548,26 @@ export default function DevicesPage() {
 
       {/* Full Node Logs Modal */}
       <Modal
-        isOpen={Boolean(logsNode)}
+        isOpen={Boolean(liveLogsNode)}
         onClose={() => setLogsNode(null)}
-        title={logsNode ? `${logsNode.device_name || 'Provider Node'} · Live Events & Logs` : 'Node Logs'}
-        subtitle={logsNode?.node_id}
+        title={liveLogsNode ? `${liveLogsNode.device_name || 'Provider Node'} · Live Events & Logs` : 'Node Logs'}
+        subtitle={liveLogsNode?.node_id}
         maxWidth="780px"
       >
-        {logsNode && (
+        {liveLogsNode && (
           <>
             <div className="inline-actions" style={{ justifyContent: 'space-between', marginBottom: 12 }}>
-              <StatusBadge status={cardTone(logsNode).status} label={cardTone(logsNode).label} />
+              <StatusBadge status={cardTone(liveLogsNode).status} label={cardTone(liveLogsNode).label} />
               <div className="inline-actions">
-                {logsNode.ip_address && <CopyButton value={logsNode.ip_address} label="Copy IP" />}
-                <CopyButton value={logsNode.node_id} label="Copy Node ID" />
-                <CopyButton value={(logsByNode[logsNode.node_id] || []).join('\n')} label="Copy Logs" />
+                {liveLogsNode.ip_address && <CopyButton value={liveLogsNode.ip_address} label="Copy IP" />}
+                <CopyButton value={liveLogsNode.node_id} label="Copy Node ID" />
+                <CopyButton value={(logsByNode[liveLogsNode.node_id] || []).join('\n')} label="Copy Logs" />
               </div>
             </div>
             <pre className="console" style={{ height: 420 }}>
-              {(logsByNode[logsNode.node_id] || []).length > 0
-                ? (logsByNode[logsNode.node_id] || []).join('\n')
-                : `No recent event stream entries recorded for ${logsNode.node_id}.\nLast heartbeat: ${formatDate(logsNode.last_heartbeat)}\nStatus: ${logsNode.state}`}
+              {(logsByNode[liveLogsNode.node_id] || []).length > 0
+                ? (logsByNode[liveLogsNode.node_id] || []).join('\n')
+                : `No recent event stream entries recorded for ${liveLogsNode.node_id}.\nLast heartbeat: ${formatDate(liveLogsNode.last_heartbeat)}\nStatus: ${liveLogsNode.state}`}
             </pre>
           </>
         )}
@@ -521,43 +575,43 @@ export default function DevicesPage() {
 
       {/* Full Inspect Hardware Modal */}
       <Modal
-        isOpen={Boolean(selected)}
+        isOpen={Boolean(liveSelected)}
         onClose={() => setSelected(null)}
-        title={selected?.device_name || 'Device Details'}
-        subtitle={selected?.node_id}
+        title={liveSelected?.device_name || 'Device Details'}
+        subtitle={liveSelected?.node_id}
         maxWidth="780px"
       >
-        {selected && (
+        {liveSelected && (
           <div>
             <div className="inline-actions" style={{ justifyContent: 'space-between', marginBottom: 20 }}>
               <div className="inline-actions">
-                <StatusBadge status={cardTone(selected).status} label={cardTone(selected).label} />
-                <CopyButton value={selected.node_id} label="Copy Node ID" />
+                <StatusBadge status={cardTone(liveSelected).status} label={cardTone(liveSelected).label} />
+                <CopyButton value={liveSelected.node_id} label="Copy Node ID" />
               </div>
               <div className="inline-actions">
                 <button
                   className="button small secondary"
-                  disabled={!selected.connected || Boolean(busyNode)}
-                  onClick={() => void executeControl('ping', selected)}
+                  disabled={!liveSelected.connected || Boolean(busyNode)}
+                  onClick={() => void executeControl('ping', liveSelected)}
                 >
                   Ping Node
                 </button>
                 <button
                   className="button small secondary"
-                  disabled={!selected.connected || Boolean(busyNode)}
+                  disabled={!liveSelected.connected || Boolean(busyNode)}
                   onClick={() =>
                     setConfirmAction({
-                      type: selected.state === 'paused' ? 'resume' : 'pause',
-                      node: selected,
+                      type: liveSelected.state === 'paused' ? 'resume' : 'pause',
+                      node: liveSelected,
                     })
                   }
                 >
-                  {selected.state === 'paused' ? 'Resume Tasks' : 'Pause Tasks'}
+                  {liveSelected.state === 'paused' ? 'Resume Tasks' : 'Pause Tasks'}
                 </button>
                 <button
                   className="button small danger"
-                  disabled={!selected.connected || Boolean(busyNode)}
-                  onClick={() => setConfirmAction({ type: 'disconnect', node: selected })}
+                  disabled={!liveSelected.connected || Boolean(busyNode)}
+                  onClick={() => setConfirmAction({ type: 'disconnect', node: liveSelected })}
                 >
                   Disconnect
                 </button>
@@ -565,18 +619,18 @@ export default function DevicesPage() {
             </div>
 
             <dl className="detail-grid">
-              <div><dt>IP Address</dt><dd className="mono">{selected.ip_address || 'N/A'}</dd></div>
-              <div><dt>Geographic Location</dt><dd>{selected.geo?.label || 'Not Available'}</dd></div>
-              <div><dt>Network Mode / Latency</dt><dd>{selected.network_mode || 'N/A'} · {selected.latency_ms != null ? `${selected.latency_ms}ms` : 'N/A'}</dd></div>
-              <div><dt>Last Heartbeat</dt><dd>{formatDate(selected.last_heartbeat)} {selected.control_age_seconds != null ? `(${selected.control_age_seconds}s ago)` : ''}</dd></div>
-              <div><dt>CPU Model &amp; Cores</dt><dd>{selected.hardware?.cpu_model || 'N/A'} ({selected.hardware?.cpu_cores ?? 'N/A'} logical / {selected.hardware?.physical_cores ?? 'N/A'} physical)</dd></div>
-              <div><dt>CPU Load</dt><dd>{selected.hardware?.cpu_load_pct != null ? `${selected.hardware.cpu_load_pct}%` : 'N/A'}</dd></div>
-              <div><dt>Memory (Free / Total / Limit)</dt><dd>{selected.hardware?.free_ram_gb ?? 'N/A'} GB / {selected.hardware?.ram_total_gb ?? 'N/A'} GB (limit {selected.hardware?.memory_limit_gb ?? 'N/A'} GB)</dd></div>
-              <div><dt>Disk Free</dt><dd>{selected.hardware?.disk_free_gb != null ? `${selected.hardware.disk_free_gb} GB` : 'N/A'}</dd></div>
-              <div><dt>GPU &amp; VRAM</dt><dd>{selected.hardware?.gpu_model || 'None'} · {selected.hardware?.vram_mib ?? 0} MiB total / {selected.hardware?.gpu_free_mib ?? 0} MiB free</dd></div>
-              <div><dt>Docker &amp; Petals Runtime</dt><dd>Docker: {selected.hardware?.docker_ok ? 'Ready' : 'Unavailable'} · Petals Image: {selected.hardware?.petals_image_ready ? 'Installed' : 'Not installed'}</dd></div>
-              <div><dt>Bandwidth (DL / UL)</dt><dd>↓ {formatBps(selected.download_bps)} · ↑ {formatBps(selected.upload_bps)}</dd></div>
-              <div><dt>Host Uptime &amp; Work</dt><dd>{formatUptime(selected.hardware?.uptime_seconds)} · {selected.tasks_completed} tasks · {formatNumber(selected.credits_earned, 2)} credits</dd></div>
+              <div><dt>IP Address</dt><dd className="mono">{liveSelected.ip_address || 'N/A'}</dd></div>
+              <div><dt>Geographic Location</dt><dd>{liveSelected.geo?.label || 'Not Available'}</dd></div>
+              <div><dt>Network Mode / Latency</dt><dd>{liveSelected.network_mode || 'N/A'} · {liveSelected.latency_ms != null ? `${liveSelected.latency_ms}ms` : 'N/A'}</dd></div>
+              <div><dt>Last Heartbeat</dt><dd>{formatDate(liveSelected.last_heartbeat)} {liveSelected.control_age_seconds != null ? `(${liveSelected.control_age_seconds}s ago)` : ''}</dd></div>
+              <div><dt>CPU Model &amp; Cores</dt><dd>{liveSelected.hardware?.cpu_model || 'N/A'} ({liveSelected.hardware?.cpu_cores ?? 'N/A'} logical / {liveSelected.hardware?.physical_cores ?? 'N/A'} physical)</dd></div>
+              <div><dt>CPU Load</dt><dd>{liveSelected.hardware?.cpu_load_pct != null ? `${liveSelected.hardware.cpu_load_pct}%` : 'N/A'}</dd></div>
+              <div><dt>Memory (Free / Total / Limit)</dt><dd>{liveSelected.hardware?.free_ram_gb ?? 'N/A'} GB / {liveSelected.hardware?.ram_total_gb ?? 'N/A'} GB (limit {liveSelected.hardware?.memory_limit_gb ?? 'N/A'} GB)</dd></div>
+              <div><dt>Disk Free</dt><dd>{liveSelected.hardware?.disk_free_gb != null ? `${liveSelected.hardware.disk_free_gb} GB` : 'N/A'}</dd></div>
+              <div><dt>GPU &amp; VRAM</dt><dd>{liveSelected.hardware?.gpu_model || 'None'} · {liveSelected.hardware?.vram_mib ?? 0} MiB total / {liveSelected.hardware?.gpu_free_mib ?? 0} MiB free</dd></div>
+              <div><dt>Docker &amp; Petals Runtime</dt><dd>Docker: {liveSelected.hardware?.docker_ok ? 'Ready' : 'Unavailable'} · Petals Image: {liveSelected.hardware?.petals_image_ready ? 'Installed' : 'Not installed'}</dd></div>
+              <div><dt>Bandwidth (DL / UL)</dt><dd>↓ {formatBps(liveSelected.download_bps)} · ↑ {formatBps(liveSelected.upload_bps)}</dd></div>
+              <div><dt>Host Uptime &amp; Work</dt><dd>{formatUptime(liveSelected.hardware?.uptime_seconds)} · {liveSelected.tasks_completed} tasks · {formatNumber(liveSelected.credits_earned, 2)} credits</dd></div>
             </dl>
           </div>
         )}
