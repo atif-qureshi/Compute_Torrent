@@ -2,6 +2,7 @@ import React, { useEffect, useState } from 'react'
 import Head from 'next/head'
 import Link from 'next/link'
 import Icon from '../components/Icon'
+import UserAvatar from '../components/UserAvatar'
 import type { SessionUser } from '../lib/session'
 
 type PublicStats = {
@@ -71,7 +72,10 @@ export default function LandingPage({ sessionUser }: { sessionUser?: SessionUser
           </button>
           {sessionUser ? (
             <>
-              <span className="role-pill">{sessionUser.role_label || sessionUser.role}</span>
+              <Link href="/profile" className="public-user-chip" title="Open profile">
+                <UserAvatar src={sessionUser.avatar_url} name={sessionUser.name} email={sessionUser.email} size={26} shape="circle" />
+                <span>{sessionUser.name}</span>
+              </Link>
               <Link href="/hub" className="button secondary">
                 Download Hub
               </Link>

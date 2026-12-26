@@ -61,6 +61,8 @@ if DB_AVAILABLE:
         name = Column(String, nullable=False)
         password_hash = Column(String, nullable=False)
         role = Column(String, nullable=False, default="requester")
+        avatar_url = Column(String, nullable=True)
+        auth_provider = Column(String, nullable=False, default="email")
         node_api_token_hash = Column(String, unique=True, index=True, nullable=False)
         node_api_token_sealed = Column(String, nullable=False)
         created_at = Column(DateTime, default=datetime.utcnow)
@@ -147,6 +149,8 @@ if DB_AVAILABLE:
             conn.execute(text("ALTER TABLE seeders ADD COLUMN IF NOT EXISTS owner_user_id VARCHAR"))
             conn.execute(text("CREATE INDEX IF NOT EXISTS ix_seeders_owner_user_id ON seeders (owner_user_id)"))
             conn.execute(text("ALTER TABLE seeders ADD COLUMN IF NOT EXISTS latency_ms DOUBLE PRECISION"))
+            conn.execute(text("ALTER TABLE users ADD COLUMN IF NOT EXISTS avatar_url VARCHAR"))
+            conn.execute(text("ALTER TABLE users ADD COLUMN IF NOT EXISTS auth_provider VARCHAR NOT NULL DEFAULT 'email'"))
         print("✅ Database tables created and migrated")
     except Exception as e:
         print(f"[WARN] Table creation warning: {e}")
@@ -459,6 +463,32 @@ def valid_api_token(value: Optional[str]) -> bool:
     return hmac.compare_digest(value[7:].strip(), API_TOKEN)
 
 
+def _sanitize_avatar_url(value: Optional[str]) -> Optional[str]:
+    if not value or not isinstance(value, str):
+        return None
+    cleaned = value.strip()
+    if not cleaned:
+        return None
+    if len(cleaned) > 512 or not cleaned.startswith("https://"):
+        return None
+    if any(ch.isspace() or ord(ch) < 32 for ch in cleaned):
+        return None
+    return cleaned
+
+
+def _serialize_user(user: dict) -> dict:
+    return {
+        "id": user["id"],
+        "email": user["email"],
+        "name": user["name"],
+        "role": user["role"],
+        "role_label": ROLE_LABELS.get(user["role"], user["role"]),
+        "avatar_url": user.get("avatar_url"),
+        "auth_provider": user.get("auth_provider") or "email",
+        "created_at": user.get("created_at"),
+    }
+
+
 def _lookup_user_by_id(user_id: str) -> Optional[dict]:
     if DB_AVAILABLE:
         db = get_db()
@@ -471,6 +501,8 @@ def _lookup_user_by_id(user_id: str) -> Optional[dict]:
                 "email": u.email,
                 "name": u.name,
                 "role": u.role,
+                "avatar_url": getattr(u, "avatar_url", None),
+                "auth_provider": getattr(u, "auth_provider", None) or "email",
                 "password_hash": u.password_hash,
                 "node_api_token_hash": u.node_api_token_hash,
                 "node_api_token_sealed": u.node_api_token_sealed,
@@ -494,6 +526,8 @@ def _lookup_user_by_email(email: str) -> Optional[dict]:
                 "email": u.email,
                 "name": u.name,
                 "role": u.role,
+                "avatar_url": getattr(u, "avatar_url", None),
+                "auth_provider": getattr(u, "auth_provider", None) or "email",
                 "password_hash": u.password_hash,
                 "node_api_token_hash": u.node_api_token_hash,
                 "node_api_token_sealed": u.node_api_token_sealed,
@@ -899,6 +933,8 @@ async def register_user(payload: RegisterRequest):
                 name=name,
                 password_hash=pw_hash,
                 role=payload.role,
+                avatar_url=None,
+                auth_provider="email",
                 node_api_token_hash=node_token_hash,
                 node_api_token_sealed=node_token_sealed,
                 created_at=created_at,
@@ -922,6 +958,8 @@ async def register_user(payload: RegisterRequest):
             "name": name,
             "password_hash": pw_hash,
             "role": payload.role,
+            "avatar_url": None,
+            "auth_provider": "email",
             "node_api_token_hash": node_token_hash,
             "node_api_token_sealed": node_token_sealed,
             "created_at": created_at.isoformat(),
@@ -939,14 +977,15 @@ async def register_user(payload: RegisterRequest):
     return {
         "access_token": jwt_token,
         "token_type": "bearer",
-        "user": {
+        "user": _serialize_user({
             "id": user_id,
             "email": email,
             "name": name,
             "role": payload.role,
-            "role_label": ROLE_LABELS.get(payload.role, payload.role),
+            "avatar_url": None,
+            "auth_provider": "email",
             "created_at": created_at.isoformat(),
-        },
+        }),
         "node_api_token": node_token if payload.role in WORKER_ROLES else None,
     }
 
@@ -962,14 +1001,7 @@ async def login_user(payload: LoginRequest):
     return {
         "access_token": jwt_token,
         "token_type": "bearer",
-        "user": {
-            "id": user["id"],
-            "email": user["email"],
-            "name": user["name"],
-            "role": user["role"],
-            "role_label": ROLE_LABELS.get(user["role"], user["role"]),
-            "created_at": user.get("created_at"),
-        },
+        "user": _serialize_user(user),
         "node_api_token": node_token,
     }
 
@@ -977,6 +1009,17 @@ async def login_user(payload: LoginRequest):
 class GoogleAuthRequest(BaseModel):
     id_token: str
     role: str = "full_node"
+
+
+class UpdateProfileRequest(BaseModel):
+    name: Optional[str] = None
+    avatar_url: Optional[str] = None
+    role: Optional[Literal["requester", "worker", "full_node"]] = None
+
+
+class ChangePasswordRequest(BaseModel):
+    current_password: Optional[str] = None
+    new_password: str
 
 
 def _verify_google_id_token(id_token: str, expected_client_id: str) -> dict:
@@ -1010,6 +1053,7 @@ def _verify_google_id_token(id_token: str, expected_client_id: str) -> dict:
     return {
         "email": email,
         "name": str(info.get("name") or info.get("given_name") or email.split("@", 1)[0]).strip()[:80] or "Google User",
+        "picture": _sanitize_avatar_url(info.get("picture")),
         "sub": str(info.get("sub") or ""),
     }
 
@@ -1029,24 +1073,42 @@ async def google_auth_user(payload: GoogleAuthRequest):
     claims = await asyncio.to_thread(_verify_google_id_token, raw_token, expected_client_id)
     email = claims["email"]
     display_name = claims["name"]
+    picture_url = claims.get("picture")
     if len(display_name) < 2:
         display_name = (email.split("@", 1)[0] + " user")[:80]
 
     user = _lookup_user_by_email(email)
     if user:
+        current_avatar = user.get("avatar_url")
+        should_sync_avatar = bool(
+            picture_url
+            and (
+                not current_avatar
+                or "googleusercontent.com" in str(current_avatar)
+            )
+            and current_avatar != picture_url
+        )
+        if should_sync_avatar:
+            user["avatar_url"] = picture_url
+            if DB_AVAILABLE:
+                db = get_db()
+                try:
+                    row = db.query(User).filter(User.id == user["id"]).first()
+                    if row:
+                        row.avatar_url = picture_url
+                        db.commit()
+                except Exception:
+                    db.rollback()
+                finally:
+                    db.close()
+            elif user["id"] in MOCK_USERS:
+                MOCK_USERS[user["id"]]["avatar_url"] = picture_url
         jwt_token = create_access_token(user["id"], user["email"], user["name"], user["role"])
         node_token = unseal_node_token(user.get("node_api_token_sealed", "")) if user["role"] in WORKER_ROLES else None
         return {
             "access_token": jwt_token,
             "token_type": "bearer",
-            "user": {
-                "id": user["id"],
-                "email": user["email"],
-                "name": user["name"],
-                "role": user["role"],
-                "role_label": ROLE_LABELS.get(user["role"], user["role"]),
-                "created_at": user.get("created_at"),
-            },
+            "user": _serialize_user(user),
             "node_api_token": node_token,
             "is_new_user": False,
         }
@@ -1068,6 +1130,8 @@ async def google_auth_user(payload: GoogleAuthRequest):
                 name=display_name,
                 password_hash=pw_hash,
                 role=chosen_role,
+                avatar_url=picture_url,
+                auth_provider="google",
                 node_api_token_hash=node_token_hash,
                 node_api_token_sealed=node_token_sealed,
                 created_at=created_at,
@@ -1091,6 +1155,8 @@ async def google_auth_user(payload: GoogleAuthRequest):
             "name": display_name,
             "password_hash": pw_hash,
             "role": chosen_role,
+            "avatar_url": picture_url,
+            "auth_provider": "google",
             "node_api_token_hash": node_token_hash,
             "node_api_token_sealed": node_token_sealed,
             "created_at": created_at.isoformat(),
@@ -1108,14 +1174,15 @@ async def google_auth_user(payload: GoogleAuthRequest):
     return {
         "access_token": jwt_token,
         "token_type": "bearer",
-        "user": {
+        "user": _serialize_user({
             "id": user_id,
             "email": email,
             "name": display_name,
             "role": chosen_role,
-            "role_label": ROLE_LABELS.get(chosen_role, chosen_role),
+            "avatar_url": picture_url,
+            "auth_provider": "google",
             "created_at": created_at.isoformat(),
-        },
+        }),
         "node_api_token": node_token if chosen_role in WORKER_ROLES else None,
         "is_new_user": True,
     }
@@ -1132,6 +1199,8 @@ async def auth_me(request: Request):
                 "name": principal.name,
                 "role": "operator",
                 "role_label": ROLE_LABELS["operator"],
+                "avatar_url": None,
+                "auth_provider": "operator",
             },
             "node_api_token": SEEDER_ENROLLMENT_TOKEN or None,
         }
@@ -1140,16 +1209,121 @@ async def auth_me(request: Request):
         raise HTTPException(status_code=401, detail="User account no longer exists")
     node_token = unseal_node_token(user.get("node_api_token_sealed", "")) if user["role"] in WORKER_ROLES else None
     return {
-        "user": {
-            "id": user["id"],
-            "email": user["email"],
-            "name": user["name"],
-            "role": user["role"],
-            "role_label": ROLE_LABELS.get(user["role"], user["role"]),
-            "created_at": user.get("created_at"),
-        },
+        "user": _serialize_user(user),
         "node_api_token": node_token,
     }
+
+
+@app.patch("/api/auth/profile")
+async def update_profile(payload: UpdateProfileRequest, request: Request):
+    principal = _current_principal(request)
+    if principal.is_operator:
+        raise HTTPException(status_code=403, detail="Operator profile cannot be edited here")
+    user = _lookup_user_by_id(principal.user_id)
+    if not user:
+        raise HTTPException(status_code=404, detail="Account not found")
+
+    new_name = user["name"]
+    if payload.name is not None:
+        cleaned_name = payload.name.strip()
+        if len(cleaned_name) < 2 or len(cleaned_name) > 80:
+            raise HTTPException(status_code=422, detail="Display name must be between 2 and 80 characters")
+        new_name = cleaned_name
+
+    new_avatar = user.get("avatar_url")
+    if payload.avatar_url is not None:
+        raw_avatar = payload.avatar_url.strip()
+        if not raw_avatar:
+            new_avatar = None
+        else:
+            sanitized = _sanitize_avatar_url(raw_avatar)
+            if not sanitized:
+                raise HTTPException(status_code=422, detail="Avatar URL must be a valid https:// image link (max 512 chars)")
+            new_avatar = sanitized
+
+    new_role = user["role"]
+    if payload.role is not None:
+        if payload.role not in VALID_ROLES:
+            raise HTTPException(status_code=422, detail="Invalid role selection")
+        new_role = payload.role
+
+    if DB_AVAILABLE:
+        db = get_db()
+        try:
+            row = db.query(User).filter(User.id == principal.user_id).first()
+            if not row:
+                raise HTTPException(status_code=404, detail="Account not found")
+            row.name = new_name
+            row.avatar_url = new_avatar
+            row.role = new_role
+            db.commit()
+        except HTTPException:
+            raise
+        except Exception:
+            db.rollback()
+            raise HTTPException(status_code=503, detail="Could not update profile")
+        finally:
+            db.close()
+    elif principal.user_id in MOCK_USERS:
+        MOCK_USERS[principal.user_id]["name"] = new_name
+        MOCK_USERS[principal.user_id]["avatar_url"] = new_avatar
+        MOCK_USERS[principal.user_id]["role"] = new_role
+
+    updated = {
+        **user,
+        "name": new_name,
+        "avatar_url": new_avatar,
+        "role": new_role,
+    }
+    jwt_token = create_access_token(updated["id"], updated["email"], updated["name"], updated["role"])
+    node_token = unseal_node_token(updated.get("node_api_token_sealed", "")) if updated["role"] in WORKER_ROLES else None
+    return {
+        "access_token": jwt_token,
+        "token_type": "bearer",
+        "user": _serialize_user(updated),
+        "node_api_token": node_token,
+    }
+
+
+@app.post("/api/auth/change-password")
+async def change_password(payload: ChangePasswordRequest, request: Request):
+    principal = _current_principal(request)
+    if principal.is_operator:
+        raise HTTPException(status_code=403, detail="Operator password is managed via environment variables")
+    if len(payload.new_password) < 8 or len(payload.new_password) > 128:
+        raise HTTPException(status_code=422, detail="New password must be between 8 and 128 characters")
+    user = _lookup_user_by_id(principal.user_id)
+    if not user:
+        raise HTTPException(status_code=404, detail="Account not found")
+
+    is_google = (user.get("auth_provider") or "email") == "google"
+    if not is_google:
+        if not payload.current_password or not verify_password(payload.current_password, user.get("password_hash", "")):
+            raise HTTPException(status_code=401, detail="Current password is incorrect")
+    elif payload.current_password:
+        if not verify_password(payload.current_password, user.get("password_hash", "")):
+            raise HTTPException(status_code=401, detail="Current password is incorrect")
+
+    new_hash = hash_password(payload.new_password)
+    if DB_AVAILABLE:
+        db = get_db()
+        try:
+            row = db.query(User).filter(User.id == principal.user_id).first()
+            if not row:
+                raise HTTPException(status_code=404, detail="Account not found")
+            row.password_hash = new_hash
+            db.commit()
+        except HTTPException:
+            raise
+        except Exception:
+            db.rollback()
+            raise HTTPException(status_code=503, detail="Could not update password")
+        finally:
+            db.close()
+    elif principal.user_id in MOCK_USERS:
+        MOCK_USERS[principal.user_id]["password_hash"] = new_hash
+
+    return {"status": "ok", "message": "Password updated successfully"}
 
 
 @app.post("/api/auth/rotate-node-token")

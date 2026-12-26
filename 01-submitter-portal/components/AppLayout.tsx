@@ -5,6 +5,7 @@ import { useRouter } from 'next/router'
 import Icon from './Icon'
 import Modal from './Modal'
 import StatusBadge from './StatusBadge'
+import UserAvatar from './UserAvatar'
 import { useWorkspace } from './Workspace'
 import { CopyButton } from './UI'
 import { connected, dateText, modelName, request } from '../lib/portal'
@@ -44,6 +45,7 @@ const navigation = [
   {
     label: 'Management',
     items: [
+      ['/profile', 'Profile', 'user'],
       ['/settings', 'Settings', 'settings'],
       ['/help', 'Help & documentation', 'help'],
     ],
@@ -171,7 +173,7 @@ export default function AppLayout({
   const role = user?.role || 'requester'
   const roleLabel = user?.role_label || ROLE_LABELS[role] || role
   const canJoinNode = role === 'worker' || role === 'full_node' || role === 'operator'
-  const initials = (user?.name || user?.email || 'CT').trim().slice(0, 2).toUpperCase()
+  const isGoogleAccount = user?.auth_provider === 'google'
 
   const nav = (
     <>
@@ -183,14 +185,14 @@ export default function AppLayout({
           ComputeTorrent<small>COMPUTE WORKSPACE</small>
         </span>
       </Link>
-      <div className="workspace-switch">
-        <span className="workspace-avatar">{initials}</span>
+      <Link href="/profile" className="workspace-switch" title="Open your profile">
+        <UserAvatar src={user?.avatar_url} name={user?.name} email={user?.email} size={32} shape="rounded" />
         <div style={{ minWidth: 0 }}>
           <div style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{user?.name || 'Private workspace'}</div>
           <small>{roleLabel}</small>
         </div>
         <span className="workspace-tag">{role === 'full_node' ? 'FULL' : role === 'worker' ? 'NODE' : 'USER'}</span>
-      </div>
+      </Link>
       <nav aria-label="Main navigation">
         {navigation.map((group) => (
           <div className="nav-group" key={group.label}>
@@ -294,16 +296,37 @@ export default function AppLayout({
               {failures.length + errors.length > 0 && <i />}
             </button>
             <details className="account-menu">
-              <summary aria-label="Account menu">
-                <span className="avatar">{initials.slice(0, 1)}</span>
+              <summary aria-label="Account menu" className="account-trigger">
+                <UserAvatar src={user?.avatar_url} name={user?.name} email={user?.email} size={32} shape="circle" />
               </summary>
               <div className="account-popover">
-                <strong>{user?.name || 'Workspace account'}</strong>
-                <p>
-                  {user?.email || 'Signed in'} · {roleLabel}
-                </p>
-                <Link href="/hub">Download &amp; Access Hub</Link>
-                <Link href="/settings">Workspace settings</Link>
+                <div className="account-popover-head">
+                  <UserAvatar src={user?.avatar_url} name={user?.name} email={user?.email} size={40} shape="circle" />
+                  <div style={{ minWidth: 0 }}>
+                    <strong style={{ display: 'block', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                      {user?.name || 'Workspace account'}
+                    </strong>
+                    <p style={{ margin: '2px 0 0', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                      {user?.email || 'Signed in'}
+                    </p>
+                  </div>
+                </div>
+                <div className="account-popover-meta">
+                  <span className="badge">{roleLabel}</span>
+                  {isGoogleAccount && <span className="badge positive">Google</span>}
+                </div>
+                <Link href="/profile">
+                  <Icon name="user" size={15} />
+                  My Profile
+                </Link>
+                <Link href="/hub">
+                  <Icon name="download" size={15} />
+                  Download &amp; Access Hub
+                </Link>
+                <Link href="/settings">
+                  <Icon name="settings" size={15} />
+                  Workspace settings
+                </Link>
                 <button
                   onClick={async () => {
                     try {

@@ -12,6 +12,9 @@ export type SessionUser = {
   name: string
   role: UserRole
   role_label?: string
+  avatar_url?: string | null
+  auth_provider?: string
+  created_at?: string | null
 }
 
 export type SessionInfo = {

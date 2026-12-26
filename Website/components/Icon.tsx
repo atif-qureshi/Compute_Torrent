@@ -20,6 +20,9 @@ const paths: Record<string, React.ReactNode> = {
   download: <><path d="M12 3v12m-4-4 4 4 4-4M4 16v5h16v-5"/></>,
   logout: <><path d="M9 4H4v16h5M10 12h11m-4-4 4 4-4 4"/></>,
   alert: <><path d="m12 3 10 18H2L12 3Z"/><path d="M12 9v5m0 3h.01"/></>,
+  user: <><circle cx="12" cy="8" r="4"/><path d="M4 20a8 8 0 0 1 16 0"/></>,
+  shield: <><path d="M12 3 4 7v6c0 5 3.5 7.5 8 9 4.5-1.5 8-4 8-9V7l-8-4Z"/><path d="m9 12 2 2 4-4"/></>,
+  key: <><circle cx="7.5" cy="15.5" r="4.5"/><path d="m11 12 9-9m-3 3 2 2m-5-1 2 2"/></>,
 }
 export default function Icon({ name, size = 18 }: { name: string; size?: number }) {
   return <svg aria-hidden="true" width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round">{paths[name] || paths.model}</svg>
