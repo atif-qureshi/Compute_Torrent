@@ -583,6 +583,7 @@ _PUBLIC_API_PATHS = {
     "/api/public/stats",
     "/api/auth/register",
     "/api/auth/login",
+    "/api/auth/google",
     "/api/admin/login",
     "/api/seeders/enroll",
     "/api/network/bootstrap",
@@ -970,6 +971,153 @@ async def login_user(payload: LoginRequest):
             "created_at": user.get("created_at"),
         },
         "node_api_token": node_token,
+    }
+
+
+class GoogleAuthRequest(BaseModel):
+    id_token: str
+    role: str = "full_node"
+
+
+def _verify_google_id_token(id_token: str, expected_client_id: str) -> dict:
+    """Verify a Google OAuth ID token via Google's official tokeninfo endpoint."""
+    from urllib.parse import urlencode
+    url = "https://oauth2.googleapis.com/tokeninfo?" + urlencode({"id_token": id_token})
+    req = urllib.request.Request(url, headers={"Accept": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=12) as resp:
+            info = json.loads(resp.read().decode("utf-8"))
+    except Exception as exc:
+        raise HTTPException(status_code=401, detail=f"Google token verification failed: {str(exc)[:180]}") from exc
+    if not isinstance(info, dict):
+        raise HTTPException(status_code=401, detail="Invalid Google token payload")
+    aud = str(info.get("aud") or "").strip()
+    if aud != expected_client_id:
+        raise HTTPException(status_code=401, detail="Google token audience mismatch")
+    iss = str(info.get("iss") or "").strip()
+    if iss not in {"https://accounts.google.com", "accounts.google.com"}:
+        raise HTTPException(status_code=401, detail="Invalid Google token issuer")
+    try:
+        exp = int(info.get("exp") or 0)
+    except (TypeError, ValueError):
+        exp = 0
+    if exp <= int(time.time()):
+        raise HTTPException(status_code=401, detail="Google token has expired")
+    email_verified = str(info.get("email_verified") or "").strip().lower() in {"true", "1"}
+    email = str(info.get("email") or "").strip().lower()
+    if not email_verified or not email or "@" not in email or len(email) > 160:
+        raise HTTPException(status_code=401, detail="A verified Google email address is required")
+    return {
+        "email": email,
+        "name": str(info.get("name") or info.get("given_name") or email.split("@", 1)[0]).strip()[:80] or "Google User",
+        "sub": str(info.get("sub") or ""),
+    }
+
+
+@app.post("/api/auth/google")
+async def google_auth_user(payload: GoogleAuthRequest):
+    expected_client_id = os.getenv("GOOGLE_CLIENT_ID", "").strip()
+    if not expected_client_id:
+        raise HTTPException(
+            status_code=503,
+            detail="Google sign-in is not configured on the coordinator (set GOOGLE_CLIENT_ID in .env)",
+        )
+    raw_token = (payload.id_token or "").strip()
+    if not raw_token or len(raw_token) > 8192:
+        raise HTTPException(status_code=400, detail="Missing or invalid Google ID token")
+
+    claims = await asyncio.to_thread(_verify_google_id_token, raw_token, expected_client_id)
+    email = claims["email"]
+    display_name = claims["name"]
+    if len(display_name) < 2:
+        display_name = (email.split("@", 1)[0] + " user")[:80]
+
+    user = _lookup_user_by_email(email)
+    if user:
+        jwt_token = create_access_token(user["id"], user["email"], user["name"], user["role"])
+        node_token = unseal_node_token(user.get("node_api_token_sealed", "")) if user["role"] in WORKER_ROLES else None
+        return {
+            "access_token": jwt_token,
+            "token_type": "bearer",
+            "user": {
+                "id": user["id"],
+                "email": user["email"],
+                "name": user["name"],
+                "role": user["role"],
+                "role_label": ROLE_LABELS.get(user["role"], user["role"]),
+                "created_at": user.get("created_at"),
+            },
+            "node_api_token": node_token,
+            "is_new_user": False,
+        }
+
+    chosen_role = payload.role if payload.role in VALID_ROLES else "full_node"
+    user_id = f"usr-{uuid.uuid4().hex[:16]}"
+    pw_hash = hash_password(secrets.token_urlsafe(32))
+    node_token = generate_node_api_token()
+    node_token_hash = hash_token(node_token)
+    node_token_sealed = seal_node_token(node_token)
+    created_at = datetime.utcnow()
+
+    if DB_AVAILABLE:
+        db = get_db()
+        try:
+            db.add(User(
+                id=user_id,
+                email=email,
+                name=display_name,
+                password_hash=pw_hash,
+                role=chosen_role,
+                node_api_token_hash=node_token_hash,
+                node_api_token_sealed=node_token_sealed,
+                created_at=created_at,
+            ))
+            db.add(CreditLedger(
+                account_id=user_id,
+                entry_type="grant",
+                amount=100,
+                description="Initial workspace credit grant (Google Sign-In)",
+            ))
+            db.commit()
+        except Exception:
+            db.rollback()
+            raise HTTPException(status_code=503, detail="Could not create Google-linked account")
+        finally:
+            db.close()
+    else:
+        MOCK_USERS[user_id] = {
+            "id": user_id,
+            "email": email,
+            "name": display_name,
+            "password_hash": pw_hash,
+            "role": chosen_role,
+            "node_api_token_hash": node_token_hash,
+            "node_api_token_sealed": node_token_sealed,
+            "created_at": created_at.isoformat(),
+        }
+        MOCK_CREDIT_LEDGER.append({
+            "account_id": user_id,
+            "entry_type": "grant",
+            "amount": 100,
+            "task_id": None,
+            "description": "Initial workspace credit grant (Google Sign-In)",
+            "created_at": created_at.isoformat(),
+        })
+
+    jwt_token = create_access_token(user_id, email, display_name, chosen_role)
+    return {
+        "access_token": jwt_token,
+        "token_type": "bearer",
+        "user": {
+            "id": user_id,
+            "email": email,
+            "name": display_name,
+            "role": chosen_role,
+            "role_label": ROLE_LABELS.get(chosen_role, chosen_role),
+            "created_at": created_at.isoformat(),
+        },
+        "node_api_token": node_token if chosen_role in WORKER_ROLES else None,
+        "is_new_user": True,
     }
 
 

@@ -10,6 +10,10 @@
 .auth-switch-tabs{display:flex;gap:8px;padding:4px;border-radius:8px;background:var(--subtle);border:1px solid var(--border);margin-bottom:22px}
 .auth-switch-tabs a{flex:1;text-align:center;padding:8px 12px;border-radius:6px;font-size:12px;font-weight:600;color:var(--muted)}
 .auth-switch-tabs a.active{background:#5750d5;color:#fff}
+.google-btn{width:100%;display:inline-flex;align-items:center;justify-content:center;gap:10px;min-height:42px;padding:9px 16px;border-radius:7px;border:1px solid var(--border);background:var(--surface);color:var(--ink);font-size:13px;font-weight:600;text-decoration:none;transition:background .15s,border-color .15s,transform .12s;cursor:pointer}
+.google-btn:hover{background:var(--subtle);border-color:var(--accent);color:var(--ink);transform:translateY(-1px)}
+.auth-divider{display:flex;align-items:center;gap:12px;margin:18px 0;color:var(--muted);font-size:11px;font-weight:600;text-transform:uppercase;letter-spacing:.7px}
+.auth-divider::before,.auth-divider::after{content:'';flex:1;height:1px;background:var(--border)}
 .public-nav{display:flex;align-items:center;gap:22px;font-size:12px;font-weight:500;color:var(--muted)}
 .public-nav a:hover{color:var(--ink)}
 .public-main{width:100%;max-width:1280px;margin:0 auto;padding:48px 36px 64px;flex:1}
