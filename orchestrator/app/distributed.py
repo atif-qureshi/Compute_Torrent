@@ -23,6 +23,8 @@ CATALOG = {
     "TinyLlama/TinyLlama-1.1B-Chat-v1.0": {"layers": 22, "hidden_size": 2048, "label": "TinyLlama 1.1B Chat · High accuracy"},
     "openlm-research/open_llama_3b_v2": {"layers": 26, "hidden_size": 3200, "label": "OpenLLaMA 3B v2 · Llama architecture"},
     "HuggingFaceTB/SmolLM-1.7B": {"layers": 24, "hidden_size": 2048, "label": "SmolLM 1.7B · Llama · 2 safetensors shards"},
+    "bigscience/bloom-7b1": {"layers": 30, "hidden_size": 4096, "label": "BLOOM 7.1B · Sharded (2 safetensors, 13.2 GB)"},
+    "unsloth/Llama-3.2-3B-Instruct": {"layers": 28, "hidden_size": 3072, "label": "Llama 3.2 3B Instruct · Sharded (2 safetensors, 6.0 GB)"},
 }
 PETALS_NETWORK_REVISION = 2
 PETALS_CAPACITY_PROTOCOL = 2
@@ -1537,7 +1539,14 @@ def install(app, manager, get_user_models=None, get_node_owner=None, event_cb=No
                         set([s["peer_id"] for s in job["plan"]] + pool_manager.allowed_peer_ids(pool_id))
                     )
                 store.save(job)
-                await asyncio.to_thread(gateway, "/jobs", job)
+                gateway_job = {
+                    **job,
+                    "spec": {
+                        **job["spec"],
+                        "model_id": job["spec"].get("source_identifier") or job["spec"]["model_id"],
+                    },
+                }
+                await asyncio.to_thread(gateway, "/jobs", gateway_job)
                 deadline = time.monotonic() + 3600
                 failed_mid_node = None
                 mid_error = None

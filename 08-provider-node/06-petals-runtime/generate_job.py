@@ -410,11 +410,12 @@ def _execute(job, progress, managers):
     from petals import AutoDistributedModelForCausalLM
 
     spec = job["spec"]
+    repo_id = spec.get("source_identifier") or spec["model_id"]
     revision = spec.get("revision") if spec.get("revision") != "main" else None
     weights_bytes = int(spec.get("weights_bytes") or 0)
     torch.set_num_threads(2)
 
-    client_source = spec["model_id"]
+    client_source = repo_id
     client_revision = revision
     client_total_bytes = weights_bytes
     used_client_slice = False
@@ -431,7 +432,7 @@ def _execute(job, progress, managers):
 
     try:
         prefetched = prefetch_client_non_layer_weights(
-            spec["model_id"],
+            repo_id,
             revision or "main",
             on_progress=_emit_client_slice_progress,
         )
@@ -447,10 +448,10 @@ def _execute(job, progress, managers):
     dl_thread = None
 
     def watch_download():
-        last_bytes = _model_cache_bytes(spec["model_id"])
+        last_bytes = _model_cache_bytes(repo_id)
         last_t = time.perf_counter()
         while not stop_dl_watch.is_set():
-            now_bytes = _model_cache_bytes(spec["model_id"])
+            now_bytes = _model_cache_bytes(repo_id)
             now_t = time.perf_counter()
             dt = max(now_t - last_t, 0.001)
             speed_bps = max(0, int((now_bytes - last_bytes) / dt))
@@ -469,7 +470,7 @@ def _execute(job, progress, managers):
 
     if not used_client_slice:
         _emit(progress, "downloading_model", {
-            "downloaded_bytes": _model_cache_bytes(spec["model_id"]),
+            "downloaded_bytes": _model_cache_bytes(repo_id),
             "total_bytes": weights_bytes or None,
             "percent": 0 if weights_bytes else None,
             "elapsed_seconds": 0.0,
@@ -477,7 +478,7 @@ def _execute(job, progress, managers):
         dl_thread = threading.Thread(target=watch_download, daemon=True)
         dl_thread.start()
     try:
-        tokenizer = AutoTokenizer.from_pretrained(spec["model_id"], revision=revision, trust_remote_code=False)
+        tokenizer = AutoTokenizer.from_pretrained(repo_id, revision=revision, trust_remote_code=False)
         model = AutoDistributedModelForCausalLM.from_pretrained(
             client_source,
             revision=client_revision,
@@ -501,7 +502,7 @@ def _execute(job, progress, managers):
 
     model.eval()
     _emit(progress, "connecting_layers", {
-        "downloaded_bytes": client_total_bytes if used_client_slice else _model_cache_bytes(spec["model_id"]),
+        "downloaded_bytes": client_total_bytes if used_client_slice else _model_cache_bytes(repo_id),
         "total_bytes": client_total_bytes or None,
         "percent": 100 if client_total_bytes else None,
         "elapsed_seconds": round(time.perf_counter() - started, 1),
@@ -553,7 +554,7 @@ def _execute(job, progress, managers):
     log_probs = []
     finite_logit_steps = 0
 
-    formatted_prompt, prompt_mode = _format_prompt(spec["model_id"], tokenizer, spec["prompt"])
+    formatted_prompt, prompt_mode = _format_prompt(repo_id, tokenizer, spec["prompt"])
 
     def build_live_metrics(output_ids, gen_elapsed, prefill_sec):
         count = len(output_ids)
@@ -733,7 +734,7 @@ def _execute(job, progress, managers):
             "elapsed_seconds": round(time.perf_counter() - started, 2),
         })
         reference = AutoModelForCausalLM.from_pretrained(
-            spec["model_id"],
+            repo_id,
             revision=revision,
             torch_dtype=torch.float32,
             trust_remote_code=False,
