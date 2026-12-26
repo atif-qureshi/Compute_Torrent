@@ -645,6 +645,9 @@ def _execute(job, progress, managers):
 
                 step_logits = logits[0, -1].float()
                 filtered_logits = _block_repeated_ngrams(prompt_ids + output, step_logits, ngram_size=3)
+                if len(output) == 0 and limit > 1 and tokenizer.eos_token_id is not None:
+                    filtered_logits = filtered_logits.clone()
+                    filtered_logits[tokenizer.eos_token_id] = float("-inf")
                 token = int(filtered_logits.argmax())
                 try:
                     if bool(torch.isfinite(step_logits).all().item()):
