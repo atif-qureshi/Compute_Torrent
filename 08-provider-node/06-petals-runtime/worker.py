@@ -60,19 +60,33 @@ def main():
     proc = None
     relay_handle = None
     cancelled = threading.Event()
-    def stop(*_):
+    stop_reason = ["Provider lease expired or layer task was stopped"]
+    def stop(*args):
+        if args and not cancelled.is_set():
+            stop_reason[0] = "Layer task stopped by coordinator"
         cancelled.set()
         if proc is not None and proc.poll() is None:
             proc.terminate()
     signal.signal(signal.SIGTERM, stop)
+    def _read_lease_ts():
+        for _ in range(3):
+            try:
+                raw = Path("/state/lease").read_text().strip()
+                if raw:
+                    return float(raw)
+            except (OSError, ValueError):
+                pass
+            time.sleep(0.2)
+        return None
     def lease_watchdog():
         while not cancelled.is_set():
-            try:
-                valid = (time.time() - float(Path("/state/lease").read_text()) < 90
-                         and not (relay_handle and relay_handle.failed.is_set()))
-            except (OSError, ValueError):
-                valid = False
-            if not valid:
+            if relay_handle and relay_handle.failed.is_set():
+                stop_reason[0] = "WSS relay connection dropped while loading or serving layers"
+                stop()
+                return
+            lease_ts = _read_lease_ts()
+            if lease_ts is None or (time.time() - lease_ts) >= 150:
+                stop_reason[0] = "Provider lease expired (host heartbeat paused >150s)"
                 stop()
                 return
             time.sleep(5)
@@ -126,7 +140,7 @@ def main():
         if proc is not None and proc.poll() is None:
             proc.terminate()
         if cancelled.is_set():
-            state.update(status="stopped", error="Provider lease expired or layer task was stopped")
+            state.update(status="stopped", error=stop_reason[0])
         cancelled.set()
         if relay_handle:
             relay_handle.stop()

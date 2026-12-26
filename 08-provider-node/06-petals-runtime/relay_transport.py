@@ -246,8 +246,8 @@ class Worker:
     async def run(self):
         async with NoRedirect(self.lease["url"], ssl=self.tls,
                 extra_headers={"Authorization": "Bearer " + self.lease["token"]},
-                max_size=FRAME, max_queue=4, open_timeout=15, close_timeout=5,
-                ping_interval=15, ping_timeout=30) as ws:
+                max_size=FRAME, max_queue=4, open_timeout=20, close_timeout=5,
+                ping_interval=15, ping_timeout=90) as ws:
             if await asyncio.wait_for(ws.recv(), 15) != b"CT_RELAY_1":
                 raise ValueError("Unexpected relay protocol")
             mux = Mux(ws, self.target, initiator_even=False)
@@ -259,4 +259,4 @@ class Worker:
 
 async def serve_broker(broker, host="0.0.0.0", port=8003, tls=None):
     return await serve(broker.accept, host, port, ssl=tls, max_size=FRAME,
-                       max_queue=4, ping_interval=15, ping_timeout=30, close_timeout=5)
+                       max_queue=4, ping_interval=15, ping_timeout=90, close_timeout=5)

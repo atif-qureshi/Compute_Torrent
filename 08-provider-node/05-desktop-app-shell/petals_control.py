@@ -114,6 +114,12 @@ def compute_stage_progress(
     return payload
 
 
+def _write_lease(path: Path) -> None:
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(str(time.time()), encoding="utf-8")
+    tmp.replace(path)
+
+
 class PetalsControl:
     def __init__(self, root, host_port=31330):
         self.root = Path(root) / "petals"
@@ -189,7 +195,7 @@ class PetalsControl:
         (folder / "capacity-request.json").write_text(json.dumps({
             "spec": data["spec"], "device": device, "cpu_limit": cpu_limit, "memory_gb": memory_gb}))
         self.capacity_job_id = job_id
-        (folder / "capacity-lease").write_text(str(time.time()))
+        _write_lease(folder / "capacity-lease")
         name = "ct-capacity-" + job_id[:12] + "-" + hashlib.sha256(str(self.root).encode()).hexdigest()[:8]
         args = ["docker", "run", "--rm", "--name", name, "--memory", f"{memory_gb}g",
                 "--cpus", str(cpu_limit), "--pids-limit", "256", "--init",
@@ -247,7 +253,7 @@ class PetalsControl:
         ):
             folder = self.root / f"pool-{pool_id}"
             if folder.is_dir():
-                (folder / "lease").write_text(str(time.time()))
+                _write_lease(folder / "lease")
             return {"status": "reused", "pool_id": pool_id, "container": self.container}
         self.stop(force=True)
         self.job_id = data.get("job_id") or ("pool-" + pool_id)
@@ -379,7 +385,7 @@ class PetalsControl:
                 "advertise_host": address, "advertise_port": self.host_port,
                 "network_revision": NETWORK_REVISION, "runtime_digest": runtime_digest(stage["device"])}
         (folder / "request.json").write_text(json.dumps(data))
-        (folder / "lease").write_text(str(time.time()))
+        _write_lease(folder / "lease")
         target_image = self._validated_image_id(stage["device"])
         if not target_image:
             target_image = self.install_runtime(stage["device"])
@@ -392,14 +398,15 @@ class PetalsControl:
                 "--mount", f"type=bind,source={folder.resolve()},target=/state",
                 "-v", "computetorrent-petals-cache:/cache",
                 "-v", f"{str((RUNTIME_DIR / 'layer_server.py').resolve())}:/app/layer_server.py:ro",
-                "-v", f"{str((RUNTIME_DIR / 'relay_transport.py').resolve())}:/app/relay_transport.py:ro"]
+                "-v", f"{str((RUNTIME_DIR / 'relay_transport.py').resolve())}:/app/relay_transport.py:ro",
+                "-v", f"{str((RUNTIME_DIR / 'worker.py').resolve())}:/app/worker.py:ro"]
         if same_host:
             args += ["--add-host", "host.docker.internal:host-gateway"]
         if stage["device"] == "cuda":
             args += ["--gpus", "device=0"]
         args += [target_image, "python", "/app/worker.py"]
         # Building a first runtime can take an hour; start the worker with a fresh lease.
-        (folder / "lease").write_text(str(time.time()))
+        _write_lease(folder / "lease")
         command(args, timeout=60)
         self.phase = "loading_model"
 
@@ -420,7 +427,7 @@ class PetalsControl:
         capacity_job = self.capacity_job_id
         if capacity_job:
             if renew:
-                (self.root / capacity_job / "capacity-lease").write_text(str(time.time()))
+                _write_lease(self.root / capacity_job / "capacity-lease")
             return {"job_id": capacity_job, "status": "profiling_capacity"}
         if not self.job_id:
             return {"status": "idle"}
@@ -428,7 +435,7 @@ class PetalsControl:
             return dict(self.failure_status)
         folder = self.root / (f"pool-{self.pool_id}" if self.persistent and self.pool_id else self.job_id)
         if renew:
-            (folder / "lease").write_text(str(time.time()))
+            _write_lease(folder / "lease")
         if self.phase in {"preparing_runtime", "starting_container"}:
             return {"job_id": self.job_id, "status": self.phase, **self.assignment}
         result = {"job_id": self.job_id, "status": "starting"}
