@@ -14,6 +14,7 @@ export type SessionUser = {
   role_label?: string
   avatar_url?: string | null
   auth_provider?: string
+  email_verified?: boolean
   created_at?: string | null
 }
 
@@ -144,4 +145,11 @@ export function upstreamAuthHeader(session: SessionInfo): string | null {
     return `Bearer ${process.env.COMPUTETORRENT_API_TOKEN}`
   }
   return null
+}
+
+export function requestPublicOrigin(req: NextApiRequest): string {
+  const protoHeader = String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim()
+  const hostHeader = String(req.headers['x-forwarded-host'] || req.headers.host || 'localhost:3001').split(',')[0].trim()
+  const proto = protoHeader || 'http'
+  return `${proto}://${hostHeader}`
 }

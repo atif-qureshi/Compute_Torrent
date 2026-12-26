@@ -107,7 +107,14 @@ export default function Login() {
               )}
 
               <label className="field" htmlFor="workspace-password">
-                {operatorMode ? 'Operator workspace password' : 'Password'}
+                <span style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10 }}>
+                  <span>{operatorMode ? 'Operator workspace password' : 'Password'}</span>
+                  {!operatorMode && (
+                    <Link className="text-link" href="/forgot-password" style={{ fontSize: 11 }}>
+                      Forgot password?
+                    </Link>
+                  )}
+                </span>
                 <input
                   id="workspace-password"
                   type="password"

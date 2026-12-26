@@ -11,12 +11,13 @@ from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect, Uplo
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi import Request
 from fastapi.responses import JSONResponse, FileResponse
-from sqlalchemy import create_engine, Column, Integer, String, Float, DateTime, JSON, text
+from sqlalchemy import create_engine, Column, Integer, String, Float, Boolean, DateTime, JSON, text
 from sqlalchemy.ext.declarative import declarative_base
 from sqlalchemy.orm import sessionmaker
 from pydantic import BaseModel
 from typing import Optional, List, Dict, Literal
-from datetime import datetime
+from datetime import datetime, timedelta
+from mailer import is_smtp_configured, send_verification_email, send_password_reset_email
 import json
 import time
 import asyncio
@@ -63,8 +64,19 @@ if DB_AVAILABLE:
         role = Column(String, nullable=False, default="requester")
         avatar_url = Column(String, nullable=True)
         auth_provider = Column(String, nullable=False, default="email")
+        email_verified = Column(Boolean, nullable=False, default=False)
         node_api_token_hash = Column(String, unique=True, index=True, nullable=False)
         node_api_token_sealed = Column(String, nullable=False)
+        created_at = Column(DateTime, default=datetime.utcnow)
+
+    class AuthToken(Base):
+        __tablename__ = "auth_tokens"
+        id = Column(String, primary_key=True, index=True)
+        user_id = Column(String, index=True, nullable=False)
+        purpose = Column(String, index=True, nullable=False)
+        token_hash = Column(String, unique=True, index=True, nullable=False)
+        expires_at = Column(DateTime, nullable=False)
+        used_at = Column(DateTime, nullable=True)
         created_at = Column(DateTime, default=datetime.utcnow)
 
     class UserModel(Base):
@@ -151,6 +163,7 @@ if DB_AVAILABLE:
             conn.execute(text("ALTER TABLE seeders ADD COLUMN IF NOT EXISTS latency_ms DOUBLE PRECISION"))
             conn.execute(text("ALTER TABLE users ADD COLUMN IF NOT EXISTS avatar_url VARCHAR"))
             conn.execute(text("ALTER TABLE users ADD COLUMN IF NOT EXISTS auth_provider VARCHAR NOT NULL DEFAULT 'email'"))
+            conn.execute(text("ALTER TABLE users ADD COLUMN IF NOT EXISTS email_verified BOOLEAN NOT NULL DEFAULT TRUE"))
         print("✅ Database tables created and migrated")
     except Exception as e:
         print(f"[WARN] Table creation warning: {e}")
@@ -164,6 +177,8 @@ MOCK_CREDIT_LEDGER = []
 MOCK_SEEDER_CREDENTIALS = {}
 MOCK_USERS = {}
 MOCK_USER_MODELS = {}
+MOCK_AUTH_TOKENS = {}
+_EMAIL_RATE_LIMITS: Dict[str, float] = {}
 
 # Pydantic models
 class TaskCreate(BaseModel):
@@ -463,17 +478,46 @@ def valid_api_token(value: Optional[str]) -> bool:
     return hmac.compare_digest(value[7:].strip(), API_TOKEN)
 
 
+_SAFE_AVATAR_PATH_RE = re.compile(r"^/api/avatars/[A-Za-z0-9._-]{1,120}\.(png|jpg|jpeg|webp|gif)$")
+_SAFE_AVATAR_FILE_RE = re.compile(r"^[A-Za-z0-9._-]{1,120}\.(png|jpg|jpeg|webp|gif)$")
+_AVATAR_MAX_BYTES = 3 * 1024 * 1024
+_AVATAR_MIME_BY_EXT = {
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".webp": "image/webp",
+    ".gif": "image/gif",
+}
+
+
+def _detect_avatar_image(data: bytes) -> Optional[tuple]:
+    """Validate uploaded image magic bytes and return (ext, mime_type)."""
+    if len(data) < 12:
+        return None
+    if data.startswith(b"\x89PNG\r\n\x1a\n"):
+        return (".png", "image/png")
+    if data.startswith(b"\xff\xd8\xff"):
+        return (".jpg", "image/jpeg")
+    if data.startswith(b"GIF87a") or data.startswith(b"GIF89a"):
+        return (".gif", "image/gif")
+    if data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return (".webp", "image/webp")
+    return None
+
+
 def _sanitize_avatar_url(value: Optional[str]) -> Optional[str]:
     if not value or not isinstance(value, str):
         return None
     cleaned = value.strip()
-    if not cleaned:
-        return None
-    if len(cleaned) > 512 or not cleaned.startswith("https://"):
+    if not cleaned or len(cleaned) > 512:
         return None
     if any(ch.isspace() or ord(ch) < 32 for ch in cleaned):
         return None
-    return cleaned
+    if cleaned.startswith("https://"):
+        return cleaned
+    if _SAFE_AVATAR_PATH_RE.fullmatch(cleaned):
+        return cleaned
+    return None
 
 
 def _serialize_user(user: dict) -> dict:
@@ -485,6 +529,7 @@ def _serialize_user(user: dict) -> dict:
         "role_label": ROLE_LABELS.get(user["role"], user["role"]),
         "avatar_url": user.get("avatar_url"),
         "auth_provider": user.get("auth_provider") or "email",
+        "email_verified": bool(user.get("email_verified", False)),
         "created_at": user.get("created_at"),
     }
 
@@ -503,6 +548,7 @@ def _lookup_user_by_id(user_id: str) -> Optional[dict]:
                 "role": u.role,
                 "avatar_url": getattr(u, "avatar_url", None),
                 "auth_provider": getattr(u, "auth_provider", None) or "email",
+                "email_verified": bool(getattr(u, "email_verified", False)),
                 "password_hash": u.password_hash,
                 "node_api_token_hash": u.node_api_token_hash,
                 "node_api_token_sealed": u.node_api_token_sealed,
@@ -528,6 +574,7 @@ def _lookup_user_by_email(email: str) -> Optional[dict]:
                 "role": u.role,
                 "avatar_url": getattr(u, "avatar_url", None),
                 "auth_provider": getattr(u, "auth_provider", None) or "email",
+                "email_verified": bool(getattr(u, "email_verified", False)),
                 "password_hash": u.password_hash,
                 "node_api_token_hash": u.node_api_token_hash,
                 "node_api_token_sealed": u.node_api_token_sealed,
@@ -617,6 +664,9 @@ _PUBLIC_API_PATHS = {
     "/api/public/stats",
     "/api/auth/register",
     "/api/auth/login",
+    "/api/auth/forgot-password",
+    "/api/auth/reset-password",
+    "/api/auth/verify-email",
     "/api/admin/login",
     "/api/seeders/enroll",
     "/api/network/bootstrap",
@@ -628,7 +678,9 @@ _PUBLIC_API_PATHS = {
 
 @app.middleware("http")
 async def protect_api(request: Request, call_next):
-    if request.url.path.startswith("/api/") and request.url.path not in _PUBLIC_API_PATHS:
+    path = request.url.path
+    is_public_avatar = request.method == "GET" and path.startswith("/api/avatars/")
+    if path.startswith("/api/") and path not in _PUBLIC_API_PATHS and not is_public_avatar:
         principal = _resolve_principal(request)
         if not principal:
             return JSONResponse({"detail": "A valid bearer token or user session is required"}, status_code=401)
@@ -736,6 +788,114 @@ USER_MODELS_DIR = Path(
         str(Path(os.getenv("COMPUTETORRENT_SWARM_DATA", "/data")) / "user_models"),
     )
 ).resolve()
+
+USER_AVATARS_DIR = Path(
+    os.getenv(
+        "COMPUTETORRENT_USER_AVATARS_DIR",
+        str(Path(os.getenv("COMPUTETORRENT_SWARM_DATA", "/data")) / "user_avatars"),
+    )
+).resolve()
+
+
+def _public_web_url(request: Optional[Request] = None, explicit_origin: Optional[str] = None) -> str:
+    configured = (os.getenv("PUBLIC_WEB_URL") or os.getenv("COMPUTETORRENT_PUBLIC_WEB_URL") or "").strip().rstrip("/")
+    if configured.startswith(("http://", "https://")):
+        return configured
+    if explicit_origin and isinstance(explicit_origin, str):
+        candidate = explicit_origin.strip().rstrip("/")
+        if candidate.startswith(("http://", "https://")) and len(candidate) <= 200 and " " not in candidate:
+            return candidate
+    if request is not None:
+        origin = (request.headers.get("x-public-origin") or request.headers.get("origin") or "").strip().rstrip("/")
+        if origin.startswith(("http://", "https://")) and len(origin) <= 200:
+            return origin
+    return "http://localhost:3001"
+
+
+def _delete_local_avatar_file(avatar_url: Optional[str]) -> None:
+    if not avatar_url or not avatar_url.startswith("/api/avatars/"):
+        return
+    filename = avatar_url[len("/api/avatars/"):]
+    if not _SAFE_AVATAR_FILE_RE.fullmatch(filename):
+        return
+    target = (USER_AVATARS_DIR / filename).resolve()
+    if USER_AVATARS_DIR in target.parents and target.is_file():
+        try:
+            target.unlink()
+        except OSError:
+            pass
+
+
+def _create_auth_token(user_id: str, purpose: str, ttl_minutes: int) -> str:
+    raw_token = secrets.token_urlsafe(32)
+    token_digest = hash_token(raw_token)
+    now = datetime.utcnow()
+    expires_at = now + timedelta(minutes=ttl_minutes)
+    token_id = f"tok-{uuid.uuid4().hex[:16]}"
+    if DB_AVAILABLE:
+        db = get_db()
+        try:
+            db.query(AuthToken).filter(
+                AuthToken.user_id == user_id,
+                AuthToken.purpose == purpose,
+                AuthToken.used_at.is_(None),
+            ).update({"used_at": now})
+            db.add(AuthToken(
+                id=token_id,
+                user_id=user_id,
+                purpose=purpose,
+                token_hash=token_digest,
+                expires_at=expires_at,
+                created_at=now,
+            ))
+            db.commit()
+        except Exception:
+            db.rollback()
+            raise HTTPException(status_code=503, detail="Could not issue security token")
+        finally:
+            db.close()
+    else:
+        for existing in MOCK_AUTH_TOKENS.values():
+            if existing["user_id"] == user_id and existing["purpose"] == purpose and existing["used_at"] is None:
+                existing["used_at"] = now
+        MOCK_AUTH_TOKENS[token_digest] = {
+            "id": token_id,
+            "user_id": user_id,
+            "purpose": purpose,
+            "token_hash": token_digest,
+            "expires_at": expires_at,
+            "used_at": None,
+            "created_at": now,
+        }
+    return raw_token
+
+
+def _consume_auth_token(raw_token: str, purpose: str) -> Optional[str]:
+    cleaned = (raw_token or "").strip()
+    if not cleaned or len(cleaned) > 256:
+        return None
+    token_digest = hash_token(cleaned)
+    now = datetime.utcnow()
+    if DB_AVAILABLE:
+        db = get_db()
+        try:
+            row = db.query(AuthToken).filter(
+                AuthToken.token_hash == token_digest,
+                AuthToken.purpose == purpose,
+            ).first()
+            if not row or row.used_at is not None or row.expires_at < now:
+                return None
+            row.used_at = now
+            user_id = row.user_id
+            db.commit()
+            return user_id
+        finally:
+            db.close()
+    row = MOCK_AUTH_TOKENS.get(token_digest)
+    if not row or row["purpose"] != purpose or row["used_at"] is not None or row["expires_at"] < now:
+        return None
+    row["used_at"] = now
+    return row["user_id"]
 
 
 def _list_user_models_for_owner(owner_user_id: str) -> list:
@@ -902,7 +1062,7 @@ async def public_network_stats():
 
 
 @app.post("/api/auth/register")
-async def register_user(payload: RegisterRequest):
+async def register_user(payload: RegisterRequest, request: Request):
     email = payload.email.strip().lower()
     name = payload.name.strip()
     if not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", email) or len(email) > 160:
@@ -934,6 +1094,7 @@ async def register_user(payload: RegisterRequest):
                 role=payload.role,
                 avatar_url=None,
                 auth_provider="email",
+                email_verified=False,
                 node_api_token_hash=node_token_hash,
                 node_api_token_sealed=node_token_sealed,
                 created_at=created_at,
@@ -959,6 +1120,7 @@ async def register_user(payload: RegisterRequest):
             "role": payload.role,
             "avatar_url": None,
             "auth_provider": "email",
+            "email_verified": False,
             "node_api_token_hash": node_token_hash,
             "node_api_token_sealed": node_token_sealed,
             "created_at": created_at.isoformat(),
@@ -972,6 +1134,15 @@ async def register_user(payload: RegisterRequest):
             "created_at": created_at.isoformat(),
         })
 
+    verification_sent = False
+    try:
+        verify_token = _create_auth_token(user_id, "verify_email", ttl_minutes=60 * 24)
+        verify_url = f"{_public_web_url(request)}/verify-email?token={verify_token}"
+        delivery = await asyncio.to_thread(send_verification_email, email, name, verify_url)
+        verification_sent = bool(delivery.get("sent"))
+    except Exception as exc:
+        print(f"[WARN] Could not dispatch signup verification email: {exc}")
+
     jwt_token = create_access_token(user_id, email, name, payload.role)
     return {
         "access_token": jwt_token,
@@ -983,9 +1154,12 @@ async def register_user(payload: RegisterRequest):
             "role": payload.role,
             "avatar_url": None,
             "auth_provider": "email",
+            "email_verified": False,
             "created_at": created_at.isoformat(),
         }),
         "node_api_token": node_token if payload.role in WORKER_ROLES else None,
+        "verification_email_sent": verification_sent,
+        "smtp_configured": is_smtp_configured(),
     }
 
 
@@ -1016,6 +1190,24 @@ class ChangePasswordRequest(BaseModel):
     new_password: str
 
 
+class ForgotPasswordRequest(BaseModel):
+    email: str
+    origin: Optional[str] = None
+
+
+class ResetPasswordRequest(BaseModel):
+    token: str
+    new_password: str
+
+
+class VerifyEmailRequest(BaseModel):
+    token: str
+
+
+class SendVerificationRequest(BaseModel):
+    origin: Optional[str] = None
+
+
 @app.get("/api/auth/me")
 async def auth_me(request: Request):
     principal = _current_principal(request)
@@ -1029,8 +1221,10 @@ async def auth_me(request: Request):
                 "role_label": ROLE_LABELS["operator"],
                 "avatar_url": None,
                 "auth_provider": "operator",
+                "email_verified": True,
             },
             "node_api_token": SEEDER_ENROLLMENT_TOKEN or None,
+            "smtp_configured": is_smtp_configured(),
         }
     user = _lookup_user_by_id(principal.user_id)
     if not user:
@@ -1039,7 +1233,253 @@ async def auth_me(request: Request):
     return {
         "user": _serialize_user(user),
         "node_api_token": node_token,
+        "smtp_configured": is_smtp_configured(),
     }
+
+
+@app.post("/api/auth/send-verification")
+async def send_verification(request: Request, payload: Optional[SendVerificationRequest] = None):
+    principal = _current_principal(request)
+    if principal.is_operator:
+        return {"status": "ok", "message": "Operator account is already verified.", "sent": False}
+    user = _lookup_user_by_id(principal.user_id)
+    if not user:
+        raise HTTPException(status_code=404, detail="Account not found")
+    if user.get("email_verified"):
+        return {"status": "ok", "message": "Your email address is already verified.", "sent": False}
+
+    rl_key = f"verify:{user['id']}"
+    now_ts = time.monotonic()
+    last_sent = _EMAIL_RATE_LIMITS.get(rl_key, 0.0)
+    if now_ts - last_sent < 45.0:
+        wait_s = int(45 - (now_ts - last_sent)) + 1
+        raise HTTPException(status_code=429, detail=f"Please wait {wait_s}s before requesting another verification email.")
+    _EMAIL_RATE_LIMITS[rl_key] = now_ts
+
+    token = _create_auth_token(user["id"], "verify_email", ttl_minutes=60 * 24)
+    origin = payload.origin if payload else None
+    verify_url = f"{_public_web_url(request, origin)}/verify-email?token={token}"
+    delivery = await asyncio.to_thread(send_verification_email, user["email"], user["name"], verify_url)
+
+    if delivery["sent"]:
+        return {
+            "status": "ok",
+            "sent": True,
+            "smtp_configured": True,
+            "message": f"Verification email sent to {user['email']}. Check your inbox or spam folder.",
+        }
+    if delivery["mode"] == "disabled":
+        return {
+            "status": "ok",
+            "sent": False,
+            "smtp_configured": False,
+            "message": "SMTP is not configured on the coordinator yet. Add SMTP_HOST, SMTP_PORT, SMTP_USER, SMTP_PASS, and SMTP_FROM in .env to deliver emails.",
+        }
+    raise HTTPException(status_code=502, detail=f"SMTP delivery failed: {delivery.get('error') or 'unknown error'}")
+
+
+@app.post("/api/auth/verify-email")
+async def verify_email(payload: VerifyEmailRequest):
+    user_id = _consume_auth_token(payload.token, "verify_email")
+    if not user_id:
+        raise HTTPException(status_code=400, detail="Verification link is invalid or has expired. Request a new one from your Profile page.")
+    if DB_AVAILABLE:
+        db = get_db()
+        try:
+            row = db.query(User).filter(User.id == user_id).first()
+            if not row:
+                raise HTTPException(status_code=404, detail="Account not found")
+            row.email_verified = True
+            db.commit()
+        finally:
+            db.close()
+    elif user_id in MOCK_USERS:
+        MOCK_USERS[user_id]["email_verified"] = True
+    return {"status": "ok", "message": "Email address verified successfully."}
+
+
+@app.post("/api/auth/forgot-password")
+async def forgot_password(payload: ForgotPasswordRequest, request: Request):
+    email = payload.email.strip().lower()
+    if not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", email) or len(email) > 160:
+        raise HTTPException(status_code=422, detail="Enter a valid email address")
+
+    rl_key = f"reset:{email}"
+    now_ts = time.monotonic()
+    last_sent = _EMAIL_RATE_LIMITS.get(rl_key, 0.0)
+    if now_ts - last_sent < 45.0:
+        wait_s = int(45 - (now_ts - last_sent)) + 1
+        raise HTTPException(status_code=429, detail=f"Please wait {wait_s}s before requesting another password reset email.")
+    _EMAIL_RATE_LIMITS[rl_key] = now_ts
+
+    smtp_ready = is_smtp_configured()
+    user = _lookup_user_by_email(email)
+    if user:
+        token = _create_auth_token(user["id"], "reset_password", ttl_minutes=30)
+        reset_url = f"{_public_web_url(request, payload.origin)}/reset-password?token={token}"
+        delivery = await asyncio.to_thread(send_password_reset_email, user["email"], user["name"], reset_url)
+        if delivery["mode"] == "smtp_error":
+            raise HTTPException(status_code=502, detail="Could not deliver password reset email via SMTP. Contact the workspace administrator.")
+
+    if not smtp_ready:
+        return {
+            "status": "ok",
+            "smtp_configured": False,
+            "message": "SMTP email delivery is not configured on this server yet. Ask the administrator to set SMTP_HOST, SMTP_USER, SMTP_PASS, and SMTP_FROM in .env (or inspect coordinator logs in dev mode).",
+        }
+    return {
+        "status": "ok",
+        "smtp_configured": True,
+        "message": "If an account exists for that email, a password reset link has been sent. Please check your inbox and spam folder.",
+    }
+
+
+@app.post("/api/auth/reset-password")
+async def reset_password(payload: ResetPasswordRequest):
+    if len(payload.new_password) < 8 or len(payload.new_password) > 128:
+        raise HTTPException(status_code=422, detail="New password must be between 8 and 128 characters")
+    user_id = _consume_auth_token(payload.token, "reset_password")
+    if not user_id:
+        raise HTTPException(status_code=400, detail="Password reset link is invalid or has expired. Please request a new reset link.")
+    new_hash = hash_password(payload.new_password)
+    if DB_AVAILABLE:
+        db = get_db()
+        try:
+            row = db.query(User).filter(User.id == user_id).first()
+            if not row:
+                raise HTTPException(status_code=404, detail="Account not found")
+            row.password_hash = new_hash
+            row.email_verified = True
+            db.commit()
+        finally:
+            db.close()
+    elif user_id in MOCK_USERS:
+        MOCK_USERS[user_id]["password_hash"] = new_hash
+        MOCK_USERS[user_id]["email_verified"] = True
+    return {"status": "ok", "message": "Password reset successfully. You can now sign in with your new password."}
+
+
+@app.post("/api/auth/avatar")
+async def upload_avatar(request: Request, file: UploadFile = File(...)):
+    principal = _current_principal(request)
+    if principal.is_operator:
+        raise HTTPException(status_code=403, detail="Operator avatar cannot be changed here")
+    user = _lookup_user_by_id(principal.user_id)
+    if not user:
+        raise HTTPException(status_code=404, detail="Account not found")
+
+    chunks = []
+    total = 0
+    while True:
+        chunk = await file.read(256 * 1024)
+        if not chunk:
+            break
+        total += len(chunk)
+        if total > _AVATAR_MAX_BYTES:
+            raise HTTPException(status_code=413, detail="Avatar image must be 3 MB or smaller")
+        chunks.append(chunk)
+    raw = b"".join(chunks)
+    detected = _detect_avatar_image(raw)
+    if not detected:
+        raise HTTPException(status_code=422, detail="Unsupported image format. Upload a PNG, JPEG, WebP, or GIF image.")
+    ext, _ = detected
+
+    USER_AVATARS_DIR.mkdir(parents=True, exist_ok=True)
+    safe_uid = re.sub(r"[^A-Za-z0-9_-]", "", principal.user_id)[:32] or "user"
+    filename = f"{safe_uid}_{uuid.uuid4().hex[:12]}{ext}"
+    dest = (USER_AVATARS_DIR / filename).resolve()
+    if USER_AVATARS_DIR not in dest.parents:
+        raise HTTPException(status_code=422, detail="Invalid avatar path")
+    dest.write_bytes(raw)
+
+    old_avatar = user.get("avatar_url")
+    new_avatar_url = f"/api/avatars/{filename}"
+
+    if DB_AVAILABLE:
+        db = get_db()
+        try:
+            row = db.query(User).filter(User.id == principal.user_id).first()
+            if not row:
+                dest.unlink(missing_ok=True)
+                raise HTTPException(status_code=404, detail="Account not found")
+            row.avatar_url = new_avatar_url
+            db.commit()
+        except HTTPException:
+            raise
+        except Exception:
+            db.rollback()
+            dest.unlink(missing_ok=True)
+            raise HTTPException(status_code=503, detail="Could not save avatar")
+        finally:
+            db.close()
+    elif principal.user_id in MOCK_USERS:
+        MOCK_USERS[principal.user_id]["avatar_url"] = new_avatar_url
+
+    if old_avatar and old_avatar != new_avatar_url:
+        _delete_local_avatar_file(old_avatar)
+
+    updated = {**user, "avatar_url": new_avatar_url}
+    jwt_token = create_access_token(updated["id"], updated["email"], updated["name"], updated["role"])
+    node_token = unseal_node_token(updated.get("node_api_token_sealed", "")) if updated["role"] in WORKER_ROLES else None
+    return {
+        "access_token": jwt_token,
+        "token_type": "bearer",
+        "avatar_url": new_avatar_url,
+        "user": _serialize_user(updated),
+        "node_api_token": node_token,
+    }
+
+
+@app.delete("/api/auth/avatar")
+async def delete_avatar(request: Request):
+    principal = _current_principal(request)
+    if principal.is_operator:
+        raise HTTPException(status_code=403, detail="Operator avatar cannot be changed here")
+    user = _lookup_user_by_id(principal.user_id)
+    if not user:
+        raise HTTPException(status_code=404, detail="Account not found")
+
+    old_avatar = user.get("avatar_url")
+    if DB_AVAILABLE:
+        db = get_db()
+        try:
+            row = db.query(User).filter(User.id == principal.user_id).first()
+            if row:
+                row.avatar_url = None
+                db.commit()
+        finally:
+            db.close()
+    elif principal.user_id in MOCK_USERS:
+        MOCK_USERS[principal.user_id]["avatar_url"] = None
+
+    _delete_local_avatar_file(old_avatar)
+    updated = {**user, "avatar_url": None}
+    jwt_token = create_access_token(updated["id"], updated["email"], updated["name"], updated["role"])
+    node_token = unseal_node_token(updated.get("node_api_token_sealed", "")) if updated["role"] in WORKER_ROLES else None
+    return {
+        "access_token": jwt_token,
+        "token_type": "bearer",
+        "user": _serialize_user(updated),
+        "node_api_token": node_token,
+    }
+
+
+@app.get("/api/avatars/{filename}")
+async def serve_avatar(filename: str):
+    if not _SAFE_AVATAR_FILE_RE.fullmatch(filename):
+        raise HTTPException(status_code=404, detail="Avatar not found")
+    target = (USER_AVATARS_DIR / filename).resolve()
+    if USER_AVATARS_DIR not in target.parents or not target.is_file():
+        raise HTTPException(status_code=404, detail="Avatar not found")
+    media_type = _AVATAR_MIME_BY_EXT.get(target.suffix.lower(), "application/octet-stream")
+    return FileResponse(
+        str(target),
+        media_type=media_type,
+        headers={
+            "Cache-Control": "public, max-age=86400",
+            "X-Content-Type-Options": "nosniff",
+        },
+    )
 
 
 @app.patch("/api/auth/profile")
@@ -1096,6 +1536,10 @@ async def update_profile(payload: UpdateProfileRequest, request: Request):
         MOCK_USERS[principal.user_id]["name"] = new_name
         MOCK_USERS[principal.user_id]["avatar_url"] = new_avatar
         MOCK_USERS[principal.user_id]["role"] = new_role
+
+    old_avatar = user.get("avatar_url")
+    if old_avatar and old_avatar != new_avatar:
+        _delete_local_avatar_file(old_avatar)
 
     updated = {
         **user,

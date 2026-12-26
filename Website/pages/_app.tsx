@@ -5,7 +5,7 @@ import '../styles/globals.css'
 import { WorkspaceProvider } from '../components/Workspace'
 import type { SessionUser } from '../lib/session'
 
-const PUBLIC_PATHS = new Set(['/', '/login', '/register'])
+const PUBLIC_PATHS = new Set(['/', '/login', '/register', '/forgot-password', '/reset-password', '/verify-email'])
 
 export default function App({ Component, pageProps }: AppProps) {
   const router = useRouter()

@@ -27,6 +27,7 @@ export function WorkspaceProvider({
   const [resources, setResources] = useState<Record<string, Resource>>({})
   const [user, setUser] = useState<SessionUser | null>(initialUser)
   const [nodeApiToken, setNodeApiToken] = useState<string | null>(null)
+  const [smtpConfigured, setSmtpConfigured] = useState<boolean>(false)
   const [loading, setLoading] = useState(true)
   const running = useRef(false)
   const controller = useRef<AbortController | null>(null)
@@ -42,6 +43,7 @@ export function WorkspaceProvider({
       if (alive.current) {
         if (me?.user) setUser(me.user)
         setNodeApiToken(me?.node_api_token || null)
+        setSmtpConfigured(Boolean(me?.smtp_configured))
       }
     } catch {
       // Handled by route guard if session expired
@@ -101,7 +103,7 @@ export function WorkspaceProvider({
   }, [refresh, refreshAuth])
 
   return (
-    <Context.Provider value={{ resources, loading, refresh, user, nodeApiToken, refreshAuth }}>
+    <Context.Provider value={{ resources, loading, refresh, user, nodeApiToken, smtpConfigured, refreshAuth }}>
       {children}
     </Context.Provider>
   )
@@ -116,6 +118,7 @@ export function useWorkspace() {
     refresh: () => Promise<void>
     user: SessionUser | null
     nodeApiToken: string | null
+    smtpConfigured: boolean
     refreshAuth: () => Promise<void>
   }
 }

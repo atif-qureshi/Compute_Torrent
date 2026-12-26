@@ -2,7 +2,7 @@ import { NextResponse } from 'next/server'
 import type { NextRequest } from 'next/server'
 
 const COOKIE_NAME = 'ct_session'
-const PUBLIC_PAGES = new Set(['/', '/login', '/register'])
+const PUBLIC_PAGES = new Set(['/', '/login', '/register', '/forgot-password', '/reset-password', '/verify-email'])
 
 function hexToBytes(hex: string): Uint8Array | null {
   if (!hex || hex.length % 2 !== 0 || !/^[0-9a-fA-F]+$/.test(hex)) return null

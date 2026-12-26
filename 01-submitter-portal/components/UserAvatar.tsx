@@ -22,6 +22,13 @@ export function getUserInitials(name?: string | null, email?: string | null): st
   return mail.slice(0, 2).toUpperCase()
 }
 
+export function isAllowedAvatarSrc(src?: string | null): boolean {
+  if (typeof src !== 'string') return false
+  const trimmed = src.trim()
+  if (!trimmed) return false
+  return trimmed.startsWith('https://') || trimmed.startsWith('/api/avatars/')
+}
+
 export default function UserAvatar({
   src,
   name,
@@ -31,7 +38,7 @@ export default function UserAvatar({
   className = '',
 }: UserAvatarProps) {
   const [failed, setFailed] = useState(false)
-  const cleanSrc = typeof src === 'string' && src.trim().startsWith('https://') ? src.trim() : ''
+  const cleanSrc = isAllowedAvatarSrc(src) ? String(src).trim() : ''
 
   useEffect(() => {
     setFailed(false)

@@ -37,6 +37,7 @@ export default async function me(req: NextApiRequest, res: NextApiResponse) {
       mode: 'user',
       user: data.user,
       node_api_token: data.node_api_token || null,
+      smtp_configured: Boolean(data.smtp_configured),
     })
   } catch {
     return res.status(502).json({ detail: 'Could not reach the ComputeTorrent coordinator' })

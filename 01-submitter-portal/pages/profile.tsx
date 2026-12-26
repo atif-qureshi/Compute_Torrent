@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react'
+import React, { useEffect, useRef, useState } from 'react'
 import Link from 'next/link'
 import AppLayout from '../components/AppLayout'
 import { Metrics, useData } from '../components/Data'
@@ -27,13 +27,20 @@ const ROLE_OPTIONS = [
 ] as const
 
 export default function ProfilePage() {
-  const { user, nodeApiToken, refreshAuth, nodes, jobs, models, credit } = useData()
+  const { user, nodeApiToken, smtpConfigured, refreshAuth, nodes, jobs, models, credit } = useData()
 
   const [name, setName] = useState('')
   const [avatarUrl, setAvatarUrl] = useState('')
   const [role, setRole] = useState<'requester' | 'worker' | 'full_node'>('full_node')
   const [profileSaving, setProfileSaving] = useState(false)
   const [profileNotice, setProfileNotice] = useState<{ tone: 'positive' | 'danger'; text: string } | null>(null)
+
+  const fileInputRef = useRef<HTMLInputElement | null>(null)
+  const [avatarUploading, setAvatarUploading] = useState(false)
+  const [avatarNotice, setAvatarNotice] = useState<{ tone: 'positive' | 'danger'; text: string } | null>(null)
+
+  const [verifySending, setVerifySending] = useState(false)
+  const [verifyNotice, setVerifyNotice] = useState<{ tone: 'positive' | 'danger' | 'warning'; text: string } | null>(null)
 
   const [currentPassword, setCurrentPassword] = useState('')
   const [newPassword, setNewPassword] = useState('')
@@ -55,10 +62,82 @@ export default function ProfilePage() {
   }, [user?.id, user?.name, user?.avatar_url, user?.role])
 
   const isOperator = user?.role === 'operator'
+  const isVerified = Boolean(user?.email_verified || isOperator)
   const canUseNodeToken = user?.role === 'worker' || user?.role === 'full_node' || isOperator
   const onlineNodes = nodes.filter(connected).length
   const completedRuns = jobs.filter((j: any) => j.status === 'completed').length
   const creditBalance = credit?.balance != null ? number(credit.balance) : '—'
+
+  async function handleAvatarFileChange(event: React.ChangeEvent<HTMLInputElement>) {
+    const file = event.target.files?.[0]
+    event.target.value = ''
+    if (!file) return
+    setAvatarNotice(null)
+    if (!['image/png', 'image/jpeg', 'image/webp', 'image/gif'].includes(file.type)) {
+      setAvatarNotice({ tone: 'danger', text: 'Please select a PNG, JPEG, WebP, or GIF image.' })
+      return
+    }
+    if (file.size > 3 * 1024 * 1024) {
+      setAvatarNotice({ tone: 'danger', text: 'Image must be 3 MB or smaller.' })
+      return
+    }
+    setAvatarUploading(true)
+    try {
+      const formData = new FormData()
+      formData.append('file', file)
+      const response = await fetch('/api/auth/avatar', {
+        method: 'POST',
+        body: formData,
+      })
+      const data = await response.json().catch(() => ({}))
+      if (!response.ok) {
+        throw new Error(typeof data.detail === 'string' ? data.detail : 'Avatar upload failed')
+      }
+      if (data.avatar_url) setAvatarUrl(data.avatar_url)
+      await refreshAuth()
+      setAvatarNotice({ tone: 'positive', text: 'Profile photo uploaded and saved.' })
+    } catch (err: any) {
+      setAvatarNotice({ tone: 'danger', text: err?.message || 'Could not upload avatar image.' })
+    } finally {
+      setAvatarUploading(false)
+    }
+  }
+
+  async function removeAvatar() {
+    setAvatarNotice(null)
+    setAvatarUploading(true)
+    try {
+      const response = await fetch('/api/auth/avatar', { method: 'DELETE' })
+      const data = await response.json().catch(() => ({}))
+      if (!response.ok) {
+        throw new Error(typeof data.detail === 'string' ? data.detail : 'Could not remove photo')
+      }
+      setAvatarUrl('')
+      await refreshAuth()
+      setAvatarNotice({ tone: 'positive', text: 'Profile photo removed. Initials badge restored.' })
+    } catch (err: any) {
+      setAvatarNotice({ tone: 'danger', text: err?.message || 'Could not remove avatar.' })
+    } finally {
+      setAvatarUploading(false)
+    }
+  }
+
+  async function sendVerificationEmail() {
+    setVerifyNotice(null)
+    setVerifySending(true)
+    try {
+      const res = await request('/api/auth/send-verification', { method: 'POST', body: JSON.stringify({}) })
+      if (res?.sent) {
+        setVerifyNotice({ tone: 'positive', text: res.message || 'Verification email sent.' })
+      } else {
+        setVerifyNotice({ tone: 'warning', text: res?.message || 'SMTP is not configured on this server yet.' })
+      }
+    } catch (err: any) {
+      setVerifyNotice({ tone: 'danger', text: err?.message || 'Could not send verification email.' })
+    } finally {
+      setVerifySending(false)
+    }
+  }
 
   async function saveProfile(event: React.FormEvent) {
     event.preventDefault()
@@ -69,8 +148,8 @@ export default function ProfilePage() {
       setProfileNotice({ tone: 'danger', text: 'Display name must be between 2 and 80 characters.' })
       return
     }
-    if (trimmedAvatar && !trimmedAvatar.startsWith('https://')) {
-      setProfileNotice({ tone: 'danger', text: 'Profile photo URL must start with https://' })
+    if (trimmedAvatar && !trimmedAvatar.startsWith('https://') && !trimmedAvatar.startsWith('/api/avatars/')) {
+      setProfileNotice({ tone: 'danger', text: 'Profile photo URL must start with https:// or use the Upload button.' })
       return
     }
     setProfileSaving(true)
@@ -119,10 +198,7 @@ export default function ProfilePage() {
       setCurrentPassword('')
       setNewPassword('')
       setConfirmPassword('')
-      setPwNotice({
-        tone: 'positive',
-        text: 'Password updated successfully.',
-      })
+      setPwNotice({ tone: 'positive', text: 'Password updated successfully.' })
     } catch (err: any) {
       setPwNotice({ tone: 'danger', text: err?.message || 'Could not update password.' })
     } finally {
@@ -148,7 +224,7 @@ export default function ProfilePage() {
   return (
     <AppLayout
       title="Profile"
-      subtitle="Manage your public identity, profile photo, workspace role, password, and node credentials."
+      subtitle="Manage your public identity, profile photo, email verification, workspace role, password, and node credentials."
       actions={
         <>
           <Link href="/hub" className="button secondary">
@@ -162,6 +238,52 @@ export default function ProfilePage() {
         </>
       }
     >
+      {!isVerified && user && (
+        <div className="notice warning" role="status">
+          <Icon name="mail" />
+          <div>
+            <strong>Verify your email address</strong>
+            <p>
+              Confirm <strong>{user.email}</strong> to secure password recovery and verify your workspace account.
+              {!smtpConfigured && ' (Configure SMTP_* variables in .env to deliver emails.)'}
+            </p>
+          </div>
+          <button
+            type="button"
+            className="button small secondary"
+            onClick={sendVerificationEmail}
+            disabled={verifySending}
+          >
+            {verifySending ? 'Sending…' : 'Send verification email'}
+          </button>
+        </div>
+      )}
+
+      {verifyNotice && (
+        <div
+          className={`notice ${
+            verifyNotice.tone === 'positive'
+              ? 'neutral'
+              : verifyNotice.tone === 'warning'
+              ? 'warning'
+              : 'danger'
+          }`}
+          role="status"
+        >
+          <Icon name={verifyNotice.tone === 'positive' ? 'check' : 'mail'} />
+          <div>
+            <strong>
+              {verifyNotice.tone === 'positive'
+                ? 'Verification email sent'
+                : verifyNotice.tone === 'warning'
+                ? 'SMTP configuration needed'
+                : 'Verification email failed'}
+            </strong>
+            <p>{verifyNotice.text}</p>
+          </div>
+        </div>
+      )}
+
       <section className="panel profile-hero">
         <div className="profile-hero-main">
           <div className="profile-avatar-ring">
@@ -180,7 +302,14 @@ export default function ProfilePage() {
                 <Icon name="shield" size={13} />
                 {isOperator ? 'Operator Session' : 'Email & Password'}
               </span>
-              <StatusBadge status="ready" label="Active workspace" />
+              {isVerified ? (
+                <StatusBadge status="ready" label="Email verified" />
+              ) : (
+                <span className="badge attention">
+                  <span className="badge-dot" />
+                  Email unverified
+                </span>
+              )}
             </div>
             <h2>{user?.name || 'Workspace Member'}</h2>
             <p className="profile-email">{user?.email || 'Signed in'}</p>
@@ -231,7 +360,7 @@ export default function ProfilePage() {
       <div className="grid-equal">
         <Section
           title="Profile details"
-          note="Update how your name, photo, and workspace role appear across ComputeTorrent."
+          note="Upload a profile photo directly or update how your name and role appear across ComputeTorrent."
         >
           <div className="panel-body">
             {isOperator ? (
@@ -240,21 +369,21 @@ export default function ProfilePage() {
                 <div>
                   <strong>Operator session</strong>
                   <p>
-                    You are signed in using the local operator password. Register a personal account to customize profile fields.
+                    You are signed in using the local operator password. Register a personal account to customize profile fields and upload an avatar.
                   </p>
                 </div>
               </div>
             ) : (
-              <form onSubmit={saveProfile}>
-                {profileNotice && (
+              <>
+                {avatarNotice && (
                   <div
-                    className={`notice ${profileNotice.tone === 'positive' ? 'neutral' : 'danger'}`}
-                    role={profileNotice.tone === 'positive' ? 'status' : 'alert'}
+                    className={`notice ${avatarNotice.tone === 'positive' ? 'neutral' : 'danger'}`}
+                    role={avatarNotice.tone === 'positive' ? 'status' : 'alert'}
                   >
-                    <Icon name={profileNotice.tone === 'positive' ? 'check' : 'alert'} />
+                    <Icon name={avatarNotice.tone === 'positive' ? 'check' : 'alert'} />
                     <div>
-                      <strong>{profileNotice.tone === 'positive' ? 'Profile saved' : 'Could not update profile'}</strong>
-                      <p>{profileNotice.text}</p>
+                      <strong>{avatarNotice.tone === 'positive' ? 'Avatar updated' : 'Upload failed'}</strong>
+                      <p>{avatarNotice.text}</p>
                     </div>
                   </div>
                 )}
@@ -264,87 +393,128 @@ export default function ProfilePage() {
                     src={avatarUrl || null}
                     name={name || user?.name}
                     email={user?.email}
-                    size={56}
+                    size={62}
                     shape="circle"
                   />
-                  <div>
-                    <strong>Avatar preview</strong>
+                  <div style={{ flex: 1, minWidth: 0 }}>
+                    <strong>Profile photo</strong>
                     <p style={{ fontSize: 11, marginTop: 2 }}>
-                      {avatarUrl.trim()
-                        ? 'Loaded from your HTTPS profile image URL (initials fallback if unreachable).'
-                        : 'No photo URL set — crisp initials badge will be shown.'}
+                      PNG, JPEG, WebP, or GIF up to 3 MB. Saved permanently on your workspace host.
                     </p>
-                  </div>
-                </div>
-
-                <label className="field">
-                  Display name
-                  <input
-                    type="text"
-                    value={name}
-                    onChange={(e) => setName(e.target.value)}
-                    minLength={2}
-                    maxLength={80}
-                    required
-                    placeholder="Your full name"
-                  />
-                </label>
-
-                <label className="field">
-                  Email address
-                  <input type="email" value={user?.email || ''} disabled />
-                  <small>Email is tied to your isolated tenant identity and cannot be changed directly.</small>
-                </label>
-
-                <label className="field">
-                  Profile photo URL (HTTPS)
-                  <div className="inline-actions" style={{ width: '100%' }}>
-                    <input
-                      type="url"
-                      value={avatarUrl}
-                      onChange={(e) => setAvatarUrl(e.target.value)}
-                      placeholder="https://example.com/avatar.png"
-                      style={{ flex: 1, minWidth: 0 }}
-                    />
-                    {avatarUrl && (
+                    <div className="inline-actions" style={{ marginTop: 10 }}>
+                      <input
+                        ref={fileInputRef}
+                        type="file"
+                        accept="image/png,image/jpeg,image/webp,image/gif"
+                        style={{ display: 'none' }}
+                        onChange={handleAvatarFileChange}
+                      />
                       <button
                         type="button"
                         className="button small secondary"
-                        onClick={() => setAvatarUrl('')}
+                        disabled={avatarUploading}
+                        onClick={() => fileInputRef.current?.click()}
                       >
-                        Clear
+                        <Icon name="upload" size={14} />
+                        {avatarUploading ? 'Uploading…' : 'Upload photo'}
                       </button>
-                    )}
+                      {avatarUrl && (
+                        <button
+                          type="button"
+                          className="button small secondary"
+                          disabled={avatarUploading}
+                          onClick={removeAvatar}
+                        >
+                          Remove photo
+                        </button>
+                      )}
+                    </div>
                   </div>
-                  <small>Optional HTTPS image URL for your workspace avatar. Leave blank to use initials.</small>
-                </label>
+                </div>
 
-                <div className="field">
-                  <span>Workspace role</span>
-                  {ROLE_OPTIONS.map((opt) => (
-                    <label className="model-option" key={opt.value} style={{ marginBottom: 8 }}>
-                      <input
-                        type="radio"
-                        name="profile-role"
-                        value={opt.value}
-                        checked={role === opt.value}
-                        onChange={() => setRole(opt.value)}
-                      />
+                <form onSubmit={saveProfile}>
+                  {profileNotice && (
+                    <div
+                      className={`notice ${profileNotice.tone === 'positive' ? 'neutral' : 'danger'}`}
+                      role={profileNotice.tone === 'positive' ? 'status' : 'alert'}
+                    >
+                      <Icon name={profileNotice.tone === 'positive' ? 'check' : 'alert'} />
                       <div>
-                        <strong>{opt.label}</strong>
-                        <small>{opt.note}</small>
+                        <strong>{profileNotice.tone === 'positive' ? 'Profile saved' : 'Could not update profile'}</strong>
+                        <p>{profileNotice.text}</p>
                       </div>
-                    </label>
-                  ))}
-                </div>
+                    </div>
+                  )}
 
-                <div className="form-actions">
-                  <span style={{ fontSize: 11, color: 'var(--muted)' }}>Changes apply immediately across all tabs.</span>
-                  <button type="submit" className="button" disabled={profileSaving}>
-                    {profileSaving ? 'Saving…' : 'Save profile changes'}
-                  </button>
-                </div>
-              </form>
+                  <label className="field">
+                    Display name
+                    <input
+                      type="text"
+                      value={name}
+                      onChange={(e) => setName(e.target.value)}
+                      minLength={2}
+                      maxLength={80}
+                      required
+                      placeholder="Your full name"
+                    />
+                  </label>
+
+                  <label className="field">
+                    Email address
+                    <input type="email" value={user?.email || ''} disabled />
+                    <small>Email is tied to your isolated tenant identity and cannot be changed directly.</small>
+                  </label>
+
+                  <label className="field">
+                    Or use an external HTTPS photo URL
+                    <div className="inline-actions" style={{ width: '100%' }}>
+                      <input
+                        type="text"
+                        value={avatarUrl}
+                        onChange={(e) => setAvatarUrl(e.target.value)}
+                        placeholder="https://example.com/avatar.png"
+                        style={{ flex: 1, minWidth: 0 }}
+                      />
+                      {avatarUrl && (
+                        <button
+                          type="button"
+                          className="button small secondary"
+                          onClick={() => setAvatarUrl('')}
+                        >
+                          Clear
+                        </button>
+                      )}
+                    </div>
+                    <small>Uploaded files are stored as /api/avatars/… automatically, or paste any https:// image link.</small>
+                  </label>
+
+                  <div className="field">
+                    <span>Workspace role</span>
+                    {ROLE_OPTIONS.map((opt) => (
+                      <label className="model-option" key={opt.value} style={{ marginBottom: 8 }}>
+                        <input
+                          type="radio"
+                          name="profile-role"
+                          value={opt.value}
+                          checked={role === opt.value}
+                          onChange={() => setRole(opt.value)}
+                        />
+                        <div>
+                          <strong>{opt.label}</strong>
+                          <small>{opt.note}</small>
+                        </div>
+                      </label>
+                    ))}
+                  </div>
+
+                  <div className="form-actions">
+                    <span style={{ fontSize: 11, color: 'var(--muted)' }}>Changes apply immediately across all tabs.</span>
+                    <button type="submit" className="button" disabled={profileSaving}>
+                      {profileSaving ? 'Saving…' : 'Save profile changes'}
+                    </button>
+                  </div>
+                </form>
+              </>
             )}
           </div>
         </Section>
@@ -352,14 +522,31 @@ export default function ProfilePage() {
         <div className="stack">
           <Section
             title="Sign-in & security"
-            note="Keep your workspace protected with a strong password (minimum 8 characters)."
+            note="Keep your workspace protected with verified email recovery and a strong password."
           >
             <div className="panel-body">
               <div className="fact" style={{ paddingTop: 0 }}>
-                <dt>Primary sign-in method</dt>
-                <dd style={{ display: 'flex', alignItems: 'center', gap: 8, marginTop: 4 }}>
-                  <strong>{isOperator ? 'Operator Credentials' : 'Email & Password'}</strong>
-                  <span className="badge positive">Verified</span>
+                <dt>Email verification status</dt>
+                <dd style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10, marginTop: 4, flexWrap: 'wrap' }}>
+                  <span style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
+                    <strong>{user?.email || 'Account email'}</strong>
+                    {isVerified ? (
+                      <span className="badge positive">Verified</span>
+                    ) : (
+                      <span className="badge attention">Unverified</span>
+                    )}
+                  </span>
+                  {!isVerified && !isOperator && (
+                    <button
+                      type="button"
+                      className="button small secondary"
+                      onClick={sendVerificationEmail}
+                      disabled={verifySending}
+                    >
+                      <Icon name="mail" size={13} />
+                      {verifySending ? 'Sending…' : 'Resend link'}
+                    </button>
+                  )}
                 </dd>
               </div>
 
@@ -418,7 +605,9 @@ export default function ProfilePage() {
                   </label>
 
                   <div className="form-actions">
-                    <span style={{ fontSize: 11, color: 'var(--muted)' }}>Takes effect on next login.</span>
+                    <Link href="/forgot-password" className="text-link" style={{ fontSize: 11 }}>
+                      Forgot current password?
+                    </Link>
                     <button type="submit" className="button secondary" disabled={pwSaving}>
                       <Icon name="shield" size={14} />
                       {pwSaving ? 'Updating…' : 'Update password'}
