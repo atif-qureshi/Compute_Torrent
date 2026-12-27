@@ -1201,7 +1201,7 @@ def install(app, manager, get_user_models=None, get_node_owner=None, event_cb=No
                     continue
                 active_targets.append(node)
             deadline = time.monotonic() + 3600
-            stale_cap_limit = max(20.0, float(os.getenv("COMPUTETORRENT_INFERENCE_HEARTBEAT_TIMEOUT", "25")))
+            stale_cap_limit = max(20.0, float(os.getenv("COMPUTETORRENT_INFERENCE_HEARTBEAT_TIMEOUT", "45")))
             pending = set(active_targets)
             while pending and time.monotonic() < deadline:
                 for node in tuple(pending):
@@ -1524,7 +1524,7 @@ def install(app, manager, get_user_models=None, get_node_owner=None, event_cb=No
                 store.save(job)
                 return True
 
-            setup_stale_hb_limit = max(15.0, float(os.getenv("COMPUTETORRENT_INFERENCE_HEARTBEAT_TIMEOUT", "25")))
+            setup_stale_hb_limit = max(15.0, float(os.getenv("COMPUTETORRENT_INFERENCE_HEARTBEAT_TIMEOUT", "45")))
             verified_routes = set()
             while time.monotonic() < deadline:
                 reassigned = False
@@ -1719,7 +1719,7 @@ def install(app, manager, get_user_models=None, get_node_owner=None, event_cb=No
                 deadline = time.monotonic() + 3600
                 failed_mid_node = None
                 mid_error = None
-                stale_hb_limit = max(15.0, float(os.getenv("COMPUTETORRENT_INFERENCE_HEARTBEAT_TIMEOUT", "25")))
+                stale_hb_limit = max(15.0, float(os.getenv("COMPUTETORRENT_INFERENCE_HEARTBEAT_TIMEOUT", "45")))
                 while time.monotonic() < deadline:
                     missing = []
                     for stage in job["plan"]:
