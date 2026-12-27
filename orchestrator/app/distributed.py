@@ -978,12 +978,14 @@ def install(app, manager, get_user_models=None, get_node_owner=None, event_cb=No
         manifest_reader = getattr(app.state, "read_provider_update_manifest", None)
         latest_manifest = manifest_reader() if callable(manifest_reader) else None
         strict_digest = os.getenv("COMPUTETORRENT_REQUIRE_LATEST_PROVIDER_DIGEST", "0").strip().lower() in {"1", "true", "yes"}
+        warm_pool_nodes = _persistent_pool_nodes()
         providers = []
         for node, info in manager.seeder_info.items():
             if node not in manager.active_seeders:
                 continue
             profile = info.get("profile", {})
             alignment = provider_release_alignment(profile, latest_manifest)
+            in_warm_pool = node in warm_pool_nodes and info.get("state") != "paused"
             reason = None
             if (profile.get("petals_protocol_version") != 1
                     or profile.get("petals_network_revision") != PETALS_NETWORK_REVISION):
@@ -992,7 +994,7 @@ def install(app, manager, get_user_models=None, get_node_owner=None, event_cb=No
                 reason = "Enable Share model layers in the provider app"
             elif profile.get("docker_ok") is not True:
                 reason = "Start the Docker runtime on this provider"
-            elif info.get("busy") or info.get("state") in {"paused", "busy"}:
+            elif (info.get("busy") or info.get("state") in {"paused", "busy"}) and not in_warm_pool:
                 reason = "Provider is busy or paused"
             elif strict_digest and alignment.get("stale_runtime_digest"):
                 reason = "Provider runtime digest is out of date; update the provider app"
@@ -1004,6 +1006,7 @@ def install(app, manager, get_user_models=None, get_node_owner=None, event_cb=No
                 "node_id": node,
                 "state": info.get("state", "online"),
                 "busy": bool(info.get("busy")),
+                "persistent_pool_active": in_warm_pool,
                 "network_mode": info.get("network_mode", "LAN"),
                 "latency_ms": info.get("latency_ms") or profile.get("latency_ms"),
                 "profile": sanitize_shared_profile(profile),
@@ -1035,6 +1038,28 @@ def install(app, manager, get_user_models=None, get_node_owner=None, event_cb=No
             "rebalance_history": rebalance_history[-10:],
         }
 
+    def _pool_snapshots():
+        snap = pool_manager.snapshot()
+        if isinstance(snap, dict):
+            pools_map = snap.get("pools")
+            if isinstance(pools_map, dict):
+                return list(pools_map.values())
+            if isinstance(pools_map, list):
+                return list(pools_map)
+            return []
+        return list(snap) if isinstance(snap, list) else []
+
+    def _persistent_pool_nodes():
+        if scheduler.execution_mode != "persistent":
+            return set()
+        nodes = set()
+        for pool_snap in _pool_snapshots():
+            if pool_snap.get("state") in {"initializing", "ready", "degraded"}:
+                stages = pool_snap.get("stages") or {}
+                if isinstance(stages, dict):
+                    nodes.update(stages.keys())
+        return nodes
+
     @router.get("/dht")
     async def dht_discovery(request: Request, prefix: Optional[str] = None, layers: Optional[int] = None):
         """Return live Petals DHT layer advertisers, health, stale records, and rebalance history."""
@@ -1042,7 +1067,7 @@ def install(app, manager, get_user_models=None, get_node_owner=None, event_cb=No
         if prefix and layers:
             targets.append({"kind": "query", "id": prefix, "prefix": prefix, "layers": int(layers)})
         else:
-            for pool_snap in pool_manager.snapshot():
+            for pool_snap in _pool_snapshots():
                 if pool_snap.get("state") in {"initializing", "ready", "degraded"}:
                     targets.append({
                         "kind": "pool",
@@ -1951,12 +1976,19 @@ def install(app, manager, get_user_models=None, get_node_owner=None, event_cb=No
     def _preflight_peers(combined_catalog, spec):
         # When checking whether a newly submitted job can *ever* fit on the
         # connected cluster, ignore transient busy flags if other jobs are active
-        # so the scheduler can queue the request until peers free up.
+        # OR when providers are hosting a reusable warm persistent pool.
         has_active = scheduler.snapshot()["active_count"] > 0 or bool(running)
+        warm_pool_nodes = _persistent_pool_nodes()
         return {
             n: {
                 **i,
-                **({"busy": False, "state": "idle"} if has_active and (i.get("busy") or i.get("state") == "busy") else {}),
+                **(
+                    {"busy": False, "state": "idle"}
+                    if (has_active or n in warm_pool_nodes)
+                    and i.get("state") not in {"paused", "offline"}
+                    and (i.get("busy") or i.get("state") == "busy")
+                    else {}
+                ),
                 "profile": {k: v for k, v in i.get("profile", {}).items() if k != "petals_capacity"},
             }
             for n, i in manager.seeder_info.items()
@@ -2399,15 +2431,18 @@ def install(app, manager, get_user_models=None, get_node_owner=None, event_cb=No
                         await sender({"type": "petals_stop", "pool_id": pool.pool_id, "job_id": "pool-" + pool.pool_id}, nid)
                     except Exception:
                         pass
+                if nid in manager.seeder_info and manager.seeder_info[nid].get("state") != "paused":
+                    manager.seeder_info[nid]["busy"] = False
+                    manager.seeder_info[nid]["state"] = "online"
             pool_manager.remove_pool(pool.pool_id)
             _record_rebalance("pool_idle_expired", "Expired idle persistent pool", pool_id=pool.pool_id, affected_nodes=list(pool.stages.keys()))
 
     async def _rebalance_idle_pools(force: bool = False):
-        """Retire degraded idle pools (peer left) and optionally rebalance idle pools when new peers join."""
+        """Retire degraded idle pools (peer left) and optionally rebalance idle pools when new peers join or forced."""
         sender = getattr(manager, "send_to_seeder", None)
         events = []
         active_peer_ids = set(manager.active_seeders.keys())
-        for snap in pool_manager.snapshot():
+        for snap in _pool_snapshots():
             pid = snap["pool_id"]
             if snap["active_session_count"] > 0:
                 continue
@@ -2416,7 +2451,7 @@ def install(app, manager, get_user_models=None, get_node_owner=None, event_cb=No
             unhealthy_nodes = [n for n in stage_nodes if not failure_detector.is_available(n)]
             degraded = snap.get("state") == "degraded" or bool(missing_nodes) or bool(unhealthy_nodes)
             extra_online_peers = active_peer_ids - set(stage_nodes)
-            should_retire = degraded or (force and bool(extra_online_peers))
+            should_retire = degraded or force
             if not should_retire:
                 continue
             for nid in stage_nodes:
@@ -2425,6 +2460,9 @@ def install(app, manager, get_user_models=None, get_node_owner=None, event_cb=No
                         await sender({"type": "petals_stop", "pool_id": pid, "job_id": "pool-" + pid}, nid)
                     except Exception:
                         pass
+                if nid in manager.seeder_info and manager.seeder_info[nid].get("state") != "paused":
+                    manager.seeder_info[nid]["busy"] = False
+                    manager.seeder_info[nid]["state"] = "online"
             pool_manager.remove_pool(pid)
             reason = (
                 f"Retired degraded idle pool (missing={missing_nodes}, unhealthy={unhealthy_nodes}) for fresh CG-BP re-planning"
@@ -2437,7 +2475,7 @@ def install(app, manager, get_user_models=None, get_node_owner=None, event_cb=No
                     reason,
                     pool_id=pid,
                     affected_nodes=stage_nodes,
-                    details={"degraded": degraded, "new_peers": sorted(extra_online_peers)},
+                    details={"degraded": degraded, "forced": bool(force), "new_peers": sorted(extra_online_peers)},
                 )
             )
         return events
