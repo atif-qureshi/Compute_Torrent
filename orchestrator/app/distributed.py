@@ -1654,15 +1654,21 @@ def install(app, manager, get_user_models=None, get_node_owner=None, event_cb=No
                         if not lease:
                             probe_err = "Provider reported an unassigned relay route"
                         else:
-                            try:
-                                proof = await asyncio.to_thread(
-                                    gateway, "/routes/probe",
-                                    {"id": lease["id"], "peer_id": stage["peer_id"]}, 95,
-                                )
-                                if proof.get("status") != "verified" or proof.get("peer_id") != stage["peer_id"]:
-                                    probe_err = "Gateway could not verify the relayed worker identity"
-                            except Exception as exc:
-                                probe_err = f"Relay route probe failed: {str(exc)[:200]}"
+                            for probe_attempt in range(3):
+                                probe_err = None
+                                try:
+                                    proof = await asyncio.to_thread(
+                                        gateway, "/routes/probe",
+                                        {"id": lease["id"], "peer_id": stage["peer_id"]}, 95,
+                                    )
+                                    if proof.get("status") != "verified" or proof.get("peer_id") != stage["peer_id"]:
+                                        probe_err = "Gateway could not verify the relayed worker identity"
+                                except Exception as exc:
+                                    probe_err = f"Relay route probe failed: {str(exc)[:200]}"
+                                if not probe_err:
+                                    break
+                                if probe_attempt < 2:
+                                    await asyncio.sleep(2.0)
                         if probe_err:
                             replaced = await _replace_setup_stage(
                                 plan[idx],
