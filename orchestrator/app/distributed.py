@@ -950,6 +950,23 @@ def install(app, manager, get_user_models=None, get_node_owner=None, event_cb=No
             if petals_state.get("persistent") or is_pool_prefix(petals_prefix):
                 if petals_pool_id and pool_manager.has_active_pool(petals_pool_id):
                     continue
+                # Orphan persistent pool (e.g. after coordinator restart or pool retirement).
+                # Omit job_id so older providers (which only forward job_id) also stop the container.
+                orphan_key = f"pool:{petals_pool_id or petals_prefix or 'orphan'}"
+                if petals_status in {"accepted", "loading", "serving", "connecting", "starting"}:
+                    if now - stale_stop_sent.get((node, orphan_key), 0.0) >= 10.0:
+                        stale_stop_sent[(node, orphan_key)] = now
+                        stop_payload = {"type": "petals_stop", "force": True}
+                        if petals_pool_id:
+                            stop_payload["pool_id"] = petals_pool_id
+                        try:
+                            await sender(stop_payload, node)
+                        except Exception:
+                            pass
+                        if info.get("state") != "paused":
+                            info["busy"] = False
+                            info["state"] = "online"
+                continue
             if not stale_job_id or stale_job_id in running or petals_status not in {"accepted", "loading", "serving"}:
                 continue
             try:
@@ -986,6 +1003,7 @@ def install(app, manager, get_user_models=None, get_node_owner=None, event_cb=No
             profile = info.get("profile", {})
             alignment = provider_release_alignment(profile, latest_manifest)
             in_warm_pool = node in warm_pool_nodes and info.get("state") != "paused"
+            effective_info = {**info, "busy": False, "state": "idle"} if in_warm_pool else info
             reason = None
             if (profile.get("petals_protocol_version") != 1
                     or profile.get("petals_network_revision") != PETALS_NETWORK_REVISION):
@@ -998,7 +1016,7 @@ def install(app, manager, get_user_models=None, get_node_owner=None, event_cb=No
                 reason = "Provider is busy or paused"
             elif strict_digest and alignment.get("stale_runtime_digest"):
                 reason = "Provider runtime digest is out of date; update the provider app"
-            elif provider_capacity(CATALOG["bigscience/bloom-560m"], info)[0] == 0:
+            elif provider_capacity(CATALOG["bigscience/bloom-560m"], effective_info)[0] == 0:
                 reason = "No verified layer capacity; refresh RAM, memory limit, disk and GPU telemetry"
             owner_id = get_node_owner(node) if callable(get_node_owner) else None
             # Sanitized shared telemetry: never leak private model names, job IDs, prompts, or layer logs
@@ -2042,6 +2060,20 @@ def install(app, manager, get_user_models=None, get_node_owner=None, event_cb=No
                 n: i for n, i in peers.items()
                 if n not in active_set and not i.get("busy") and i.get("state") not in {"paused", "offline", "busy"}
             }
+        else:
+            existing_pool = pool_manager.get_by_model(resolved_spec["model_id"], resolved_spec["revision"])
+            if (
+                existing_pool is not None
+                and existing_pool.state in {"initializing", "ready"}
+                and existing_pool.stages
+                and all(nid in peers for nid in existing_pool.stages)
+            ):
+                return resolved_spec
+            warm_nodes = _persistent_pool_nodes()
+            peers = {
+                n: ({**i, "busy": False, "state": "idle"} if n in warm_nodes and i.get("state") not in {"paused", "offline"} else i)
+                for n, i in peers.items()
+            }
         await profile_capacity(job, peers)
         return resolved_spec
 
@@ -2059,6 +2091,12 @@ def install(app, manager, get_user_models=None, get_node_owner=None, event_cb=No
             peers = {
                 n: i for n, i in all_connected.items()
                 if n not in active_set and not i.get("busy") and i.get("state") not in {"paused", "offline", "busy"}
+            }
+        else:
+            warm_nodes = _persistent_pool_nodes()
+            peers = {
+                n: ({**i, "busy": False, "state": "idle"} if n in warm_nodes and i.get("state") not in {"paused", "offline"} else i)
+                for n, i in all_connected.items()
             }
 
         sun_servers = None
@@ -2428,7 +2466,7 @@ def install(app, manager, get_user_models=None, get_node_owner=None, event_cb=No
             for nid in list(pool.stages.keys()):
                 if callable(sender):
                     try:
-                        await sender({"type": "petals_stop", "pool_id": pool.pool_id, "job_id": "pool-" + pool.pool_id}, nid)
+                        await sender({"type": "petals_stop", "pool_id": pool.pool_id, "force": True}, nid)
                     except Exception:
                         pass
                 if nid in manager.seeder_info and manager.seeder_info[nid].get("state") != "paused":
@@ -2457,7 +2495,7 @@ def install(app, manager, get_user_models=None, get_node_owner=None, event_cb=No
             for nid in stage_nodes:
                 if callable(sender) and nid in active_peer_ids:
                     try:
-                        await sender({"type": "petals_stop", "pool_id": pid, "job_id": "pool-" + pid}, nid)
+                        await sender({"type": "petals_stop", "pool_id": pid, "force": True}, nid)
                     except Exception:
                         pass
                 if nid in manager.seeder_info and manager.seeder_info[nid].get("state") != "paused":

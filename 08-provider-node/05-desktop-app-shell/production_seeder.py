@@ -1479,7 +1479,13 @@ class ComputeTorrentSeeder(ctk.CTk):
                     self.current_task = None
                 return
             elif msg_type == "petals_start":
-                if self.paused or not self.petals_enabled or self.current_task:
+                same_persistent_pool = bool(
+                    getattr(self.petals, "persistent", False)
+                    and data.get("persistent")
+                    and data.get("pool_id")
+                    and data.get("pool_id") == getattr(self.petals, "pool_id", None)
+                )
+                if self.paused or not self.petals_enabled or (self.current_task and not same_persistent_pool):
                     error = 'Layer sharing is disabled or provider is busy'
                     if not self.current_task:
                         self.petals.fail_job(data.get('job_id'), error)
@@ -1509,14 +1515,20 @@ class ComputeTorrentSeeder(ctk.CTk):
                     self.update_status("Error loading layers")
                     await websocket_profile(self)
             elif msg_type == "petals_stop":
-                await asyncio.to_thread(self.petals.stop, data.get('job_id'))
+                await asyncio.to_thread(
+                    self.petals.stop,
+                    data.get('job_id'),
+                    pool_id=data.get('pool_id'),
+                    force=bool(data.get('force')),
+                )
                 self.profile['petals'] = self.petals.status(renew=False)
-                self.current_task = None
-                self.update_task_info("✅ Layer serving completed · Ready for next task")
-                self.update_status("Connected")
-                if hasattr(self, 'layer_label'):
-                    self.after(0, lambda: self.layer_label.configure(text="Layer sharing enabled · waiting for assignment", text_color="#7ce4bc"))
-                self.after(1000, self._maybe_auto_install_update)
+                if not getattr(self.petals, "container", None):
+                    self.current_task = None
+                    self.update_task_info("✅ Layer serving completed · Ready for next task")
+                    self.update_status("Connected")
+                    if hasattr(self, 'layer_label'):
+                        self.after(0, lambda: self.layer_label.configure(text="Layer sharing enabled · waiting for assignment", text_color="#7ce4bc"))
+                    self.after(1000, self._maybe_auto_install_update)
             elif msg_type == "task_assign":
                 if self.paused:
                     await self.send_status("failed", data.get("task_id"), "Provider is paused", data.get("chunk_id"))
