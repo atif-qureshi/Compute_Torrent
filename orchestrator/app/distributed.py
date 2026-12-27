@@ -2022,24 +2022,45 @@ def install(app, manager, get_user_models=None, get_node_owner=None, event_cb=No
                 await asyncio.to_thread(gateway, "/cancel", {"id": job["id"]})
             except Exception:
                 pass
-            if not job.get("persistent"):
+            failed_or_cancelled = job.get("status") in {"failed", "cancelled"}
+            stop_persistent_pool = False
+            if job.get("persistent") and job.get("pool_id"):
+                pool_manager.release_session(job["pool_id"], job["id"])
+                if failed_or_cancelled:
+                    pool_obj = pool_manager.get(job["pool_id"])
+                    if pool_obj is None or not pool_obj.active_sessions:
+                        stop_persistent_pool = True
+                        if pool_obj is not None:
+                            reserved_nodes.update(pool_obj.stages.keys())
+                        pool_manager.remove_pool(job["pool_id"])
+
+            if not job.get("persistent") or stop_persistent_pool:
                 for node in reserved_nodes:
-                    await manager.send_to_seeder({"type": "petals_stop", "job_id": job["id"]}, node)
+                    stop_msg = (
+                        {"type": "petals_stop", "pool_id": job.get("pool_id"), "force": True}
+                        if stop_persistent_pool
+                        else {"type": "petals_stop", "job_id": job["id"], "force": True}
+                    )
+                    try:
+                        await manager.send_to_seeder(stop_msg, node)
+                    except Exception:
+                        pass
                     # Do not clear a different connection's subsequent reservation.
                     if manager.active_seeders.get(node) is not assigned_sessions.get(node):
                         continue
-                    manager.seeder_info.get(node, {})["busy"] = False
-                    profile = manager.seeder_info.get(node, {}).get("profile", {})
-                    if profile.get("petals", {}).get("job_id") == job["id"]:
+                    node_info = manager.seeder_info.get(node, {})
+                    node_info["busy"] = False
+                    if node_info.get("state") != "paused":
+                        node_info["state"] = "idle"
+                    node_info.pop("layer_progress", None)
+                    profile = node_info.get("profile", {})
+                    if stop_persistent_pool or profile.get("petals", {}).get("job_id") == job["id"]:
                         profile["petals"] = {"status": "idle"}
                 for route_id in lease_ids:
                     try:
                         await asyncio.to_thread(gateway, "/routes/revoke", {"id": route_id})
                     except Exception:
                         pass  # Broker expiry is an independent upper bound.
-            else:
-                if job.get("pool_id"):
-                    pool_manager.release_session(job["pool_id"], job["id"])
             store.save(job)
             running.pop(job["id"], None)
             recovery_policy.clear(job["id"])
