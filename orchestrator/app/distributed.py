@@ -1572,7 +1572,9 @@ def install(app, manager, get_user_models=None, get_node_owner=None, event_cb=No
                     lp = manager.seeder_info[nid].get("layer_progress")
                     if isinstance(lp, dict) and lp.get("job_id") and lp.get("job_id") != job["id"]:
                         lp = None
-                    if p.get("job_id") == job["id"] or (is_persistent and pool_id and p.get("pool_id") == pool_id):
+                    # Newly started stages must match this job["id"] so a stale status.json
+                    # from a previous persistent pool run can never supply an old peer_id.
+                    if p.get("job_id") == job["id"]:
                         merged_p = {**p, **({"progress": lp} if isinstance(lp, dict) and lp and "progress" not in p else {})}
                         job["stage_status"][nid] = merged_p
                         if merged_p.get("error") or merged_p.get("status") == "failed":

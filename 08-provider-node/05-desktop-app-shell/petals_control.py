@@ -308,6 +308,11 @@ class PetalsControl:
             self.container = "ct-layer-" + job_id[:10] + "-" + node_suffix
             folder = self.root / job_id
         folder.mkdir(exist_ok=True)
+        for stale_file in ("status.json", "status.tmp", "slice_progress.json"):
+            try:
+                (folder / stale_file).unlink()
+            except OSError:
+                pass
         parsed_coordinator = urlsplit(coordinator_url)
         coordinator_host = parsed_coordinator.hostname
         coordinator_ip = None
