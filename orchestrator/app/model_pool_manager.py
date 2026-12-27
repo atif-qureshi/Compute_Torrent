@@ -42,6 +42,7 @@ class PoolStage:
     status: str = "initializing"  # initializing | serving | failed | stopped
     container_id: Optional[str] = None
     relay_lease: Optional[Dict[str, Any]] = None
+    route_verified: bool = False
 
 
 @dataclass
@@ -209,6 +210,7 @@ class ModelPoolManager:
                         status="serving",
                         container_id=prev.container_id,
                         relay_lease=prev.relay_lease,
+                        route_verified=prev.route_verified,
                     )
                     retired_nodes.discard(nid)
                 else:

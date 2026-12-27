@@ -1563,6 +1563,8 @@ def install(app, manager, get_user_models=None, get_node_owner=None, event_cb=No
                     ):
                         if existing_stage.relay_lease and stage["node_id"] not in relay_leases:
                             relay_leases[stage["node_id"]] = existing_stage.relay_lease
+                        if getattr(existing_stage, "route_verified", False):
+                            verified_routes.add((stage["node_id"], existing_stage.peer_id))
                         ready.append({**stage, "peer_id": existing_stage.peer_id, "transport": existing_stage.transport})
                         continue
                     nid = stage["node_id"]
@@ -1673,6 +1675,8 @@ def install(app, manager, get_user_models=None, get_node_owner=None, event_cb=No
                                 break
                             raise RuntimeError(probe_err)
                         verified_routes.add(route_key)
+                        if is_persistent and existing_pool is not None and stage["node_id"] in existing_pool.stages:
+                            existing_pool.stages[stage["node_id"]].route_verified = True
                     if probe_replaced:
                         await asyncio.sleep(1)
                         continue
