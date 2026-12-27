@@ -390,6 +390,10 @@ class PetalsControl:
         if not target_image:
             target_image = self.install_runtime(stage["device"])
         self.phase = "starting_container"
+        try:
+            command(["docker", "rm", "-f", self.container], timeout=10)
+        except Exception:
+            pass
         args = ["docker", "run", "-d", "--name", self.container,
                 "--label", "computetorrent.role=layer-provider", "--memory", f"{memory_gb}g",
                 "--cpus", str(cpu_limit), "--pids-limit", "256", "--shm-size", "1g",

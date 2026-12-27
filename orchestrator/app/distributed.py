@@ -1377,6 +1377,15 @@ def install(app, manager, get_user_models=None, get_node_owner=None, event_cb=No
             store.save(job)
             _emit("INFO", "block", f"Allocated {len(plan)} Petals layer stages for {job['spec']['model_id']}", task_id=job["id"], details={"plan": plan})
             existing_pool = pool_manager.get(pool_id) if (is_persistent and pool_id) else None
+            if existing_pool is not None and getattr(existing_pool, "retired_nodes", None):
+                to_retire = list(existing_pool.retired_nodes)
+                existing_pool.retired_nodes.clear()
+                for rnid in to_retire:
+                    if rnid in manager.active_seeders:
+                        try:
+                            await manager.send_to_seeder({"type": "petals_stop", "pool_id": pool_id, "force": True}, rnid)
+                        except Exception:
+                            pass
             if not is_persistent:
                 for stage in plan:
                     manager.seeder_info[stage["node_id"]]["busy"] = True
@@ -1401,6 +1410,21 @@ def install(app, manager, get_user_models=None, get_node_owner=None, event_cb=No
                     }
                     store.save(job)
                     continue
+                # Ensure any prior container/task on nid is completely stopped before starting a new stage
+                cur_info = manager.seeder_info.get(nid, {})
+                cur_petals = (cur_info.get("profile") or {}).get("petals") or {}
+                if cur_info.get("state") == "busy" or cur_petals.get("status") not in {None, "idle", "stopped", "cancelled"}:
+                    try:
+                        await manager.send_to_seeder({"type": "petals_stop", "force": True}, nid)
+                    except Exception:
+                        pass
+                    wait_until = time.monotonic() + 8.0
+                    while time.monotonic() < wait_until:
+                        latest_info = manager.seeder_info.get(nid, {})
+                        latest_petals = (latest_info.get("profile") or {}).get("petals") or {}
+                        if latest_info.get("state") != "busy" and latest_petals.get("status") in {None, "idle", "stopped", "cancelled", "failed"}:
+                            break
+                        await asyncio.sleep(0.5)
                 message = await assignment(stage, health)
                 ok = await manager.send_to_seeder(message, nid)
                 job["stage_status"][nid] = {"status": "sent" if ok else "delivery_failed"}
@@ -1420,14 +1444,18 @@ def install(app, manager, get_user_models=None, get_node_owner=None, event_cb=No
                 nonlocal setup_replacements
                 failed_setup_nodes.add(failed_nid)
                 # Best-effort cleanup of the failed stage on the original provider
-                if not is_persistent:
-                    if failed_nid in manager.seeder_info:
-                        manager.seeder_info[failed_nid]["busy"] = False
-                    if failed_nid in manager.active_seeders:
-                        try:
-                            await manager.send_to_seeder({"type": "petals_stop", "job_id": job["id"]}, failed_nid)
-                        except Exception:
-                            pass
+                if failed_nid in manager.seeder_info and not is_persistent:
+                    manager.seeder_info[failed_nid]["busy"] = False
+                if failed_nid in manager.active_seeders:
+                    try:
+                        stop_msg = (
+                            {"type": "petals_stop", "pool_id": pool_id, "force": True}
+                            if is_persistent
+                            else {"type": "petals_stop", "job_id": job["id"]}
+                        )
+                        await manager.send_to_seeder(stop_msg, failed_nid)
+                    except Exception:
+                        pass
                 old_lease = relay_leases.pop(failed_nid, None)
                 if old_lease:
                     try:
@@ -1459,6 +1487,18 @@ def install(app, manager, get_user_models=None, get_node_owner=None, event_cb=No
                 job["optimizer"]["predicted_plan_valid"] = False
                 job.setdefault("recovery_events", []).append(dev_event)
                 stage.update(replacement)
+                if is_persistent and pool_id:
+                    try:
+                        pool_manager.replace_failed_stage(
+                            pool_id,
+                            failed_nid,
+                            replacement_id,
+                            int(stage["start"]),
+                            int(stage["end"]),
+                            device=str(replacement.get("device", "cpu")),
+                        )
+                    except Exception:
+                        pass
                 assigned_sessions[replacement_id] = manager.active_seeders[replacement_id]
                 reserved_nodes.add(replacement_id)
                 if not is_persistent:

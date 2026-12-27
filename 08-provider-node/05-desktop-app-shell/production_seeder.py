@@ -1479,13 +1479,8 @@ class ComputeTorrentSeeder(ctk.CTk):
                     self.current_task = None
                 return
             elif msg_type == "petals_start":
-                same_persistent_pool = bool(
-                    getattr(self.petals, "persistent", False)
-                    and data.get("persistent")
-                    and data.get("pool_id")
-                    and data.get("pool_id") == getattr(self.petals, "pool_id", None)
-                )
-                if self.paused or not self.petals_enabled or (self.current_task and not same_persistent_pool):
+                reusable_persistent_slot = bool(getattr(self.petals, "persistent", False))
+                if self.paused or not self.petals_enabled or (self.current_task and not reusable_persistent_slot):
                     error = 'Layer sharing is disabled or provider is busy'
                     if not self.current_task:
                         self.petals.fail_job(data.get('job_id'), error)

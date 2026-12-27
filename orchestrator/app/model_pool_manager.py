@@ -56,6 +56,7 @@ class ModelPool:
     created_at: float = field(default_factory=time.time)
     last_used_at: float = field(default_factory=time.time)
     target_requests: int = 1
+    retired_nodes: Set[str] = field(default_factory=set)
 
     def matches_plan(self, plan: Iterable[dict]) -> bool:
         plan_map = {
@@ -153,6 +154,8 @@ class ModelPoolManager:
         prefix = shared_dht_prefix(model_id, revision)
         with self._lock:
             existing = self._pools.get(pid)
+            carryover_stages: Dict[str, PoolStage] = {}
+            retired_nodes: Set[str] = set()
             if existing is not None and existing.state != "stopped":
                 if existing.matches_plan(plan) and existing.state in {"initializing", "ready"}:
                     existing.last_used_at = now
@@ -162,6 +165,8 @@ class ModelPoolManager:
                         f"Cannot reconfigure persistent pool {pid} while "
                         f"{len(existing.active_sessions)} active session(s) depend on it"
                     )
+                carryover_stages = dict(existing.stages)
+                retired_nodes = set(existing.stages.keys())
                 # Idle mismatch -> retire old peer mappings before replacing.
                 for nid in list(existing.stages.keys()):
                     if self._peer_to_pool.get(nid) == pid:
@@ -177,16 +182,41 @@ class ModelPoolManager:
                         raise RuntimeError(
                             f"Peer {nid} is actively serving pool {other_pid} and cannot host a duplicate container"
                         )
+                    if other:
+                        retired_nodes.add(nid)
 
-            stages = {
-                s["node_id"]: PoolStage(
-                    node_id=s["node_id"],
-                    start=int(s["start"]),
-                    end=int(s["end"]),
-                    device=str(s.get("device", "cpu")),
-                )
-                for s in plan
-            }
+            stages: Dict[str, PoolStage] = {}
+            for s in plan:
+                nid = s["node_id"]
+                st_start = int(s["start"])
+                st_end = int(s["end"])
+                st_dev = str(s.get("device", "cpu"))
+                prev = carryover_stages.get(nid)
+                if (
+                    prev is not None
+                    and prev.status == "serving"
+                    and prev.peer_id
+                    and (prev.start, prev.end, prev.device) == (st_start, st_end, st_dev)
+                ):
+                    stages[nid] = PoolStage(
+                        node_id=nid,
+                        start=st_start,
+                        end=st_end,
+                        device=st_dev,
+                        peer_id=prev.peer_id,
+                        transport=prev.transport,
+                        status="serving",
+                        container_id=prev.container_id,
+                    )
+                    retired_nodes.discard(nid)
+                else:
+                    stages[nid] = PoolStage(
+                        node_id=nid,
+                        start=st_start,
+                        end=st_end,
+                        device=st_dev,
+                    )
+            all_serving = bool(stages) and all(st.status == "serving" and st.peer_id for st in stages.values())
             pool = ModelPool(
                 pool_id=pid,
                 model_id=model_id,
@@ -194,10 +224,11 @@ class ModelPoolManager:
                 dht_prefix=prefix,
                 layers=int(layers),
                 stages=stages,
-                state="initializing",
+                state="ready" if all_serving else "initializing",
                 created_at=now,
                 last_used_at=now,
                 target_requests=max(1, int(target_requests)),
+                retired_nodes=retired_nodes,
             )
             self._pools[pid] = pool
             for nid in stages:
