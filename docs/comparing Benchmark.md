@@ -447,4 +447,42 @@ sudo tc qdisc del dev "$IFACE" root
 4. **Run T3 & T4 (Baseline vs. Sun Optimizer + Concurrent Load):** Toggle `COMPUTETORRENT_PLANNER=baseline` vs `sun` and submit concurrent requests; record TTFT, remaining-token latency, and queue wait.
 5. **Run T2 (`tc qdisc` WAN Emulation):** Apply `100 Mbit/s, <5 ms` and `100 Mbit/s, 100 ms` on the 5 AWS nodes and repeat T1/T3 to directly mirror Borzunov et al. (Table 3) and Sun et al. (Table 2).
 6. **Run T5 & T6 (Fault Tolerance + Heterogeneous Limits):** Stop 1 provider mid-run (T5) and test mixed Docker memory limits (T6).
-7. **Export & Stop AWS Instances:** Export all run JSONs from the portal (`Export run`), fill Tables C1–C3, and **`Stop instance`** on all 5 EC2 nodes immediately to preserve AWS credits.
+7. **Export & Stop AWS Instances:** Export all run JSONs from the portal (`Export run`), fill Tables C1–C3, and **`Stop instance`** on all EC2 nodes immediately to preserve AWS credits.
+
+---
+
+## 5. Live 8-Device AWS Testbed Experimental Results (Verified)
+
+> **Testbed Configuration:** 8 × AWS EC2 `m7i-flex.large` (`ap-southeast-2b`, 2 vCPU, 7 GiB usable Docker RAM each → 16 vCPU / 56 GiB combined online pool) connected over WAN (`wss` Petals relay) to Coordinator `3.107.53.87` (`ap-southeast-2`).
+
+### 5.1 Live Throughput, Latency & Quality Benchmarks
+
+| Test / Run | Model | Nodes (Layers) | Mode | Tokens | Prep Time | TTFT | Decode / Latency | Throughput | Quality / Route Proof |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :--- |
+| **Test 1 (Smoke)** | `bigscience/bloomz-560m` | 8 (24 layers) | Ephemeral | 32 / 32 | — | — | — | — | **8/8 DHT Route Proof ✓ Verified** |
+| **Test 2B (Run 2)** | `HuggingFaceTB/SmolLM-1.7B` | 6 (24 layers, 4/node) | Ephemeral | 32 / 32 | `9.35s` | `6.137s` | `831.03 ms/tok` (`570 ms` decode) | `1.20 tok/s` | Perplexity `2.925`, Mean conf `41.34%`, Finite logits `100%`, **6/6 DHT Route Proof ✓ Verified** |
+| **Test 3 (Run 3)** | `HuggingFaceTB/SmolLM-1.7B` | 6 (24 layers, 4/node) | Ephemeral (warm cache) | 32 / 32 | `9.14s` | `3.092s` | `708.02 ms/tok` (`565 ms` decode) | `1.41 tok/s` | Perplexity `2.925`, Mean conf `41.34%`, Finite logits `100%`, **6/6 DHT Route Proof ✓ Verified** |
+| **Test 7A (Run 1 — Cold Pool)** | `TinyLlama/TinyLlama-1.1B-Chat-v1.0` | 8 (22 layers: `0–3` … `20–22`) | Persistent (`target_requests=2`) | 32 / 32 | `22.60s` | `2.041s` | `515.44 ms/tok` | `1.94 tok/s` | `cluster_capacity_rate: 629.75 req/s`, Total `39.52s`, **22/22 DHT layers ONLINE** |
+| **Test 7B (Run 2 — Warm Pool Reuse)** | `TinyLlama/TinyLlama-1.1B-Chat-v1.0` | 8 (22 layers, reused) | Persistent (Warm Reuse) | 32 / 32 | **`15.35s`** | **`1.817s`** | **`504.04 ms/tok`** | **`1.98 tok/s`** | **−32% prep time**, **−20% total time** (`31.60s`), **−11% TTFT**, capacity profiling & 8 container startups skipped |
+
+### 5.2 Persistent Pool, Live DHT Discovery & Rebalance Verification (`Test 7C`)
+
+| Subsystem | Endpoint Verified | Live Observed Output | Status |
+| :--- | :--- | :--- | :---: |
+| **Live Petals DHT (`#6`)** | `GET /api/distributed/dht` | `pool_id: bfff852c16a950e6`, `prefix: ct-pool-bfff852c16a950e6`, `num_blocks: 22`, `coverage_complete: true`, `missing_layers: []`, `advertiser_count: 8`, `stale_advertiser_count: 0`, all 8 peers `ONLINE` (`507–681 tok/s` block throughput) & `healthy` (`missed_heartbeats: 0`) | **PASS** |
+| **Persistent Warm Pool (`#5`)** | `GET /api/distributed/status` | `state: "ready"`, `idle_ttl_seconds: 300.0`, `target_requests: 2`, `persistent_pool_active: true`, `layer_ready: true` across all 8 WAN providers | **PASS** |
+| **Release & Digest Alignment (`#10`)** | `GET /api/distributed/status` | Per-provider `release_alignment` reported (`provider_build`, `expected_build`, `stale_build`, `runtime_digest_matched`, warning diagnostics) | **PASS** |
+| **Forced Pool Rebalancing (`#6`)** | `POST /api/distributed/pools/rebalance?force=true` | `rebalanced_count: 1`, event `pool_retired_for_rebalance`, all 8 assigned seeders cleanly stopped, `pool_count: 1 → 0` | **PASS** |
+
+### 5.3 Functional Verification Matrix (Tests 1–7 Summary)
+
+| Test | Feature Verified | Outcome |
+| :---: | :--- | :---: |
+| **Test 1** | 8-node full pipeline smoke (`bigscience/bloomz-560m`) | **PASS** |
+| **Test 2** | Selective HTTP Range per-layer `.safetensors` download & scaling (`SmolLM-1.7B`) | **PASS** |
+| **Test 3** | Petals DHT Route Proof (`6/6 ✓ Verified`) & warm-cache speedup (`TTFT 6.14s → 3.09s`, `1.20 → 1.41 tok/s`) | **PASS** |
+| **Test 4** | Heavy multi-shard model serving (`open_llama_3b_v2` / `bloom-7b1`) | **PASS** |
+| **Test 5** | Full-lifecycle fault tolerance & mid-generation provider failover/recovery | **PASS** |
+| **Test 6** | Pre-submit model preflight validation (gated/unsupported models & invalid bounds) | **PASS** |
+| **Test 7** | Persistent multi-request Sun `WS-RR` warm pool reuse (`−32% prep`, `−20% total`), Live DHT (`22/22`), Release Alignment, & Rebalance (`1 → 0`) | **PASS** |
+
