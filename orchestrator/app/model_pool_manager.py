@@ -41,6 +41,7 @@ class PoolStage:
     transport: str = "direct"
     status: str = "initializing"  # initializing | serving | failed | stopped
     container_id: Optional[str] = None
+    relay_lease: Optional[Dict[str, Any]] = None
 
 
 @dataclass
@@ -207,6 +208,7 @@ class ModelPoolManager:
                         transport=prev.transport,
                         status="serving",
                         container_id=prev.container_id,
+                        relay_lease=prev.relay_lease,
                     )
                     retired_nodes.discard(nid)
                 else:
@@ -243,6 +245,7 @@ class ModelPoolManager:
         peer_id: str,
         transport: str = "direct",
         container_id: Optional[str] = None,
+        relay_lease: Optional[Dict[str, Any]] = None,
     ) -> bool:
         """Update stage readiness; returns True when all pool stages are serving."""
         with self._lock:
@@ -255,6 +258,8 @@ class ModelPoolManager:
             st.status = "serving"
             if container_id:
                 st.container_id = container_id
+            if relay_lease:
+                st.relay_lease = dict(relay_lease)
             if pool.stages and all(s.status == "serving" and s.peer_id for s in pool.stages.values()):
                 pool.state = "ready"
                 return True

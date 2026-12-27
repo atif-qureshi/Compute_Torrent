@@ -1402,6 +1402,8 @@ def install(app, manager, get_user_models=None, get_node_owner=None, event_cb=No
                     and existing_stage.status == "serving"
                     and existing_stage.peer_id
                 ):
+                    if existing_stage.relay_lease:
+                        relay_leases[nid] = existing_stage.relay_lease
                     job["stage_status"][nid] = {
                         "status": "serving",
                         "peer_id": existing_stage.peer_id,
@@ -1559,6 +1561,8 @@ def install(app, manager, get_user_models=None, get_node_owner=None, event_cb=No
                         and existing_stage.status == "serving"
                         and existing_stage.peer_id
                     ):
+                        if existing_stage.relay_lease and stage["node_id"] not in relay_leases:
+                            relay_leases[stage["node_id"]] = existing_stage.relay_lease
                         ready.append({**stage, "peer_id": existing_stage.peer_id, "transport": existing_stage.transport})
                         continue
                     nid = stage["node_id"]
@@ -1593,6 +1597,7 @@ def install(app, manager, get_user_models=None, get_node_owner=None, event_cb=No
                                     nid,
                                     peer_id=merged_p["peer_id"],
                                     transport=transport,
+                                    relay_lease=relay_leases.get(nid),
                                 )
                             ready.append({**stage, "peer_id": merged_p["peer_id"], "transport": transport})
                     else:
