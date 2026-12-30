@@ -15,7 +15,7 @@ HOW TO RUN:
 
 2. When the desktop window opens:
    - Server Address (Link):
-     ws://3.107.53.87:8001/ws/seeder
+     ws://54.252.145.14:8001/ws/seeder
      (Already pre-filled by default)
    
    - One-Time Enrollment Code:

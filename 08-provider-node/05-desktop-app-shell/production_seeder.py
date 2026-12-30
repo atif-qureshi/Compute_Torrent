@@ -229,7 +229,7 @@ ctk.set_appearance_mode("light")
 ctk.set_default_color_theme("blue")
 
 # Configuration
-DEFAULT_ORCHESTRATOR_URL = os.getenv("ORCHESTRATOR_URL", "ws://3.107.53.87:8001/ws/seeder")
+DEFAULT_ORCHESTRATOR_URL = os.getenv("ORCHESTRATOR_URL", "ws://54.252.145.14:8001/ws/seeder")
 DEFAULT_ENROLLMENT_TOKEN = os.getenv("COMPUTETORRENT_SEEDER_ENROLLMENT_TOKEN", "local-volunteer-join")
 
 class ComputeTorrentSeeder(ctk.CTk):

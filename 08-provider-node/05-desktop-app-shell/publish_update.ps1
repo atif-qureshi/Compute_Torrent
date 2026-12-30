@@ -3,7 +3,7 @@
 #   powershell -NoProfile -ExecutionPolicy Bypass -File 08-provider-node\05-desktop-app-shell\publish_update.ps1 `
 #       -Notes "Fix shard download and auto-update"
 param(
-    [string]$Ec2Host = "ubuntu@3.107.53.87",
+    [string]$Ec2Host = "ubuntu@54.252.145.14",
     [string]$KeyPath = "$env:USERPROFILE\.ssh\computetorrent.pem",
     [string]$RemoteRepoDir = "/home/ubuntu/Compute_torrent",
     [string]$Notes = "",

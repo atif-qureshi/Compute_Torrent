@@ -27,8 +27,8 @@ PORT = int(os.environ.get("AWS_FLEET_PORTAL_PORT", "8787"))
 HOST = "127.0.0.1"
 TOOLS_DIR = Path(__file__).resolve().parent
 DEVICES_FILE = TOOLS_DIR / "aws_fleet_devices.json"
-DEFAULT_COORDINATOR_URL = "ws://3.107.53.87:8001/ws/seeder"
-DEFAULT_DASHBOARD_URL = "http://3.107.53.87:3000"
+DEFAULT_COORDINATOR_URL = "ws://54.252.145.14:8001/ws/seeder"
+DEFAULT_DASHBOARD_URL = "http://54.252.145.14:3002"
 
 DEFAULT_DEVICES = [
     {"id": "device-1", "name": "AWS Device 1", "ip": "203.0.113.11", "user": "ubuntu"},
@@ -1348,7 +1348,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
       </div>
 
       <div class="header-links">
-        <a class="pill-link" href="http://3.107.53.87:3000" target="_blank" rel="noopener">
+        <a class="pill-link" href="http://54.252.145.14:3002" target="_blank" rel="noopener">
           <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/><polyline points="15 3 21 3 21 9"/><line x1="10" y1="14" x2="21" y2="3"/></svg>
           Live Portal
         </a>
@@ -1417,7 +1417,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
               type="url"
               id="coordinator-url"
               name="coordinator_url"
-              value="ws://3.107.53.87:8001/ws/seeder"
+              value="ws://54.252.145.14:8001/ws/seeder"
               autocorrect="off"
               autocapitalize="none"
               spellcheck="false"
@@ -2113,7 +2113,7 @@ class PortalHandler(BaseHTTPRequestHandler):
         if origin and (
             origin.startswith("http://localhost:")
             or origin.startswith("http://127.0.0.1:")
-            or origin.startswith("http://3.107.53.87:")
+            or origin.startswith("http://54.252.145.14:")
             or origin.startswith("https://")
             or origin.startswith("http://")
         ):
