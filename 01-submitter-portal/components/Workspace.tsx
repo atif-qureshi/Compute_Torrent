@@ -56,7 +56,7 @@ export function WorkspaceProvider({
     setLoading(true)
     const abort = new AbortController()
     controller.current = abort
-    const timeout = setTimeout(() => abort.abort(), 12000)
+    const timeout = setTimeout(() => abort.abort(), 20000)
     await Promise.all(
       Object.entries(endpoints).map(async ([key, url]) => {
         try {

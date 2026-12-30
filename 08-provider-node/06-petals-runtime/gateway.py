@@ -287,6 +287,7 @@ class Handler(BaseHTTPRequestHandler):
                     if isinstance(payload, dict) and not payload.get("gateway_log_tail"):
                         payload["gateway_log_tail"] = tail_job_log(id)
                     return self.reply(200, payload)
+                exit_code = None
                 with LOCK:
                     proc = processes.get(id)
                     if proc and proc.poll() is None:
@@ -296,8 +297,24 @@ class Handler(BaseHTTPRequestHandler):
                             payload["gateway_log_tail"] = tail_job_log(id)
                         return self.reply(200, payload)
                     if proc is not None and proc.poll() is not None:
+                        exit_code = proc.returncode
                         processes.pop(id, None)
-                return self.reply(200, {"status": "failed", "error": "Runtime exited or restarted before producing a result; see gateway job log", "gateway_log_tail": tail_job_log(id)})
+                if exit_code in (-9, 137):
+                    err_msg = (
+                        f"Gateway inference process was killed by OS Out-Of-Memory (SIGKILL, exit code {exit_code}). "
+                        "Increase coordinator RAM/swap or use a smaller model; see gateway job log."
+                    )
+                elif exit_code is not None:
+                    err_msg = f"Runtime exited unexpectedly (exit code {exit_code}) before producing a result; see gateway job log"
+                else:
+                    err_msg = "Runtime exited or restarted before producing a result; see gateway job log"
+                failed_payload = {"status": "failed", "error": err_msg, "gateway_log_tail": tail_job_log(id)}
+                if exit_code is not None:
+                    try:
+                        output.write_text(json.dumps(failed_payload))
+                    except Exception:
+                        pass
+                return self.reply(200, failed_payload)
             length = int(self.headers.get("Content-Length", 0))
             if self.command != "POST" or not 0 < length <= 131072:
                 return self.reply(400, {"detail": "Invalid request"})

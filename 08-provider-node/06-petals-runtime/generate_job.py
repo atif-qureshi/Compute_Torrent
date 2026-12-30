@@ -1,5 +1,6 @@
 """Generate tokens using assigned Petals stages."""
 import contextlib
+import importlib.util
 import json
 import math
 import os
@@ -403,6 +404,97 @@ def prefetch_client_non_layer_weights(
     return client_dir, total_data_bytes
 
 
+def _pick_client_dtype(client_source: str, client_total_bytes: int, torch_mod):
+    """Select client module dtype to prevent OOM on low-RAM coordinators.
+
+    Large embedding tables (e.g. BLOOM-7B1: 1,960 MiB in fp16 -> 3,920 MiB in fp32)
+    double peak RAM when cast to float32. Keeping >= 256 MiB non-layer weights in
+    their native half precision cuts coordinator RSS by 2-3x while keeping layer
+    RPCs and logits in float32.
+    """
+    override = os.getenv("COMPUTETORRENT_CLIENT_DTYPE", "").strip().lower()
+    if override == "float32":
+        return torch_mod.float32
+    if override == "float16":
+        return torch_mod.float16
+    if override == "bfloat16":
+        return torch_mod.bfloat16
+
+    threshold = int(os.getenv("COMPUTETORRENT_CLIENT_HALF_THRESHOLD_BYTES", str(256 * 1024 * 1024)))
+    if int(client_total_bytes or 0) < threshold:
+        return torch_mod.float32
+
+    src_path = Path(client_source)
+    if src_path.is_dir():
+        st_path = src_path / "model.safetensors"
+        if st_path.is_file():
+            try:
+                with st_path.open("rb") as fp:
+                    hdr_len = struct.unpack("<Q", fp.read(8))[0]
+                    if 0 < hdr_len < 64 * 1024 * 1024:
+                        hdr = json.loads(fp.read(hdr_len).decode("utf-8"))
+                        dtypes = {
+                            meta.get("dtype")
+                            for k, meta in hdr.items()
+                            if k != "__metadata__" and isinstance(meta, dict)
+                        }
+                        if "BF16" in dtypes:
+                            return torch_mod.bfloat16
+                        if "F16" in dtypes:
+                            return torch_mod.float16
+            except Exception:
+                pass
+        cfg_path = src_path / "config.json"
+        if cfg_path.is_file():
+            try:
+                cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+                td = str(cfg.get("torch_dtype") or "").lower()
+                if td == "bfloat16":
+                    return torch_mod.bfloat16
+                if td == "float16":
+                    return torch_mod.float16
+            except Exception:
+                pass
+    return torch_mod.float16
+
+
+def _promote_small_norms_to_float32(model, torch_mod):
+    """Cast tiny 1D LayerNorm/RMSNorm modules to float32 so CPU norms never fail on Half."""
+    containers = [
+        model,
+        getattr(model, "transformer", None),
+        getattr(model, "model", None),
+    ]
+    for container in containers:
+        if container is None:
+            continue
+        for attr in ("word_embeddings_layernorm", "ln_f", "norm"):
+            mod = getattr(container, attr, None)
+            if mod is not None and hasattr(mod, "to"):
+                try:
+                    mod.to(dtype=torch_mod.float32)
+                except Exception:
+                    pass
+
+
+def _compute_lm_head_logits(lm_head, normed, torch_mod, chunk_rows: int = 8192):
+    """Compute final logits in float32 without materializing a full float32 copy of a half-precision lm_head."""
+    weight = getattr(lm_head, "weight", None)
+    if weight is None or getattr(weight, "dtype", None) == torch_mod.float32:
+        return lm_head(normed)
+    bias = getattr(lm_head, "bias", None)
+    x = normed.float()
+    vocab_size = int(weight.shape[0])
+    step = max(1024, int(chunk_rows))
+    parts = []
+    for start in range(0, vocab_size, step):
+        end = min(vocab_size, start + step)
+        w_chunk = weight[start:end].float()
+        b_chunk = bias[start:end].float() if bias is not None else None
+        parts.append(torch_mod.nn.functional.linear(x, w_chunk, b_chunk))
+    return torch_mod.cat(parts, dim=-1)
+
+
 def _execute(job, progress, managers):
     started = time.perf_counter()
     import torch
@@ -479,12 +571,13 @@ def _execute(job, progress, managers):
         dl_thread.start()
     try:
         tokenizer = AutoTokenizer.from_pretrained(repo_id, revision=revision, trust_remote_code=False)
-        model = AutoDistributedModelForCausalLM.from_pretrained(
-            client_source,
+        client_dtype = _pick_client_dtype(client_source, client_total_bytes, torch)
+        use_low_mem = importlib.util.find_spec("accelerate") is not None
+        load_kwargs = dict(
             revision=client_revision,
             initial_peers=job["bootstrap"],
             dht_prefix=job["prefix"],
-            torch_dtype=torch.float32,
+            torch_dtype=client_dtype,
             allowed_servers=job.get("allowed_servers") or [s["peer_id"] for s in job["plan"]],
             max_retries=4,
             connect_timeout=30,
@@ -494,6 +587,30 @@ def _execute(job, progress, managers):
             use_server_to_server=False,
             show_route=True,
             trust_remote_code=False,
+        )
+        if use_low_mem:
+            try:
+                model = AutoDistributedModelForCausalLM.from_pretrained(
+                    client_source,
+                    low_cpu_mem_usage=True,
+                    **load_kwargs,
+                )
+            except TypeError:
+                use_low_mem = False
+                model = AutoDistributedModelForCausalLM.from_pretrained(
+                    client_source,
+                    **load_kwargs,
+                )
+        else:
+            model = AutoDistributedModelForCausalLM.from_pretrained(
+                client_source,
+                **load_kwargs,
+            )
+        _promote_small_norms_to_float32(model, torch)
+        print(
+            f"[ct-client-load] Loaded {repo_id} client modules in {client_dtype} "
+            f"(low_cpu_mem_usage={use_low_mem}, slice_bytes={client_total_bytes})",
+            flush=True,
         )
     finally:
         stop_dl_watch.set()
@@ -608,12 +725,14 @@ def _execute(job, progress, managers):
                 )
             for step in range(remaining_limit):
                 if hasattr(model, "transformer") and hasattr(model.transformer, "word_embeddings"):
-                    embeds = model.transformer.word_embeddings(tokens)
+                    embeds = model.transformer.word_embeddings(tokens).float()
                     hidden = model.transformer.word_embeddings_layernorm(embeds) if hasattr(model.transformer, "word_embeddings_layernorm") else embeds
                 elif hasattr(model, "model") and hasattr(model.model, "embed_tokens"):
-                    hidden = model.model.embed_tokens(tokens)
+                    hidden = model.model.embed_tokens(tokens).float()
                 else:
-                    hidden = model.get_input_embeddings()(tokens)
+                    hidden = model.get_input_embeddings()(tokens).float()
+                if hidden.dtype != torch.float32:
+                    hidden = hidden.float()
                 step_rpc_sum = 0.0
                 for index, layer_stage in enumerate(stages):
                     assignment = job['plan'][index]
@@ -639,8 +758,9 @@ def _execute(job, progress, managers):
                     prefill_sec = step_rpc_sum
                 if hasattr(model, "lm_head"):
                     ln = getattr(getattr(model, "transformer", getattr(model, "model", None)), "ln_f", None) or getattr(getattr(model, "model", None), "norm", None)
-                    normed = ln(hidden[:, -1:, :]) if ln else hidden[:, -1:, :]
-                    logits = model.lm_head(normed)
+                    last_hidden = hidden[:, -1:, :].float()
+                    normed = ln(last_hidden) if ln else last_hidden
+                    logits = _compute_lm_head_logits(model.lm_head, normed, torch)
                 else:
                     logits = model(inputs_embeds=hidden).logits
 

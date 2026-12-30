@@ -244,7 +244,13 @@ class RecoveryPolicy:
         "cancelled",
         "stopped by operator",
         "out of memory",
+        "out-of-memory",
         "oom",
+        "sigkill",
+        "exit code -9",
+        "exit code 137",
+        "runtime exited or restarted",
+        "runtime exited unexpectedly",
     )
 
     def __init__(
