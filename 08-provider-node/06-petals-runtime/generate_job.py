@@ -514,13 +514,24 @@ def _execute(job, progress, managers):
 
     def _emit_client_slice_progress(dl_bytes, tot_bytes, speed_bps):
         pct = min(99, max(0, int((dl_bytes * 100) / tot_bytes))) if tot_bytes > 0 and dl_bytes < tot_bytes else (100 if tot_bytes > 0 else None)
+        detail = (
+            "Head weights cached · Loading embeddings into RAM…"
+            if tot_bytes > 0 and dl_bytes >= tot_bytes
+            else "Downloading head weights…"
+        )
         _emit(progress, "downloading_model", {
+            "stage_detail": detail,
             "downloaded_bytes": dl_bytes,
             "total_bytes": tot_bytes or None,
             "percent": pct,
             "speed_bps": speed_bps,
             "elapsed_seconds": round(time.perf_counter() - started, 1),
         })
+
+    _emit(progress, "downloading_model", {
+        "stage_detail": "Checking local cache & model headers…",
+        "elapsed_seconds": round(time.perf_counter() - started, 1),
+    })
 
     try:
         prefetched = prefetch_client_non_layer_weights(
@@ -552,6 +563,7 @@ def _execute(job, progress, managers):
             if weights_bytes > 0 and now_bytes > 0:
                 percent = min(99, max(1, int((now_bytes * 100) / weights_bytes)))
             _emit(progress, "downloading_model", {
+                "stage_detail": "Downloading model files…",
                 "downloaded_bytes": now_bytes,
                 "total_bytes": weights_bytes or None,
                 "percent": percent,
@@ -562,6 +574,7 @@ def _execute(job, progress, managers):
 
     if not used_client_slice:
         _emit(progress, "downloading_model", {
+            "stage_detail": "Downloading model files…",
             "downloaded_bytes": _model_cache_bytes(repo_id),
             "total_bytes": weights_bytes or None,
             "percent": 0 if weights_bytes else None,
@@ -570,6 +583,14 @@ def _execute(job, progress, managers):
         dl_thread = threading.Thread(target=watch_download, daemon=True)
         dl_thread.start()
     try:
+        if used_client_slice:
+            _emit(progress, "downloading_model", {
+                "stage_detail": "Loading tokenizer & embeddings into RAM…",
+                "downloaded_bytes": client_total_bytes,
+                "total_bytes": client_total_bytes or None,
+                "percent": 100 if client_total_bytes else None,
+                "elapsed_seconds": round(time.perf_counter() - started, 1),
+            })
         tokenizer = AutoTokenizer.from_pretrained(repo_id, revision=revision, trust_remote_code=False)
         client_dtype = _pick_client_dtype(client_source, client_total_bytes, torch)
         use_low_mem = importlib.util.find_spec("accelerate") is not None
@@ -619,6 +640,7 @@ def _execute(job, progress, managers):
 
     model.eval()
     _emit(progress, "connecting_layers", {
+        "stage_detail": "Connecting to layer providers…",
         "downloaded_bytes": client_total_bytes if used_client_slice else _model_cache_bytes(repo_id),
         "total_bytes": client_total_bytes or None,
         "percent": 100 if client_total_bytes else None,

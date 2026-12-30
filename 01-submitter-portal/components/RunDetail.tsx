@@ -262,11 +262,11 @@ export default function RunDetail({ job }: { job: any }) {
       {current.status === 'downloading_model' && (
         <div style={{ fontSize: 12 }}>
           <div className="inline-actions" style={{ justifyContent: 'space-between', marginBottom: 4 }}>
-            <span>Coordinator Gateway downloading tokenizer &amp; head weights</span>
+            <span>{coordinatorStage.stage_detail || 'Coordinator Gateway preparing tokenizer & head weights'}</span>
             <span className="mono" style={{ color: 'var(--muted)' }}>
               {coordinatorStage.downloaded_bytes != null
                 ? `${formatBytes(coordinatorStage.downloaded_bytes)}${coordinatorStage.total_bytes ? ` / ${formatBytes(coordinatorStage.total_bytes)}` : ''}${coordinatorStage.percent != null ? ` (${coordinatorStage.percent}%)` : ''}${coordinatorStage.speed_bps ? ` · ${formatSpeed(coordinatorStage.speed_bps)}` : ''}`
-                : 'Resolving cache files…'}
+                : 'Initializing…'}
             </span>
           </div>
           {coordinatorStage.percent != null && (

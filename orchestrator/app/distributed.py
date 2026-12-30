@@ -1928,7 +1928,7 @@ def install(app, manager, get_user_models=None, get_node_owner=None, event_cb=No
                             stage_map[nid] = {**cur_p, **({"progress": cur_lp} if isinstance(cur_lp, dict) and cur_lp and "progress" not in cur_p else {})}
                     stage_map["coordinator"] = {
                         "status": response.get("status", "running"),
-                        **{k: response[k] for k in ("downloaded_bytes", "total_bytes", "percent", "speed_bps", "elapsed_seconds", "generated_tokens", "max_new_tokens") if k in response},
+                        **{k: response[k] for k in ("stage_detail", "downloaded_bytes", "total_bytes", "percent", "speed_bps", "elapsed_seconds", "generated_tokens", "max_new_tokens") if k in response},
                     }
                     job["stage_status"] = stage_map
                     store.save(job)

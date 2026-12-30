@@ -385,7 +385,7 @@ class Handler(BaseHTTPRequestHandler):
                                      for peer in bootstrap]
                 request = ROOT / (job_id + ".request.json")
                 request.write_text(json.dumps(data))
-                (ROOT / (job_id + ".progress.json")).write_text(json.dumps({"status": "downloading_model", "progress": 0}))
+                (ROOT / (job_id + ".progress.json")).write_text(json.dumps({"status": "downloading_model", "progress": 0, "stage_detail": "Starting gateway runtime…"}))
                 with (ROOT / (job_id + ".log")).open("a") as log:
                     log.write(f"\n=== Gateway attempt started at {time.strftime('%Y-%m-%d %H:%M:%S')} ===\n")
                     log.flush()
