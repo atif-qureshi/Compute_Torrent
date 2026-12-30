@@ -1,6 +1,10 @@
 export type ModelRequirements = {
   min_providers: number
   max_providers: number
+  capable_providers?: number
+  total_online_providers?: number
+  cluster_layer_capacity?: number
+  cluster_can_host?: boolean
   total_ram_gb: number
   ram_per_provider_gb: number
   gpu_spec: string
@@ -14,7 +18,8 @@ export type ModelRequirements = {
 }
 
 /**
- * Compute deterministic hardware & provider requirements for a model.
+ * Compute deterministic hardware & provider requirements for a model,
+ * dynamically sized to the live system capacities of currently connected peers.
  * Uses backend-provided `model.requirements` when present, and falls back
  * to the exact same per-layer float32 + KV/runtime memory formula client-side.
  */
@@ -36,18 +41,30 @@ export function computeModelRequirements(model: any, eligibleNodes: any[] = []):
   const perLayerMiB = Math.ceil((12 * hiddenSize * hiddenSize * 4) / (1024 * 1024)) + 24
   const totalLayerGb = (layers * perLayerMiB) / 1024
 
-  let minProviders = Math.max(2, Math.min(8, layers, Math.ceil(totalLayerGb / 4.5)))
+  const baselineMin = Math.max(1, Math.min(8, layers, Math.ceil(totalLayerGb / 4.5)))
+  let minProviders = baselineMin
+  let capableProviders = 0
+  let clusterLayerCapacity = 0
+  let clusterCanHost = false
+
   if (eligibleNodes.length > 0) {
     const caps = eligibleNodes
       .map((n) => {
         const p = n?.profile || {}
-        const ram = Math.min(Number(p.free_ram_gb || p.RAM || 0), Number(p.memory_limit_gb || p.RAM || 0))
-        const usableMiB = Math.max(0, ram * 1024 * 0.9 - 256)
+        const cuda = Boolean(p.petals_cuda_ready) && Number(p.gpu_free_mib || 0) >= 2048
+        const usableMiB = cuda
+          ? Math.max(0, Number(p.gpu_free_mib || 0) * 0.9 - 128)
+          : Math.max(
+              0,
+              Math.min(Number(p.free_ram_gb || p.RAM || 0), Number(p.memory_limit_gb || p.RAM || 0)) * 1024 * 0.9 - 256
+            )
         return Math.max(0, Math.min(layers, Math.floor(usableMiB / perLayerMiB)))
       })
       .filter((c) => c > 0)
       .sort((a, b) => b - a)
 
+    capableProviders = caps.length
+    clusterLayerCapacity = caps.reduce((acc, c) => acc + c, 0)
     if (caps.length > 0) {
       let covered = 0
       let needed = 0
@@ -57,14 +74,21 @@ export function computeModelRequirements(model: any, eligibleNodes: any[] = []):
         if (covered >= layers) break
       }
       if (covered >= layers) {
-        minProviders = Math.max(caps.length >= 2 && layers >= 2 ? 2 : 1, Math.min(8, needed))
+        clusterCanHost = true
+        minProviders = Math.max(1, Math.min(8, needed))
       } else {
-        minProviders = Math.max(minProviders, Math.min(8, caps.length + 1))
+        const avgCap = Math.max(1, clusterLayerCapacity / caps.length)
+        const estNeeded = Math.ceil(layers / avgCap)
+        minProviders = Math.max(baselineMin, Math.min(8, Math.max(caps.length + 1, estNeeded)))
       }
     }
   }
 
-  const maxProviders = Math.min(8, Math.max(2, minProviders, Math.min(8, layers)))
+  const modelIdealMax = Math.max(minProviders, Math.min(8, layers, Math.ceil(totalLayerGb / 1.5)))
+  const maxProviders =
+    capableProviders > 0 && clusterCanHost
+      ? Math.max(minProviders, Math.min(modelIdealMax, capableProviders))
+      : Math.max(minProviders, Math.min(8, layers, modelIdealMax))
   minProviders = Math.min(minProviders, maxProviders)
 
   const totalRamGb = Math.round(Math.max(1.5, totalLayerGb + minProviders * 0.6) * 10) / 10
@@ -85,6 +109,10 @@ export function computeModelRequirements(model: any, eligibleNodes: any[] = []):
   return {
     min_providers: minProviders,
     max_providers: maxProviders,
+    capable_providers: capableProviders,
+    total_online_providers: eligibleNodes.length,
+    cluster_layer_capacity: clusterLayerCapacity,
+    cluster_can_host: clusterCanHost,
     total_ram_gb: totalRamGb,
     ram_per_provider_gb: ramPerProviderGb,
     gpu_spec: gpuSpec,

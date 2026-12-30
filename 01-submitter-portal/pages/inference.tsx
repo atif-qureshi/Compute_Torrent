@@ -238,7 +238,12 @@ export default function Studio() {
                 <div className="list-row">
                   <span>Eligible connected providers</span>
                   <strong>
-                    {unavailable ? 'Unknown' : eligible.length} / {recipe.min_peers} minimum
+                    {unavailable
+                      ? 'Unknown'
+                      : requirements?.capable_providers != null && requirements.capable_providers < eligible.length
+                        ? `${requirements.capable_providers} capable (of ${eligible.length} online)`
+                        : (requirements?.capable_providers ?? eligible.length)}{' '}
+                    / {recipe.min_peers} minimum
                   </strong>
                 </div>
                 <div className="list-row">
@@ -255,18 +260,37 @@ export default function Studio() {
                           Automatically calculated for <strong>{modelName(selected?.model_id || recipe.model_id)}</strong> ({requirements.layers} layers · ~{requirements.estimated_model_memory_gb} GB weights)
                         </p>
                       </div>
-                      <span className="badge positive">Auto-configured</span>
+                      <span className={`badge ${requirements.cluster_can_host === false && eligible.length > 0 ? 'warning' : 'positive'}`}>
+                        {requirements.cluster_can_host === false && eligible.length > 0 ? 'Capacity warning' : 'Auto-configured'}
+                      </span>
                     </div>
                     <div className="req-grid">
                       <div className="req-item">
                         <span className="req-label">Minimum Providers</span>
                         <strong className="req-value">{requirements.min_providers} {requirements.min_providers === 1 ? 'provider' : 'providers'}</strong>
-                        <small>{eligible.length >= requirements.min_providers ? `${eligible.length} eligible online now` : `Need ${requirements.min_providers - eligible.length} more eligible`}</small>
+                        <small>
+                          {(() => {
+                            const cap = requirements.capable_providers ?? eligible.length
+                            if (requirements.cluster_can_host) {
+                              return `${cap} capable online · fits all ${requirements.layers} layers`
+                            }
+                            if (cap > 0 && requirements.cluster_layer_capacity != null) {
+                              return `Only ${cap} capable online (${requirements.cluster_layer_capacity}/${requirements.layers} layers)`
+                            }
+                            return cap >= requirements.min_providers
+                              ? `${cap} capable online now`
+                              : `Need ${requirements.min_providers - cap} more capable`
+                          })()}
+                        </small>
                       </div>
                       <div className="req-item">
                         <span className="req-label">Maximum Providers</span>
-                        <strong className="req-value">{requirements.max_providers} providers</strong>
-                        <small>Auto-set limit (up to {requirements.layers} layers)</small>
+                        <strong className="req-value">{requirements.max_providers} {requirements.max_providers === 1 ? 'provider' : 'providers'}</strong>
+                        <small>
+                          {(requirements.capable_providers ?? 0) > 0
+                            ? `Sized to model & ${requirements.capable_providers} capable peer${requirements.capable_providers === 1 ? '' : 's'}`
+                            : `Auto-set limit (up to ${requirements.layers} layers)`}
+                        </small>
                       </div>
                       <div className="req-item">
                         <span className="req-label">RAM</span>
@@ -368,7 +392,7 @@ export default function Studio() {
                     Maximum providers
                     <input
                       type="number"
-                      min="2"
+                      min="1"
                       max="8"
                       value={recipe.max_peers}
                       disabled={busy}

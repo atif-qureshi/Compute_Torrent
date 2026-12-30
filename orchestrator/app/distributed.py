@@ -89,7 +89,7 @@ def parse_manifest(content, format="json", extra_catalog: Optional[Dict[str, dic
     revision = value.get("revision", "main")
     if not isinstance(revision, str) or not re.fullmatch(r"main|[a-f0-9]{40}", revision):
         raise ValueError("Revision must be main or an immutable 40-character commit SHA")
-    for name, default, lo, hi in (("max_new_tokens", 32, 1, 128), ("min_peers", 1, 1, 8), ("max_peers", 8, 2, 8)):
+    for name, default, lo, hi in (("max_new_tokens", 32, 1, 128), ("min_peers", 1, 1, 8), ("max_peers", 8, 1, 8)):
         val = value.get(name, default)
         if type(val) is not int or not lo <= val <= hi:
             raise ValueError(f"{name} must be an integer from {lo} to {hi}")
@@ -201,7 +201,8 @@ def estimate_model_requirements(spec: dict, peers: Optional[dict] = None) -> dic
     """Calculate compute & provider requirements for a catalog or private model.
 
     Uses the exact same per-layer float32 + KV/runtime memory formula as
-    provider_capacity() so UI requirements match backend placement feasibility.
+    provider_capacity() and adapts min/max providers to the live capacities of
+    currently connected peers so only peers that can handle the model are counted.
     """
     layers = max(1, int(spec.get("layers") or 24))
     hidden_size = max(256, int(spec.get("hidden_size") or 1024))
@@ -209,16 +210,26 @@ def estimate_model_requirements(spec: dict, peers: Optional[dict] = None) -> dic
     total_layer_mib = layers * per_layer_mib
     total_layer_gb = total_layer_mib / 1024.0
 
-    # Determine minimum providers: use live connected provider capacities when available,
-    # otherwise estimate assuming standard 6-7 GiB usable RAM per provider.
-    baseline_min = max(2, min(8, layers, math.ceil(total_layer_gb / 4.5)))
+    # Baseline minimum when no peers are connected (assuming ~4.5 GiB usable per peer).
+    baseline_min = max(1, min(8, layers, math.ceil(total_layer_gb / 4.5)))
     min_providers = baseline_min
+
+    total_online = len(peers) if isinstance(peers, dict) else 0
+    capable_providers = 0
+    cluster_layer_capacity = 0
+    cluster_can_host = False
+
     if isinstance(peers, dict) and peers:
         caps = sorted(
-            (provider_capacity({"layers": layers, "hidden_size": hidden_size}, info, use_native=False)[0] for info in peers.values()),
+            (
+                provider_capacity({"layers": layers, "hidden_size": hidden_size}, info, use_native=False)[0]
+                for info in peers.values()
+            ),
             reverse=True,
         )
         positive_caps = [c for c in caps if c > 0]
+        capable_providers = len(positive_caps)
+        cluster_layer_capacity = sum(positive_caps)
         if positive_caps:
             covered = 0
             needed = 0
@@ -228,14 +239,25 @@ def estimate_model_requirements(spec: dict, peers: Optional[dict] = None) -> dic
                 if covered >= layers:
                     break
             if covered >= layers:
-                min_providers = max(2 if len(positive_caps) >= 2 and layers >= 2 else 1, min(8, needed))
+                cluster_can_host = True
+                min_providers = max(1, min(8, needed))
             else:
-                # Cluster cannot cover all layers yet; keep hardware-based minimum.
-                min_providers = max(baseline_min, min(8, len(positive_caps) + 1))
+                # Connected capable peers cannot cover all layers yet; estimate total needed.
+                avg_cap = max(1.0, cluster_layer_capacity / len(positive_caps))
+                est_needed = math.ceil(layers / avg_cap)
+                min_providers = max(baseline_min, min(8, max(len(positive_caps) + 1, est_needed)))
 
-    max_providers = min(8, layers)
-    if max_providers < min_providers:
-        max_providers = min(8, max(2, min_providers))
+    # Size max_providers to BOTH the model's memory footprint and live capable peers.
+    # Avoid fanning out tiny models across 8 hops when 2-4 peers handle them efficiently,
+    # and never exceed the number of connected peers that can actually host this model.
+    model_ideal_max = max(min_providers, min(8, layers, math.ceil(total_layer_gb / 1.5)))
+    if capable_providers > 0 and cluster_can_host:
+        max_providers = max(min_providers, min(model_ideal_max, capable_providers))
+    elif capable_providers > 0:
+        max_providers = max(min_providers, min(8, layers, model_ideal_max))
+    else:
+        max_providers = max(min_providers, min(8, layers, model_ideal_max))
+
     if min_providers > max_providers:
         min_providers = max_providers
 
@@ -260,6 +282,10 @@ def estimate_model_requirements(spec: dict, peers: Optional[dict] = None) -> dic
     return {
         "min_providers": int(min_providers),
         "max_providers": int(max_providers),
+        "capable_providers": int(capable_providers),
+        "total_online_providers": int(total_online),
+        "cluster_layer_capacity": int(cluster_layer_capacity),
+        "cluster_can_host": bool(cluster_can_host),
         "total_ram_gb": total_ram_gb,
         "ram_per_provider_gb": ram_per_provider_gb,
         "gpu_spec": gpu_spec,
