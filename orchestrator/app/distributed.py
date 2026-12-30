@@ -197,6 +197,82 @@ def resolve_revision(spec, extra_catalog: Optional[Dict[str, dict]] = None):
 
 
 
+def estimate_model_requirements(spec: dict, peers: Optional[dict] = None) -> dict:
+    """Calculate compute & provider requirements for a catalog or private model.
+
+    Uses the exact same per-layer float32 + KV/runtime memory formula as
+    provider_capacity() so UI requirements match backend placement feasibility.
+    """
+    layers = max(1, int(spec.get("layers") or 24))
+    hidden_size = max(256, int(spec.get("hidden_size") or 1024))
+    per_layer_mib = math.ceil(12 * (hidden_size ** 2) * 4 / (2 ** 20)) + 24
+    total_layer_mib = layers * per_layer_mib
+    total_layer_gb = total_layer_mib / 1024.0
+
+    # Determine minimum providers: use live connected provider capacities when available,
+    # otherwise estimate assuming standard 6-7 GiB usable RAM per provider.
+    baseline_min = max(2, min(8, layers, math.ceil(total_layer_gb / 4.5)))
+    min_providers = baseline_min
+    if isinstance(peers, dict) and peers:
+        caps = sorted(
+            (provider_capacity({"layers": layers, "hidden_size": hidden_size}, info, use_native=False)[0] for info in peers.values()),
+            reverse=True,
+        )
+        positive_caps = [c for c in caps if c > 0]
+        if positive_caps:
+            covered = 0
+            needed = 0
+            for c in positive_caps:
+                covered += c
+                needed += 1
+                if covered >= layers:
+                    break
+            if covered >= layers:
+                min_providers = max(2 if len(positive_caps) >= 2 and layers >= 2 else 1, min(8, needed))
+            else:
+                # Cluster cannot cover all layers yet; keep hardware-based minimum.
+                min_providers = max(baseline_min, min(8, len(positive_caps) + 1))
+
+    max_providers = min(8, layers)
+    if max_providers < min_providers:
+        max_providers = min(8, max(2, min_providers))
+    if min_providers > max_providers:
+        min_providers = max_providers
+
+    # Total system RAM required across the cluster (model layers + runtime overhead per node)
+    total_ram_gb = round(max(1.5, total_layer_gb + (min_providers * 0.6)), 1)
+    ram_per_provider_gb = round(max(1.0, total_ram_gb / max(1, min_providers)), 1)
+
+    # Total GPU VRAM required if running on CUDA (weights + activations + KV buffer)
+    total_vram_gb = round(max(1.5, total_layer_gb * 1.15), 1)
+    vram_per_gpu_gb = round(max(1.0, total_vram_gb / max(1, min_providers)), 1)
+
+    if total_layer_gb <= 3.0:
+        gpu_spec = "Optional · NVIDIA CUDA GPU (CC ≥ 7.0) or CPU-only"
+        cpu_spec = f"2+ vCPU / node (x86_64 AVX2) · {min_providers * 2}+ vCPU total"
+    elif total_layer_gb <= 10.0:
+        gpu_spec = "Optional · NVIDIA CUDA GPU (4+ GB VRAM/node) or multi-node CPU"
+        cpu_spec = f"2–4 vCPU / node (x86_64 AVX2) · {min_providers * 2}+ vCPU total"
+    else:
+        gpu_spec = "Recommended · NVIDIA CUDA GPU (8+ GB VRAM/node) or 8-node CPU cluster"
+        cpu_spec = f"4+ vCPU / node (x86_64 AVX2/AVX-512) · {min_providers * 4}+ vCPU total"
+
+    return {
+        "min_providers": int(min_providers),
+        "max_providers": int(max_providers),
+        "total_ram_gb": total_ram_gb,
+        "ram_per_provider_gb": ram_per_provider_gb,
+        "gpu_spec": gpu_spec,
+        "total_vram_gb": total_vram_gb,
+        "vram_per_gpu_gb": vram_per_gpu_gb,
+        "cpu_spec": cpu_spec,
+        "per_layer_mib": int(per_layer_mib),
+        "estimated_model_memory_gb": round(total_layer_gb, 1),
+        "layers": layers,
+        "hidden_size": hidden_size,
+    }
+
+
 def provider_capacity(spec, info, *, use_native=True):
     """Use the same current capability checks for initial and replacement stages."""
     profile = info.get("profile", {})
@@ -904,9 +980,16 @@ def install(app, manager, get_user_models=None, get_node_owner=None, event_cb=No
     @router.get("/catalog")
     async def catalog(request: Request):
         principal = _principal(request)
-        base = [{"model_id": k, **v, "is_private": False} for k, v in CATALOG.items()]
+        active_peers = {n: i for n, i in manager.seeder_info.items() if n in manager.active_seeders}
+        base = [
+            {"model_id": k, **v, "is_private": False, "requirements": estimate_model_requirements(v, active_peers)}
+            for k, v in CATALOG.items()
+        ]
         private_map = _user_catalog(principal)
-        private = [{"model_id": k, **v} for k, v in private_map.items()]
+        private = [
+            {"model_id": k, **v, "requirements": estimate_model_requirements(v, active_peers)}
+            for k, v in private_map.items()
+        ]
         return [*private, *base]
 
     stale_stop_sent = {}

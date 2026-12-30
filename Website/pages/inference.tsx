@@ -7,6 +7,7 @@ import { CapacitySummary, useData } from '../components/Data'
 import { Empty, ErrorNotice, ResourceError, Section, Skeleton } from '../components/UI'
 import { modelName, readyNode, request } from '../lib/portal'
 import { initialRecipe, Recipe, validateRecipe } from '../lib/recipe'
+import { computeModelRequirements } from '../lib/requirements'
 
 export default function Studio() {
   const router = useRouter()
@@ -18,12 +19,39 @@ export default function Studio() {
   const [source, setSource] = useState('')
   const titleRef = useRef<HTMLHeadingElement>(null)
   const restored = useRef('')
+  const manualPeersRef = useRef(false)
+  const lastAutoModelRef = useRef('')
 
   const canInfer = user?.role !== 'worker'
   const eligible = nodes.filter(n => readyNode(n, providers))
   const gateway = resources.capacity?.data?.status === 'ready'
   const unavailable = !!resources.nodes?.error || !!resources.capacity?.error || !resources.nodes?.updated || !resources.capacity?.updated
   const selected = catalog.find(m => m.model_id === recipe.model_id)
+  const requirements = computeModelRequirements(selected, eligible)
+
+  const clusterRamGb = Math.round(
+    eligible.reduce((sum, n) => sum + Number(n?.profile?.free_ram_gb ?? n?.profile?.RAM ?? 0), 0) * 10
+  ) / 10
+  const clusterVramGb = Math.round(
+    (eligible.reduce((sum, n) => sum + Number(n?.profile?.gpu_free_mib ?? n?.profile?.VRAM ?? 0), 0) / 1024) * 10
+  ) / 10
+  const clusterCpuCores = eligible.reduce((sum, n) => sum + Number(n?.profile?.cpu_cores ?? n?.profile?.logical_cores ?? 0), 0)
+
+  useEffect(() => {
+    if (!selected || !requirements) return
+    if (lastAutoModelRef.current !== selected.model_id) {
+      lastAutoModelRef.current = selected.model_id
+      manualPeersRef.current = false
+    }
+    if (manualPeersRef.current) return
+    if (recipe.min_peers !== requirements.min_providers || recipe.max_peers !== requirements.max_providers) {
+      setRecipe(r => ({
+        ...r,
+        min_peers: requirements.min_providers,
+        max_peers: requirements.max_providers,
+      }))
+    }
+  }, [selected?.model_id, requirements?.min_providers, requirements?.max_providers])
 
   useEffect(() => {
     const queryModel = typeof router.query.model === 'string' ? router.query.model : ''
@@ -42,6 +70,7 @@ export default function Studio() {
     const old = jobs.find(j => j.id === id)
     if (old && restored.current !== id) {
       restored.current = id
+      manualPeersRef.current = true
       const s = old.spec || {}
       setRecipe({
         ...initialRecipe,
@@ -57,6 +86,21 @@ export default function Studio() {
   }, [jobs, router.query.from])
 
   function update(k: keyof Recipe, v: any) {
+    if (k === 'model_id') {
+      manualPeersRef.current = false
+      const nextModel = catalog.find(m => m.model_id === v)
+      const nextReq = computeModelRequirements(nextModel, eligible)
+      setRecipe(r => ({
+        ...r,
+        model_id: v,
+        ...(nextReq ? { min_peers: nextReq.min_providers, max_peers: nextReq.max_providers } : {}),
+      }))
+      setError('')
+      return
+    }
+    if (k === 'min_peers' || k === 'max_peers') {
+      manualPeersRef.current = true
+    }
     setRecipe(r => ({ ...r, [k]: v }))
     setError('')
   }
@@ -201,6 +245,53 @@ export default function Studio() {
                   <span>Model</span>
                   <strong>{selected?.label || recipe.model_id}</strong>
                 </div>
+
+                {requirements && (
+                  <div className="req-card" aria-label="Model compute requirements">
+                    <div className="req-card-head">
+                      <div>
+                        <h3>Model Compute Requirements</h3>
+                        <p>
+                          Automatically calculated for <strong>{modelName(selected?.model_id || recipe.model_id)}</strong> ({requirements.layers} layers · ~{requirements.estimated_model_memory_gb} GB weights)
+                        </p>
+                      </div>
+                      <span className="badge positive">Auto-configured</span>
+                    </div>
+                    <div className="req-grid">
+                      <div className="req-item">
+                        <span className="req-label">Minimum Providers</span>
+                        <strong className="req-value">{requirements.min_providers} {requirements.min_providers === 1 ? 'provider' : 'providers'}</strong>
+                        <small>{eligible.length >= requirements.min_providers ? `${eligible.length} eligible online now` : `Need ${requirements.min_providers - eligible.length} more eligible`}</small>
+                      </div>
+                      <div className="req-item">
+                        <span className="req-label">Maximum Providers</span>
+                        <strong className="req-value">{requirements.max_providers} providers</strong>
+                        <small>Auto-set limit (up to {requirements.layers} layers)</small>
+                      </div>
+                      <div className="req-item">
+                        <span className="req-label">RAM</span>
+                        <strong className="req-value">{requirements.total_ram_gb} GB total</strong>
+                        <small>~{requirements.ram_per_provider_gb} GB / node · Cluster free: {unavailable ? '—' : `${clusterRamGb} GB`}</small>
+                      </div>
+                      <div className="req-item">
+                        <span className="req-label">VRAM</span>
+                        <strong className="req-value">{requirements.total_vram_gb} GB total</strong>
+                        <small>~{requirements.vram_per_gpu_gb} GB / GPU (if CUDA) · Cluster: {unavailable ? '—' : `${clusterVramGb} GB`}</small>
+                      </div>
+                      <div className="req-item req-item-wide">
+                        <span className="req-label">GPU</span>
+                        <strong className="req-value">{requirements.gpu_spec}</strong>
+                        <small>Supports distributed CPU-only, GPU-only, or hybrid CPU+GPU execution</small>
+                      </div>
+                      <div className="req-item req-item-wide">
+                        <span className="req-label">CPU</span>
+                        <strong className="req-value">{requirements.cpu_spec}</strong>
+                        <small>Cluster online: {unavailable ? '—' : `${clusterCpuCores} vCPU across ${eligible.length} eligible nodes`}</small>
+                      </div>
+                    </div>
+                  </div>
+                )}
+
                 <div className="selection-note" style={{ marginTop: 20 }}>
                   Preflight checks node readiness; the backend measures model-specific memory and throughput before selecting contiguous layer ranges.
                 </div>
@@ -271,6 +362,7 @@ export default function Studio() {
                       disabled={busy}
                       onChange={e => update('min_peers', Number(e.target.value))}
                     />
+                    {requirements && <small>Auto-set to {requirements.min_providers} for this model</small>}
                   </label>
                   <label className="field">
                     Maximum providers
@@ -282,6 +374,7 @@ export default function Studio() {
                       disabled={busy}
                       onChange={e => update('max_peers', Number(e.target.value))}
                     />
+                    {requirements && <small>Auto-set to {requirements.max_providers} for this model</small>}
                   </label>
                 </div>
               </>
