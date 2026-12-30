@@ -159,11 +159,11 @@ def native_peers(now):
     spec=dict(model_id='bigscience/bloom-560m',revision='a'*40,layers=4,hidden_size=1024,min_peers=2,max_peers=4,max_new_tokens=8)
     peers={}
     for i,rate in [('a',20),('b',8)]:
-        profile=dict(petals_enabled=True,docker_ok=True,petals_protocol_version=1,petals_network_revision=2,
+        profile=dict(petals_enabled=True,docker_ok=True,petals_protocol_version=1,petals_network_revision=2,petals_capacity_protocol=2,
                      free_ram_gb=4,memory_limit_gb=4,disk_free_gb=10,gpu_free_mib=0,cpu_limit=2,
                      petals_runtime_digest='runtime-v1')
         profile['petals_capacity']=dict(model_id=spec['model_id'],revision=spec['revision'],source='petals-native-v1',
-            dtype='float32',quant_type='none',device='cpu',block_bytes=100000000,cache_bytes_per_block=1000000,
+            dtype='float32',quant_type='none',device='cpu',architecture_layers=spec['layers'],architecture_hidden_size=1024,attention_heads=16,kv_groups=16,kv_heads=16,head_dim=64,block_bytes=100000000,cache_bytes_per_block=1000000,
             available_bytes=4*2**30,reserve_bytes=256*2**20,capacity_layers=4,inference_rps=rate,measured_at=now)
         peers[i]=dict(profile=profile,state='idle',client_ip='192.168.1.5',server_host='192.168.1.7:8001',network_mode='LAN')
     return spec,peers
@@ -182,20 +182,46 @@ class RuntimeBridgeTests(unittest.TestCase):
         self.assertEqual(distributed.placement(self.spec,self.peers,calibration={},diagnostics=note),baseline)
         self.assertIn('fallback_reason',note)
         with self.assertRaises(ValueError):distributed.placement(self.spec,self.peers,calibration={},policy='sun')
-    def test_auto_gate_retains_equal_baseline_and_uses_lower_cost_sun_candidate(self):
-        note={}
-        distributed.placement(self.spec,self.peers,calibration=self.records(),diagnostics=note)
-        self.assertEqual(note['algorithm'],'baseline')
-        self.assertIn('does not improve',note['fallback_reason'])
-        self.spec['layers']=24
-        for info in self.peers.values():info['profile']['petals_capacity']['capacity_layers']=24
-        note={};plan=distributed.placement(self.spec,self.peers,calibration=self.records(),diagnostics=note)
-        self.assertEqual(note['algorithm'],'sun_cg_bp_ws_rr_single_request')
+    def test_auto_always_runs_sun_when_calibrated_and_reports_the_baseline(self):
+        for layers in (4,24):
+            self.spec['layers']=layers
+            for info in self.peers.values():info['profile']['petals_capacity'].update(capacity_layers=layers,architecture_layers=layers)
+            note={};plan=distributed.placement(self.spec,self.peers,calibration=self.records(),diagnostics=note)
+            self.assertEqual(note['algorithm'],'sun_cg_bp_ws_rr_single_request')
+            self.assertEqual(plan[-1]['end'],layers)
+            self.assertEqual(note['baseline_predicted_faster'],
+                note['baseline_estimated_per_token_seconds']<note['estimated_per_token_seconds'])
         self.assertLess(note['estimated_per_token_seconds'],note['baseline_estimated_per_token_seconds'])
-        self.assertEqual(plan[-1]['end'],24)
+    def past(self,plan,algorithm):
+        return [dict(id='old',status='completed',updated_at=self.now,spec=dict(self.spec),plan=plan,
+                     optimizer=dict(algorithm=algorithm),stage_status={s['node_id']:{'status':'serving'} for s in plan})]
+    def test_auto_ignores_an_old_non_sun_split_and_a_sharded_checkpoint(self):
+        old=[dict(node_id='b',start=0,end=2),dict(node_id='a',start=2,end=4)]
+        for spec in (self.spec,{**self.spec,'shard_manifest':dict(sharded=True,shard_count=2)}):
+            note={};distributed.placement(spec,self.peers,calibration=self.records(),diagnostics=note,past_jobs=self.past(old,'baseline'))
+            self.assertEqual(note['algorithm'],'sun_cg_bp_ws_rr_single_request')
+        note={};plan=distributed.placement(self.spec,self.peers,calibration={},diagnostics=note,past_jobs=self.past(old,'baseline'))
+        self.assertEqual(note['algorithm'],'cached_layer_affinity')
+        self.assertIn('calibration is missing',note['fallback_reason'])
+    def test_equal_cost_keeps_the_downloaded_sun_split_but_a_real_gain_moves_it(self):
+        plan=distributed.placement(self.spec,self.peers,calibration=self.records())
+        old=[{**plan[1],'start':0,'end':1},{**plan[0],'start':1,'end':4}]
+        note={};kept=distributed.placement(self.spec,self.peers,calibration=self.records(),diagnostics=note,past_jobs=self.past(old,'sun_cg_bp_ws_rr_single_request'))
+        self.assertTrue(note['reused_previous_sun_split'])
+        self.assertEqual([(s['node_id'],s['start'],s['end']) for s in kept],[(s['node_id'],s['start'],s['end']) for s in old])
+        slow=[dict(node_id='b',start=0,end=3),dict(node_id='a',start=3,end=4)]
+        note={};moved=distributed.placement(self.spec,self.peers,calibration=self.records(),diagnostics=note,past_jobs=self.past(slow,'sun_cg_bp_ws_rr_single_request'))
+        self.assertFalse(note['reused_previous_sun_split']);self.assertEqual(moved[0]['node_id'],plan[0]['node_id'])
+    def test_contradictory_probe_does_not_lock_auto_out_of_sun(self):
+        records=self.records();key=calibration_key(self.spec,'a',self.peers['a'],'cpu')
+        records[key]=dict(source='pending-compute-calibration',estimated_round_trip_seconds=None,estimated_block_seconds=None,
+                          observed_p95_rpc_seconds=.08,blocks=2,measured_at=self.now,transport='direct')
+        note={};distributed.placement(self.spec,self.peers,calibration=records,diagnostics=note)
+        self.assertEqual(note['algorithm'],'sun_cg_bp_ws_rr_single_request')
+        self.assertEqual(note['unresolved_links'],['a'])
     def test_stale_network_or_changed_runtime_cannot_be_used(self):
         records=self.records()
-        for r in records.values():r['measured_at']-=901
+        for r in records.values():r['measured_at']-=21601
         with self.assertRaises(CalibrationUnavailable):sun_plan(self.spec,self.peers,distributed.provider_capacity,distributed.native_capacity,records,self.now)
         records=self.records();self.peers['a']['profile']['petals_runtime_digest']='other-runtime'
         with self.assertRaises(CalibrationUnavailable):sun_plan(self.spec,self.peers,distributed.provider_capacity,distributed.native_capacity,records,self.now)
@@ -235,8 +261,9 @@ class CoordinatorSunFlowTests(unittest.IsolatedAsyncioTestCase):
         from types import SimpleNamespace
         from unittest.mock import patch
         from fastapi import FastAPI
+        request=SimpleNamespace(state=SimpleNamespace())
         now=time.time();spec,peers=native_peers(now);spec['layers']=24
-        for info in peers.values():info['profile']['petals_capacity']['capacity_layers']=24
+        for info in peers.values():info['profile']['petals_capacity'].update(capacity_layers=24,architecture_layers=24)
         manager=SimpleNamespace(active_seeders={n:object() for n in peers},seeder_info=peers)
         starts=[];submitted=[]
         async def send(message,node):
@@ -268,13 +295,13 @@ class CoordinatorSunFlowTests(unittest.IsolatedAsyncioTestCase):
                 failure=patch.object(distributed.Store,'save_calibrations',side_effect=OSError('fixture telemetry disk full'))
                 from contextlib import nullcontext
                 with failure if telemetry_failure else nullcontext():
-                    await submit(distributed.Upload(content={**spec,'prompt':'fixture'}))
+                    await submit(distributed.Upload(content={**spec,'prompt':'fixture'}),request)
                     for _ in range(100):
-                        jobs=await listing()
+                        jobs=await listing(request)
                         if jobs[0]['status'] in {'failed','completed'}:break
                         await asyncio.sleep(.01)
                     for shutdown in app.router.on_shutdown:await shutdown()
-                job=(await listing())[0]
+                job=(await listing(request))[0]
             self.assertEqual(job['status'],'completed',job)
             self.assertEqual(job['optimizer']['algorithm'],'sun_cg_bp_ws_rr_single_request')
             self.assertEqual([(p['start'],p['end']) for p in starts],[(0,23),(23,24)])

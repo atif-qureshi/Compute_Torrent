@@ -10,6 +10,7 @@ import os
 from pathlib import Path
 import sys
 import tempfile
+import time
 import unittest
 from unittest.mock import AsyncMock, patch
 
@@ -22,7 +23,7 @@ import distributed
 
 def profile(**overrides):
     return dict(petals_enabled=True, docker_ok=True, petals_protocol_version=1,
-                petals_network_revision=2, free_ram_gb=6, memory_limit_gb=6,
+                petals_network_revision=2, petals_capacity_protocol=2, free_ram_gb=6, memory_limit_gb=6,
                 disk_free_gb=10, gpu_free_mib=0, petals_relay_protocol=1, **overrides)
 
 
@@ -139,7 +140,7 @@ class SchedulerTests(unittest.IsolatedAsyncioTestCase):
             app = FastAPI()
             distributed.install(app, manager)
             status = next(r.endpoint for r in app.routes if r.path == "/api/distributed/status")
-            result = await status()
+            result = await status(SimpleNamespace(state=SimpleNamespace()))
             self.assertFalse(result["providers"][0]["layer_ready"])
             self.assertIn("telemetry", result["providers"][0]["layer_reason"])
 
@@ -149,11 +150,22 @@ class SchedulerTests(unittest.IsolatedAsyncioTestCase):
             seeder_info={n: dict(profile=profile(), state="idle", busy=False)
                          for n in ("a", "b", "small", "spare")})
         manager.seeder_info["small"]["profile"]["free_ram_gb"] = 0.5
+        request = SimpleNamespace(state=SimpleNamespace())
         sent, replaced, inference, dropped = [], False, False, False
         routes, revoked = [], []
         async def send(message, node):
             nonlocal replaced
             sent.append((node, dict(message)))
+            if message["type"] == "petals_capacity":
+                info = manager.seeder_info[node]
+                info["profile"]["petals_capacity"] = dict(
+                    model_id=message["spec"]["model_id"], revision=message["spec"]["revision"],
+                    source="petals-native-v1", dtype="float32", quant_type="none", device="cpu",
+                    architecture_layers=24, architecture_hidden_size=1024, attention_heads=16,
+                    kv_groups=16, kv_heads=16, head_dim=64, block_bytes=50 * 2**20,
+                    cache_bytes_per_block=2**20, available_bytes=5 * 2**30, reserve_bytes=2**28,
+                    capacity_layers=24, inference_rps=4, measured_at=time.time())
+                info["capacity_response"] = dict(job_id=message["job_id"], error=None)
             if message["type"] == "petals_start":
                 manager.seeder_info[node]["profile"]["petals"] = dict(
                     job_id=message["job_id"], status="loading" if node == "b" else "serving",
@@ -218,15 +230,15 @@ class SchedulerTests(unittest.IsolatedAsyncioTestCase):
             listing = next(r.endpoint for r in app.routes
                            if r.path == "/api/distributed/jobs" and "GET" in r.methods)
             await submit(distributed.Upload(content=dict(model_id="bigscience/bloom-560m",
-                prompt="fixture", min_peers=2, max_peers=2)))
+                prompt="fixture", min_peers=2, max_peers=2)), request)
             for _ in range(100):
                 await real_sleep(0.01)
-                jobs = await listing()
+                jobs = await listing(request)
                 if jobs[0]["status"] in {"completed", "failed"}:
                     break
             for shutdown in app.router.on_shutdown:
                 await shutdown()
-            job = (await listing())[0]
+            job = (await listing(request))[0]
         starts = [(n, msg) for n, msg in sent if msg["type"] == "petals_start"]
         self.assertEqual([n for n, _ in starts], ["a", "b"] if failure == "no_spare" else ["a", "b", "spare"])
         self.assertEqual(starts[-1][1]["stage"]["device"], "cpu")
@@ -260,12 +272,12 @@ class SchedulerTests(unittest.IsolatedAsyncioTestCase):
     async def test_actual_scheduler_aborts_lost_inference_session(self):
         job = await self.exercise("disconnect")
         self.assertEqual(job["status"], "failed")
-        self.assertIn("cannot migrate safely", job["error"])
+        self.assertIn("No healthy replica or replacement provider", job["error"])
 
     async def test_reconnected_identity_does_not_reuse_lost_kv_session(self):
         job = await self.exercise("reconnect")
         self.assertEqual(job["status"], "failed")
-        self.assertIn("cannot migrate safely", job["error"])
+        self.assertIn("No healthy replica or replacement provider", job["error"])
 
 
 if __name__ == "__main__":

@@ -26,7 +26,9 @@ if not RUNTIME_DIR.is_dir() and not getattr(sys, "frozen", False):
 
 def provider_identity():
     return {"petals_network_revision": NETWORK_REVISION, "petals_provider_build": PROVIDER_BUILD,
-            "petals_relay_protocol": 1, "petals_capacity_protocol": 2}
+            "petals_relay_protocol": 1, "petals_capacity_protocol": 2,
+            "petals_weight_formats": {"cpu": ["float32", "bfloat16"],
+                                      "cuda": ["float32", "bfloat16", "float16", "int8", "nf4"]}}
 
 
 @lru_cache(maxsize=2)

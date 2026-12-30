@@ -71,3 +71,36 @@ Produce the evidence for the research questions: single node vs P2P with 1, 2, 4
 
 ## Out of scope
 Large-scale live-network tests, long-running soak tests.
+
+## Scripts for the paper comparisons
+Three kinds of numbers exist. Never mix them in one table, and put only the first kind in the thesis result rows.
+
+| Script | Kind of number |
+|---|---|
+| `run_live_experiments.py` | **Measured** on the real coordinator and providers |
+| `local_experiments.py` | Measured on real Petals servers, but all on one computer with a tiny random model and emulated distances. Shows that a method works and in which direction it moves, not how fast ComputeTorrent is |
+| `simulate_planners.py` | **Simulation** of the setup in Sun et al. (BLOOM-176B on A100s). No model runs |
+
+Run on the coordinator, from the repository folder:
+
+```bash
+# T3: baseline, original Petals and Sun in turns; mean and standard deviation
+python 11-evaluation-benchmark/run_live_experiments.py planners --network "AWS, no limit" --repeats 5
+# T2: set the limit on every provider (docs/comparing Benchmark.md, 4.3), then
+python 11-evaluation-benchmark/run_live_experiments.py planners --network "100 Mbit/s, 100 ms" --repeats 5
+# T4: people asking at the same time (sharing needs COMPUTETORRENT_EXECUTION_MODE=persistent)
+python 11-evaluation-benchmark/run_live_experiments.py users --users 1 2 4 8
+# T5: the script says which provider to switch off
+python 11-evaluation-benchmark/run_live_experiments.py recovery --tokens 128 --repeats 3
+```
+
+The local ones need the pinned Petals runtime:
+
+```bash
+python 11-evaluation-benchmark/local_experiments.py planners   # or network, users, recovery
+python 11-evaluation-benchmark/simulate_planners.py --fixed-delay none
+```
+
+`simulate_planners.py --fixed-delay paper` adds the constants in the simulator that Sun et al. published: 250 s of
+start-up for each Petals request but 60 s for each of theirs. Those constants cause a large part of the first-token gain
+there, so report the comparison without them as well.

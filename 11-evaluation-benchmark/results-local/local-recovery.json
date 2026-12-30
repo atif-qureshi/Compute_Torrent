@@ -1,0 +1,16 @@
+{
+ "experiment": "recovery",
+ "measurement_kind": "real Petals servers on one computer; small random model; emulated distances",
+ "results": {
+  "failed stage only": [
+   1.304115412000101,
+   1.3192195139999967,
+   1.2874659389999579
+  ],
+  "restart from generated tokens": [
+   5.184711640999922,
+   5.334730303000015,
+   4.811516336000295
+  ]
+ }
+}

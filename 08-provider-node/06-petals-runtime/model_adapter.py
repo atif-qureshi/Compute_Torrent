@@ -42,3 +42,86 @@ def inspect_distributed_config(config):
         "num_key_value_heads": heads // kv_groups,
         "head_dim": hidden_size // heads,
     }
+
+
+# name -> (dtype of activations, KV cache and unquantized weights; Petals QuantType)
+WEIGHT_FORMATS = {
+    "float32": ("float32", "NONE"),
+    "bfloat16": ("bfloat16", "NONE"),
+    "float16": ("float16", "NONE"),
+    "int8": ("float16", "INT8"),  # LLM.int8(), as in the Petals paper
+    "nf4": ("float16", "NF4"),  # 4-bit, as in QLoRA
+}
+CPU_FORMATS = ("float32", "bfloat16")  # bitsandbytes and float16 kernels need CUDA.
+
+
+def weight_format(spec, device):
+    """Return (name, dtype name, quant type name) the coordinator asked for."""
+    name = spec.get("weights") or "float32"
+    if name not in WEIGHT_FORMATS or (device == "cpu" and name not in CPU_FORMATS):
+        raise ValueError(f"Weight format {name!r} cannot run on {device}")
+    return (name, *WEIGHT_FORMATS[name])
+
+
+# What the coordinator can ask for, and the hivemind codec behind it.
+TRANSFER_CODECS = {
+    "none": "NONE",
+    "float16": "FLOAT16",
+    "8bit": "BLOCKWISE_8BIT",  # Dynamic blockwise quantization, as in the Petals paper.
+}
+
+
+class TransferCodec:
+    """Compress hidden states on their way out and count the bytes both ways.
+
+    Petals applies one codec to every tensor of a request, but the dummy integer
+    tensors it adds cannot be float-compressed, and bfloat16 has no codec, so
+    neither can simply be switched on.
+    """
+
+    def __init__(self, mode):
+        from hivemind import deserialize_torch_tensor, serialize_torch_tensor
+        from hivemind.proto.runtime_pb2 import CompressionType
+        self.mode = mode if mode in TRANSFER_CODECS else "none"
+        self.types = CompressionType
+        self._pack, self._unpack = serialize_torch_tensor, deserialize_torch_tensor
+        self.sent = self.received = self.uncompressed = 0
+
+    def _codec(self, values):
+        # 8-bit adds a 1 KiB table to every 4096 values, so for one token of a
+        # small model float16 is no larger and more exact.
+        name = TRANSFER_CODECS[self.mode]
+        if self.mode == "8bit" and values <= 1024 * -(-values // 4096):
+            name = "FLOAT16"
+        return getattr(self.types, name)
+
+    def pack(self, tensor, compression=None, **options):
+        import torch
+        while self.mode != "none" and tensor.is_floating_point() and tensor.numel():
+            try:
+                message = self._pack(tensor.float() if tensor.dtype == torch.bfloat16 else tensor,
+                                     self._codec(tensor.numel()), **options)
+                self.sent += len(message.buffer)
+                self.uncompressed += tensor.numel() * 4
+                return message
+            except Exception as exc:  # For example bitsandbytes is missing.
+                weaker = "float16" if self.mode == "8bit" else "none"
+                print(f"[ct-transfer] {self.mode} compression is unavailable ({type(exc).__name__}: {exc}); "
+                      f"using {weaker}", flush=True)
+                self.mode = weaker
+        message = self._pack(tensor, self.types.NONE, **options)
+        self.sent += len(message.buffer)
+        self.uncompressed += tensor.numel() * (4 if tensor.is_floating_point() else tensor.element_size())
+        return message
+
+    def unpack(self, message):
+        tensor = self._unpack(message)
+        self.received += len(message.buffer)
+        self.uncompressed += tensor.numel() * (4 if tensor.is_floating_point() else tensor.element_size())
+        return tensor
+
+    def install(self, module):
+        """Use this codec for everything `module` sends and receives."""
+        module.serialize_torch_tensor = self.pack
+        module.deserialize_torch_tensor = self.unpack
+        return self

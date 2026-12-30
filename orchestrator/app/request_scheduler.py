@@ -16,7 +16,7 @@ from __future__ import annotations
 
 import asyncio
 from collections import deque
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import os
 import threading
 import time
@@ -88,14 +88,25 @@ class RequestScheduler:
             alloc = self._allocators.get(pool_key)
             if alloc is None:
                 return {}
-            sessions: Dict[str, list[Session]] = {}
-            with alloc._lock:
-                for record in alloc.active.values():
-                    for st in record["route"].stages:
-                        sessions.setdefault(st.node_id, []).append(
-                            Session(record["id"], st.end - st.start, record["finish_at"])
-                        )
-            return sessions
+            return self._sessions(alloc, time.time())
+
+    @staticmethod
+    def _sessions(alloc: OnlineAllocator, now: float) -> Dict[str, list[Session]]:
+        """Live sessions by node, with an honest end time for overdue ones.
+
+        A request running past its predicted end still holds its cache. Taken
+        literally, Eq. 20 would then see a wait of zero and keep choosing that
+        full provider. Expect it to need as long again as it is already late.
+        """
+        sessions: Dict[str, list[Session]] = {}
+        with alloc._lock:
+            for record in alloc.active.values():
+                late = now - record["finish_at"]
+                finish_at = now + max(1.0, late) if late >= 0 else record["finish_at"]
+                for st in record["route"].stages:
+                    sessions.setdefault(st.node_id, []).append(
+                        Session(record["id"], st.end - st.start, finish_at))
+        return sessions
 
     def is_active_or_queued(self, request_id: str) -> bool:
         with self._lock:
@@ -108,9 +119,17 @@ class RequestScheduler:
         layers: int,
         target_requests: int = 1,
         clients: Optional[Tuple[str, ...]] = None,
+        hosting: Optional[list] = None,
     ) -> OnlineAllocator:
         with self._lock:
             existing = self._allocators.get(pool_key)
+            if hosting is not None:
+                if existing is not None and existing.layers == layers:
+                    existing.follow_hosts(servers, hosting)
+                    return existing
+                alloc = OnlineAllocator(servers, layers, clients=clients, placement=hosting)
+                self._allocators[pool_key] = alloc
+                return alloc
             if existing is not None:
                 # Reconfigure only when no live KV sessions exist on this pool.
                 if not existing.active and (
@@ -135,9 +154,12 @@ class RequestScheduler:
         output_tokens: int = 32,
         target_requests: int = 1,
         now: Optional[float] = None,
+        hosting: Optional[list] = None,
     ) -> Tuple[bool, Optional[Route], float]:
         """Atomically verify capacity & reserve KV-cache/peer slots for a request.
 
+        `hosting` lists every range the pool really hosts, replicas included;
+        `plan` is the one route through it that this request will use.
         Returns (admitted, route_or_none, estimated_wait_seconds).
         """
         now = time.time() if now is None else now
@@ -168,8 +190,9 @@ class RequestScheduler:
                     layers,
                     target_requests=max(1, int(target_requests)),
                     clients=(client,),
+                    hosting=hosting,
                 )
-                if not alloc.active and len(alloc.placement) != len(plan):
+                if hosting is None and not alloc.active and len(alloc.placement) != len(plan):
                     alloc.reconfigure(servers, target_requests=max(1, int(target_requests)), clients=(client,))
                 # Reserve the exact stages in `plan` inside OnlineAllocator under its lock
                 # so dispatched stages and KV-cache reservations can never diverge.
@@ -178,12 +201,7 @@ class RequestScheduler:
                         raise ValueError("Duplicate active request")
                     by_id = {s.node_id: s for s in alloc.servers}
                     hosts = {p.node_id: p for p in alloc.placement}
-                    sessions: Dict[str, list[Session]] = {}
-                    for record in alloc.active.values():
-                        for st in record["route"].stages:
-                            sessions.setdefault(st.node_id, []).append(
-                                Session(record["id"], st.end - st.start, record["finish_at"])
-                            )
+                    sessions = self._sessions(alloc, now)
                     stages = []
                     max_wait = 0.0
                     total_inf = 0.0
@@ -281,6 +299,24 @@ class RequestScheduler:
                 if alloc is not None:
                     alloc.complete(request_id)
         self.notify()
+
+    def reassign(self, request_id: str, from_node: str, to_node: str) -> None:
+        """Move a live reservation after a stage recovered on another provider."""
+        with self._lock:
+            res = self._active.get(request_id)
+            if res is None:
+                return
+            res.nodes = tuple(to_node if n == from_node else n for n in res.nodes)
+            if from_node in res.cache_bytes_by_node:
+                res.cache_bytes_by_node[to_node] = res.cache_bytes_by_node.pop(from_node)
+            if res.route is not None:
+                res.route = replace(res.route, stages=tuple(
+                    replace(st, node_id=to_node) if st.node_id == from_node else st for st in res.route.stages))
+                alloc = self._allocators.get(res.pool_key)
+                if alloc is not None:
+                    with alloc._lock:
+                        if request_id in alloc.active:
+                            alloc.active[request_id]["route"] = res.route
 
     def affected_requests_for_node(self, node_id: str) -> list[str]:
         """Return only active request IDs that depend on `node_id` (unaffected sessions excluded)."""

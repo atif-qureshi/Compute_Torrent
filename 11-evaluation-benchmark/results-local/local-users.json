@@ -1,0 +1,91 @@
+{
+ "experiment": "users",
+ "measurement_kind": "real Petals servers on one computer; small random model; emulated distances",
+ "results": {
+  "1 / one route": {
+   "per_token": {
+    "mean": 0.09203125,
+    "std": 0.0,
+    "runs": 1
+   },
+   "first_token": {
+    "mean": 0.181,
+    "std": 0.0,
+    "runs": 1
+   },
+   "remaining_token": {
+    "mean": 0.08916129032258063,
+    "std": 0.0,
+    "runs": 1
+   }
+  },
+  "2 / one route": {
+   "per_token": {
+    "mean": 0.09296875,
+    "std": 0.0,
+    "runs": 2
+   },
+   "first_token": {
+    "mean": 0.158,
+    "std": 0.009899494936611674,
+    "runs": 2
+   },
+   "remaining_token": {
+    "mean": 0.09087096774193548,
+    "std": 0.00031933854634230984,
+    "runs": 2
+   }
+  },
+  "2 / two routes": {
+   "per_token": {
+    "mean": 0.09376562499999999,
+    "std": 0.001568893170757656,
+    "runs": 2
+   },
+   "first_token": {
+    "mean": 0.195,
+    "std": 0.014142135623730944,
+    "runs": 2
+   },
+   "remaining_token": {
+    "mean": 0.0905,
+    "std": 0.0011633047045327052,
+    "runs": 2
+   }
+  },
+  "4 / one route": {
+   "per_token": {
+    "mean": 0.0973828125,
+    "std": 0.0007596492988818371,
+    "runs": 4
+   },
+   "first_token": {
+    "mean": 0.17049999999999998,
+    "std": 0.010115993936995672,
+    "runs": 4
+   },
+   "remaining_token": {
+    "mean": 0.09502419354838709,
+    "std": 0.0007074132993773586,
+    "runs": 4
+   }
+  },
+  "4 / two routes": {
+   "per_token": {
+    "mean": 0.1021875,
+    "std": 0.0007486967844194378,
+    "runs": 4
+   },
+   "first_token": {
+    "mean": 0.19374999999999998,
+    "std": 0.01613226580490168,
+    "runs": 4
+   },
+   "remaining_token": {
+    "mean": 0.09923387096774193,
+    "std": 0.0009276180245365156,
+    "runs": 4
+   }
+  }
+ }
+}

@@ -1,14 +1,17 @@
 """Generate tokens using assigned Petals stages."""
 import contextlib
+import copy
 import importlib.util
 import json
 import math
 import os
+import queue
 import re
 import struct
 import sys
 import threading
 import time
+import uuid
 from pathlib import Path
 
 
@@ -242,10 +245,10 @@ def _emit(progress, status, extra=None):
         progress(status)
 
 
-def execute(job, progress):
+def execute(job, progress, replacements=None):
     managers = []
     try:
-        return _execute(job, progress, managers)
+        return _execute(job, progress, managers, replacements)
     finally:
         unique = {id(manager): manager for manager in managers}.values()
         dhts = {}
@@ -495,11 +498,250 @@ def _compute_lm_head_logits(lm_head, normed, torch_mod, chunk_rows: int = 8192):
     return torch_mod.cat(parts, dim=-1)
 
 
-def _execute(job, progress, managers):
+def pin_stage_to_peer(sequence_manager, peer_id):
+    """Keep this stage on the provider the coordinator chose.
+
+    In a shared pool several providers advertise the same layers, and Petals
+    would pick among them by its own rule, ignoring Sun's route and its cache
+    reservation. The config object is shared by all stages, hence the copy.
+    """
+    if not peer_id:
+        return
+    sequence_manager.config = copy.copy(sequence_manager.config)
+    sequence_manager.config.allowed_servers = [str(peer_id)]
+    # Petals' own retry cannot continue a session after its first step (the new
+    # server starts at position 0, which it then rejects); StageRunner can.
+    sequence_manager.config.max_retries = 1
+    sequence_manager.allowed_servers = sequence_manager._peer_ids_to_set([str(peer_id)])
+
+
+def allow_direct_transfer(session_module):
+    """Let a step name the providers that should get its output directly.
+
+    Petals servers can push an output to the next server, but this Petals
+    version stopped asking them to: it always sends a position, and the code
+    that names the next servers is the `else` of that.
+    """
+    from hivemind import MSGPackSerializer
+    session_class = session_module._ServerInferenceSession
+    if hasattr(session_class, "ct_metadata"):
+        return
+    original = session_class._step
+
+    async def _step(self, request):
+        if self.ct_metadata:
+            request.metadata = MSGPackSerializer.dumps({**MSGPackSerializer.loads(request.metadata), **self.ct_metadata})
+        return await original(self, request)
+    session_class.ct_metadata, session_class._step = None, _step
+
+
+class StageReplaced(Exception):
+    """The coordinator named another provider while this one was being called."""
+
+
+class StageRunner:
+    """Runs the stages of one request and repairs only the one that breaks.
+
+    Every stage keeps the inputs it was sent. When its provider fails, those
+    inputs are replayed on a new session for that stage alone; the attention
+    caches of all other providers stay as they are (Petals, section 3.2).
+    """
+
+    def __init__(self, remote, plan, managers, *, replacements=None, report=None, wait_seconds=900,
+                 direct=False):
+        self.remote, self.plan, self.managers = remote, plan, managers
+        self.replacements, self.report = replacements or dict, report or (lambda peer, error: None)
+        self.wait_seconds, self.max_length = wait_seconds, None
+        self.stages = [None] * len(plan)
+        self.sessions = [None] * len(plan)
+        self.history = [[] for _ in plan]
+        self.events, self._used, self._abandoned = [], set(), []
+        self.direct, self.pushed, self._run, self._step = direct, set(), uuid.uuid4().hex, -1
+        for index in range(len(plan)):
+            self._bind(index)
+
+    def _bind(self, index):
+        assigned = self.plan[index]
+        self.stages[index] = stage = self.remote[assigned["start"]:assigned["end"]]
+        pin_stage_to_peer(stage.sequence_manager, assigned.get("peer_id"))
+        self.managers.append(stage.sequence_manager)
+
+    def adopt(self, index):
+        """Switch to the provider the coordinator chose instead, if it did."""
+        changed = False
+        while True:
+            peer = self.plan[index].get("peer_id")
+            new = self.replacements().get(str(peer)) if peer else None
+            if not new or peer in self._used:
+                return changed
+            self._used.add(peer)
+            self._abandon(index)
+            self.plan[index] = {**self.plan[index], **new, "start": self.plan[index]["start"],
+                                "end": self.plan[index]["end"]}
+            self._bind(index)
+            self.stages[index].sequence_manager.update(wait=False)
+            print(f"[recovery] stage {index} moves to {new.get('node_id')}", flush=True)
+            changed = True
+
+    def _abandon(self, index):
+        session, self.sessions[index] = self.sessions[index], None
+        if session is None:
+            return
+        self._abandoned.append(session)  # Its destructor would block on a dead peer.
+        from hivemind.moe.client.remote_expert_worker import RemoteExpertWorker
+        from hivemind.proto import runtime_pb2
+        for server in getattr(session, "_server_sessions", []):
+            inbox, server._outputs_stream, server.closed = server._inputs_queue, None, True
+            if inbox is not None:  # Lets a provider that is still alive free its cache.
+                RemoteExpertWorker.run_coroutine(inbox.put(runtime_pb2.ExpertRequest()))
+
+    def _next_servers(self, index):
+        """Whom this stage's provider should send its output to, besides us.
+
+        Only between providers that listen on an address of their own. Behind
+        the relay the bytes would cross the coordinator's computer anyway.
+        """
+        chain = []
+        for a, b in zip(self.plan[index:], self.plan[index + 1:]):
+            session = self.sessions[index + len(chain) + 1]
+            servers = getattr(session, "_server_sessions", None)
+            if (a.get("transport"), b.get("transport")) != ("direct", "direct") or not servers or not servers[0].stepped:
+                break
+            # The span counts from the start of its own stage; the provider needs layers.
+            chain.append((servers[0].span.peer_id.to_base58(), servers[0].session_id, b["start"], b["end"]))
+        return chain
+
+    def _call(self, index, count, reconnect=False):
+        """One call that a replacement can interrupt: a silent peer may hang for minutes."""
+        stage, session = self.stages[index], self.sessions[index]
+        if session is None:
+            from petals.client.inference_session import InferenceSession
+            session = self.sessions[index] = InferenceSession(stage.sequence_manager, self.max_length)
+        rebuild = not session.position
+        inputs = self.history[index][-1]
+        if rebuild and len(self.history[index]) > 1:
+            import torch
+            inputs = torch.cat(self.history[index], dim=1)
+        if self.direct and not rebuild:
+            # Every fourth token takes the ordinary way: Sun's model needs each
+            # provider's own round trip, which overlapping transfers hide.
+            chain = self._next_servers(index) if self._step % 4 else []
+            for server in session._server_sessions:
+                # The same step ID everywhere makes a provider that got the push
+                # ignore our own copy of that input, whichever comes first.
+                server.ct_metadata = dict(step_id=f"{self._run}-{self._step}", **({"next_servers": chain} if chain else {}))
+            self.pushed.update(range(index + 1, index + 1 + len(chain)))
+        answers = queue.Queue()
+
+        def work():
+            import torch
+            try:
+                if reconnect:
+                    self._look_up_again(stage.sequence_manager)
+                with torch.inference_mode():
+                    answers.put((session.step(inputs), None))
+            except BaseException as exc:
+                answers.put((None, exc))
+        threading.Thread(target=work, daemon=True).start()
+        while True:
+            try:
+                output, error = answers.get(timeout=.25)
+            except queue.Empty:
+                if self.adopt(index):
+                    raise StageReplaced("the coordinator replaced this provider during the call")
+                continue
+            if error is not None:
+                raise error
+            return output[:, -count:]
+
+    @staticmethod
+    def _look_up_again(manager):
+        for peer in manager.allowed_servers or ():
+            manager.on_request_success(peer)  # Lifts the short ban after a failure.
+        with manager._thread_start_lock:
+            if not manager.is_alive():
+                manager._thread.start()
+        manager.update(wait=True)
+
+    def step(self, index, hidden):
+        """Returns (output, whether this call had to recover)."""
+        if index == 0:
+            self._step += 1
+            self.pushed = set()
+        self.history[index].append(hidden)
+        moved_from, started = self.plan[index], time.perf_counter()
+        moved = self.adopt(index)
+        try:
+            output = self._call(index, hidden.shape[1], reconnect=moved)
+            if moved and len(self.history[index]) > 1:
+                self._record(index, moved_from, started, 0, "replaced between tokens")
+            return output, moved
+        except (ValueError, TypeError, AttributeError):
+            raise  # Our own mistake; another provider would not help.
+        except Exception as exc:
+            return self._recover(index, hidden.shape[1], moved_from, exc), True
+
+    def _record(self, index, old, started, waited, error):
+        new = self.plan[index]
+        self.events.append({
+            "stage_index": index, "start": new["start"], "end": new["end"],
+            "from_node": old.get("node_id"), "to_node": new.get("node_id"),
+            "same_provider": old.get("peer_id") == new.get("peer_id"),
+            "replayed_tokens": int(sum(part.shape[1] for part in self.history[index])),
+            "waited_seconds": round(waited, 3), "recovery_seconds": round(time.perf_counter() - started, 3),
+            "error": str(error)[:240],
+        })
+
+    def _recover(self, index, count, old, error):
+        started, tries = time.perf_counter(), 0
+        while True:
+            failed = self.plan[index]
+            print(f"[recovery] stage {index} on {failed.get('node_id')} failed: "
+                  f"{type(error).__name__}: {str(error)[:200]}", flush=True)
+            self._abandon(index)
+            if not isinstance(error, StageReplaced):
+                if time.perf_counter() - started > self.wait_seconds:
+                    raise RuntimeError(f"Layer provider {failed.get('peer_id')} failed and was not replaced: {error}")
+                # A short interruption heals by itself; report only what lasts.
+                if tries >= 2:
+                    self.report(failed.get("peer_id"), error)
+                wake = time.perf_counter() + min(5, .5 * 2 ** tries)
+                while not self.adopt(index) and time.perf_counter() < wake:
+                    time.sleep(.1)
+                tries = tries + 1 if self.plan[index] is failed else 0
+            ready = time.perf_counter()
+            try:
+                output = self._call(index, count, reconnect=True)
+            except (ValueError, TypeError, AttributeError):
+                raise
+            except Exception as exc:
+                error = exc
+                continue
+            self._record(index, old, started, ready - started, error)
+            print(f"[recovery] stage {index} restored on {self.plan[index].get('node_id')}: "
+                  f"{self.events[-1]}", flush=True)
+            return output
+
+    def close(self):
+        for index, session in enumerate(self.sessions):
+            if session is not None:
+                try:
+                    session.close()
+                except Exception:
+                    self._abandon(index)
+
+
+def _execute(job, progress, managers, replacements=None):
     started = time.perf_counter()
     import torch
     from transformers import AutoTokenizer
     from petals import AutoDistributedModelForCausalLM
+    from petals.client import inference_session as petals_session
+    from model_adapter import TransferCodec
+
+    transfer = TransferCodec(job.get("transfer") or "none").install(petals_session)
+    if job.get("direct_transfer"):
+        allow_direct_transfer(petals_session)
 
     spec = job["spec"]
     repo_id = spec.get("source_identifier") or spec["model_id"]
@@ -655,13 +897,21 @@ def _execute(job, progress, managers):
     elif hasattr(model, "layers"):
         remote = model.layers
     managers.append(remote.sequence_manager)
-    stages = [remote[s["start"]:s["end"]] for s in job["plan"]]
-    managers.extend(stage.sequence_manager for stage in stages)
+    latest = {}
+
+    def report_failure(peer_id, error):
+        _emit(progress, "recovering", {**latest, "failed_peer_id": peer_id, "last_error": str(error)[:300]})
+
+    runner = StageRunner(remote, job["plan"], managers, replacements=replacements, report=report_failure,
+                         direct=bool(job.get("direct_transfer")))
+    stages = runner.stages
     deadline = time.monotonic() + 180
     last_connect_err = None
     attempt_idx = 0
     stage_sequences = []
     while True:
+        for index in range(len(stages)):
+            runner.adopt(index)
         try:
             stage_sequences = [
                 layer_stage.sequence_manager.make_sequence(mode="min_latency")
@@ -739,12 +989,8 @@ def _execute(job, progress, managers):
         _emit(progress, "running", build_live_metrics(output, 0.0, None))
         if remaining_limit <= 0:
             return original, output, 0.0
-        with torch.inference_mode(), contextlib.ExitStack() as stack:
-            active_sessions = []
-            for layer_stage in stages:
-                active_sessions.append(
-                    stack.enter_context(layer_stage.inference_session(max_length=len(prompt_ids) + limit))
-                )
+        runner.max_length = len(prompt_ids) + limit
+        with torch.inference_mode(), contextlib.closing(runner):
             for step in range(remaining_limit):
                 if hasattr(model, "transformer") and hasattr(model.transformer, "word_embeddings"):
                     embeds = model.transformer.word_embeddings(tokens).float()
@@ -756,11 +1002,11 @@ def _execute(job, progress, managers):
                 if hidden.dtype != torch.float32:
                     hidden = hidden.float()
                 step_rpc_sum = 0.0
-                for index, layer_stage in enumerate(stages):
-                    assignment = job['plan'][index]
+                for index in range(len(stages)):
                     rpc_started = time.perf_counter()
-                    hidden = layer_stage(hidden)
+                    hidden, recovered = runner.step(index, hidden)
                     rpc_elapsed = time.perf_counter() - rpc_started
+                    assignment = job['plan'][index]
                     if step == 0 or step == 1 or (step + 1) % 8 == 0:
                         phase_lbl = 'prefill' if step == 0 else f'decode step {step}'
                         print(
@@ -771,7 +1017,10 @@ def _execute(job, progress, managers):
                     step_rpc_sum += rpc_elapsed
                     rpc_timings.append(dict(
                         node_id=assignment['node_id'],
-                        phase='prefill' if step == 0 else 'decode',
+                        # Recovery is reported apart; it must not teach the
+                        # planner that a provider is slow.
+                        phase=('recovery' if recovered else 'prefill' if step == 0 else
+                               'decode_direct' if index in runner.pushed else 'decode'),
                         blocks=assignment['end'] - assignment['start'],
                         input_tokens=int(tokens.shape[1]),
                         seconds=rpc_elapsed,
@@ -805,14 +1054,15 @@ def _execute(job, progress, managers):
 
                 output.append(token)
                 decoded_so_far, hit_stop = _clean_output_text(tokenizer.decode(output, skip_special_tokens=True), prompt_mode)
-                _emit(progress, "running", build_live_metrics(output, time.perf_counter() - gen_started, prefill_sec))
+                latest.update(build_live_metrics(output, time.perf_counter() - gen_started, prefill_sec))
+                _emit(progress, "running", dict(latest))
                 tokens = torch.tensor([[token]], dtype=torch.long)
                 if token == tokenizer.eos_token_id or hit_stop:
                     break
                 if prompt_mode == "qa" and len(output) >= 6 and decoded_so_far.rstrip().endswith(".") and decoded_so_far.endswith("\n"):
                     break
             # Capture the actual peer spans used during the live session if Petals exposes them.
-            for idx, sess in enumerate(active_sessions):
+            for idx, sess in enumerate(runner.sessions):
                 try:
                     server_sessions = getattr(sess, "_server_sessions", None)
                     if server_sessions:
@@ -852,8 +1102,15 @@ def _execute(job, progress, managers):
         "perplexity": _safe_perplexity(log_probs),
         "finite_logits_pct": round(100.0 * finite_logit_steps / max(1, tokens_count - resumed_count), 2) if tokens_count > resumed_count else (100.0 if tokens_count else None),
         "recovery_resumed_tokens": resumed_count,
-        "recovery_mode": "checkpoint_prefill_resume" if resumed_count > 0 else "none",
+        "recovery_mode": ("failed_stage_only" if runner.events else
+                          "checkpoint_prefill_resume" if resumed_count > 0 else "none"),
+        "stage_recoveries": runner.events,
         "stage_rpc_timings": rpc_timings,
+        "transfer_compression": transfer.mode,
+        "direct_transfer_calls": sum(t["phase"] == "decode_direct" for t in rpc_timings),
+        "activation_bytes_sent": transfer.sent,
+        "activation_bytes_received": transfer.received,
+        "activation_bytes_as_float32": transfer.uncompressed,
         "route_proof": route_proof,
     }
 
@@ -930,12 +1187,21 @@ if __name__ == "__main__":
     job = json.loads(request.read_text())
     output_path = request.with_name(job["id"] + ".result.json")
     try:
+        replacement_file = request.with_name(job["id"] + ".replacement.json")
+
+        def replacements():
+            try:
+                return json.loads(replacement_file.read_text())
+            except (OSError, ValueError):
+                return {}
+
         result = execute(
             job,
             lambda status, extra=None: atomic(
                 request.with_name(job["id"] + ".progress.json"),
                 {"status": status, **(extra or {})},
             ),
+            replacements,
         )
     except Exception as exc:
         import traceback

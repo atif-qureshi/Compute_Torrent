@@ -281,9 +281,9 @@ def suggest_request_target(servers, layers, arrivals):
         raise ValueError('Servers and observed arrival counts are required')
     for count in arrivals:
         integer(count, 'arrival count', 0)
-    if len({(s.block_bytes,s.cache_bytes) for s in servers}) != 1:
-        raise ValueError('Equation 19 assumes common per-block/cache memory sizes')
-    sm, sc = servers[0].block_bytes, servers[0].cache_bytes
+    # (19) assumes one block size. A GPU with float16 weights next to a float32
+    # CPU breaks that; the largest sizes keep the bound sufficient.
+    sm, sc = max(s.block_bytes for s in servers), max(s.cache_bytes for s in servers)
     bound = math.floor((sum(s.memory_bytes for s in servers) - sm*(layers+len(servers))) / (sc*(layers+len(servers))))
     if bound < 1:
         return None
@@ -329,11 +329,12 @@ class OnlineAllocator:
     Completion-time predictions inform WS-RR but never silently free caches.
     A waiting proposal must be retried after real completion/progress updates.
     """
-    def __init__(self, servers, layers, target_requests=1, clients=None):
+    def __init__(self, servers, layers, target_requests=1, clients=None, placement=None):
         self._lock = threading.RLock()
         self.servers = list(servers)
         self.layers = layers
-        self.placement = cg_block_placement(servers, layers, target_requests, clients)
+        self.placement = (list(placement) if placement is not None else
+                          cg_block_placement(servers, layers, target_requests, clients))
         self.active = {}
 
     def propose(self, client, output_tokens, now):
@@ -370,6 +371,16 @@ class OnlineAllocator:
     def complete(self, request_id):
         with self._lock:
             self.active.pop(request_id,None)
+
+    def follow_hosts(self, servers, placement):
+        """Account against the blocks providers really host right now.
+
+        This moves nothing. It only mirrors changes that already happened in the
+        pool (a replica added, a failed host replaced), so it is safe while
+        sessions are live: their reservations stay keyed by server.
+        """
+        with self._lock:
+            self.servers, self.placement = list(servers), list(placement)
 
     def reconfigure(self, servers, target_requests=1, clients=None):
         with self._lock:

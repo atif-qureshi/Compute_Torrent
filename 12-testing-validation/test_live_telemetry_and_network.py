@@ -19,6 +19,7 @@ def load_module(name: str, path: Path):
 
 
 class LiveTelemetryAndAccuracyTests(unittest.TestCase):
+    @patch.object(sys, "path", [str(ROOT / "08-provider-node" / "06-petals-runtime"), *sys.path])
     def test_generate_job_streams_tokens_and_computes_real_accuracy_metrics(self):
         import torch
 
@@ -27,6 +28,13 @@ class LiveTelemetryAndAccuracyTests(unittest.TestCase):
 
         class FakeSeqManager:
             dht = type("FakeDHT", (), {"shutdown": lambda self: None})()
+
+            def __init__(self):
+                self.config = types.SimpleNamespace()
+
+            @staticmethod
+            def _peer_ids_to_set(peers):
+                return set(peers)
 
             def make_sequence(self, mode=None):
                 return None
@@ -45,14 +53,18 @@ class LiveTelemetryAndAccuracyTests(unittest.TestCase):
                 self.n = n
                 self.sequence_manager = FakeSeqManager()
 
-            def inference_session(self, max_length=None):
-                class Ctx:
-                    def __enter__(self): return self
-                    def __exit__(self, *args): return False
-                return Ctx()
+        class FakeSession:
+            position = 0
 
-            def __call__(self, hidden):
+            def __init__(self, sequence_manager, max_length):
+                pass
+
+            def step(self, hidden):
+                self.position += hidden.shape[1]
                 return hidden + 0.1
+
+            def close(self):
+                pass
 
         class FakeRemoteList(list):
             def __init__(self):
@@ -88,7 +100,7 @@ class LiveTelemetryAndAccuracyTests(unittest.TestCase):
                 return torch.cat([input_ids, extra], dim=1)
 
         class FakeTokenizer:
-            eos_token_id = 99
+            eos_token_id = 9
 
             def __call__(self, text, return_tensors="pt"):
                 return {"input_ids": torch.tensor([[1, 2]], dtype=torch.long)}
@@ -109,7 +121,13 @@ class LiveTelemetryAndAccuracyTests(unittest.TestCase):
             "plan": [{"node_id": "n1", "peer_id": "p1", "start": 0, "end": 4}],
             "spec": {"model_id": "bigscience/bloom-560m", "revision": "main", "prompt": "Hello", "max_new_tokens": 3, "benchmark": True},
         }
-        with patch.dict(sys.modules, {"transformers": fake_transformers, "petals": fake_petals}):
+        fake_session = types.ModuleType("petals.client.inference_session")
+        fake_session.InferenceSession = FakeSession
+        fake_client = types.ModuleType("petals.client")
+        fake_client.inference_session = fake_session
+        with patch.dict("os.environ", COMPUTETORRENT_ALLOW_COORDINATOR_BENCHMARK="1"), \
+                patch.dict(sys.modules, {"transformers": fake_transformers, "petals": fake_petals,
+                                      "petals.client": fake_client, "petals.client.inference_session": fake_session}):
             res = gen_mod.execute(job, lambda status, extra=None: events.append((status, extra)))
 
         self.assertEqual(res["status"], "completed")
@@ -177,6 +195,8 @@ class LiveTelemetryAndAccuracyTests(unittest.TestCase):
             def read(self):
                 return json.dumps({
                     "sha": "a" * 40,
+                    # The same reply serves the model's config.json.
+                    "architectures": ["BloomForCausalLM"], "model_type": "bloom", "n_layer": 24, "hidden_size": 1024, "n_head": 16, "vocab_size": 250880,
                     "siblings": [
                         {"rfilename": "model.safetensors", "size": 1118459525},
                         {"rfilename": "pytorch_model.bin", "size": 1118531895},

@@ -20,10 +20,12 @@ def measure(request):
     from petals.server.block_utils import get_block_size
     from petals.server.throughput import measure_compute_rps
     from petals.utils.convert_block import QuantType
-    from model_adapter import inspect_distributed_config
+    from model_adapter import inspect_distributed_config, weight_format
     spec, device = request["spec"], request["device"]
     if device not in {"cpu", "cuda"}:
         raise ValueError("Unsupported capacity-probe device")
+    _, dtype_name, quant_name = weight_format(spec, device)
+    dtype, quant_type = getattr(torch, dtype_name), QuantType[quant_name]
     torch.set_num_threads(max(1, int(request["cpu_limit"])))
     # Prefer the coordinator-resolved immutable revision, but don't let transient
     # Hub metadata/config lookup outages masquerade as lack of provider capacity.
@@ -39,11 +41,13 @@ def measure(request):
         adapter_info = inspect_distributed_config(config)
     except ValueError as exc:
         raise RuntimeError(f"Petals architecture preflight failed for '{model_id}': {exc}") from exc
-    block = get_block_size(config, "memory", dtype=torch.float32, quant_type=QuantType.NONE)
-    cache = int(2 * adapter_info["num_attention_heads"] * adapter_info["head_dim"] * 1024 * 4
+    block = get_block_size(config, "memory", dtype=dtype, quant_type=quant_type)
+    cache = int(2 * adapter_info["num_attention_heads"] * adapter_info["head_dim"] * 1024 * torch.finfo(dtype).bits // 8
                 / adapter_info["num_key_value_groups"])
-    rps = measure_compute_rps(config, torch.device(device), torch.float32,
-        quant_type=QuantType.NONE, tensor_parallel_devices=(torch.device(device),),
+    # tensor_parallel rejects a CUDA device object that has no index.
+    torch_device = torch.device("cuda:0" if device == "cuda" else "cpu")
+    rps = measure_compute_rps(config, torch_device, dtype,
+        quant_type=quant_type, tensor_parallel_devices=(torch_device,),
         n_tokens=1, n_steps=16, inference=True)
     gc.collect()
     if device == "cuda":
@@ -63,7 +67,7 @@ def measure(request):
     if not math.isfinite(rps) or rps <= 0:
         raise RuntimeError("Native Petals benchmark returned no usable throughput")
     return dict(model_id=spec["model_id"], revision=spec["revision"], device=device,
-        dtype="float32", quant_type="none", block_bytes=block, cache_bytes_per_block=cache,
+        dtype=dtype_name, quant_type=quant_name.lower(), block_bytes=block, cache_bytes_per_block=cache,
         available_bytes=available, reserve_bytes=reserve,
         capacity_layers=max(0, min(adapter_info["num_hidden_layers"], int((available - reserve) // (block + cache)))),
         inference_rps=rps, measured_at=time.time(), source="petals-native-v1",

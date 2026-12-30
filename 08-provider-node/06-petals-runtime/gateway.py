@@ -361,6 +361,25 @@ class Handler(BaseHTTPRequestHandler):
                             proc.kill()
                             proc.wait()
                 return self.reply(200, {"status": "stopped"})
+            if self.path == "/jobs/replace":
+                job_id, failed, stage = data.get("id", ""), data.get("failed_peer_id", ""), data.get("stage") or {}
+                peer = r"[A-Za-z0-9]{16,128}"
+                if (not re.fullmatch(r"[a-f0-9]{32}", job_id) or not re.fullmatch(peer, str(failed))
+                        or not re.fullmatch(peer, str(stage.get("peer_id", "")))):
+                    return self.reply(400, {"detail": "Invalid replacement"})
+                with LOCK:
+                    if (ROOT / (job_id + ".result.json")).exists():
+                        return self.reply(200, {"status": "finished"})
+                    proc = processes.get(job_id)
+                    if proc is None or proc.poll() is not None:
+                        return self.reply(200, {"status": "not_running"})
+                    path = ROOT / (job_id + ".replacement.json")
+                    known = json.loads(path.read_text()) if path.exists() else {}
+                    known[failed] = {key: stage[key] for key in ("node_id", "peer_id", "device", "transport") if key in stage}
+                    temporary = path.with_suffix(".tmp")
+                    temporary.write_text(json.dumps(known))
+                    temporary.replace(path)
+                return self.reply(200, {"status": "accepted"})
             if self.path != "/jobs" or not re.fullmatch(r"[a-f0-9]{32}", data.get("id", "")):
                 return self.reply(400, {"detail": "Invalid job"})
             job_id = data["id"]
@@ -376,6 +395,7 @@ class Handler(BaseHTTPRequestHandler):
                     else:
                         return self.reply(409, {"detail": "Job is already running on gateway"})
                 (ROOT / (job_id + ".result.json")).unlink(missing_ok=True)
+                (ROOT / (job_id + ".replacement.json")).unlink(missing_ok=True)
                 if len(processes) >= MAX_CONCURRENT_JOBS:
                     return self.reply(409, {"detail": "Gateway concurrency limit reached"})
                 # The inference child runs in this container. Connect it to the

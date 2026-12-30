@@ -586,9 +586,15 @@ def serve(request):
     from petals.server import server as petals_server_mod
     from petals.server.server import Server
     from petals.utils.convert_block import QuantType
+    from model_adapter import TransferCodec, weight_format
 
     spec, stage = request["spec"], request["stage"]
     is_wss = request.get("transport") == "wss"
+    weights, dtype_name, quant_name = weight_format(spec, stage["device"])
+    _slice_log(f"Loading weights as {weights}")
+    from petals.server import block_functions
+    # Before Server() forks its request handlers, so that they inherit it.
+    TransferCodec(request.get("transfer") or "none").install(block_functions)
 
     # Keep at least one CPU core responsive for p2pd, DHT announcements, and WSS
     # relay heartbeats during heavy float32 CPU forward passes.
@@ -682,8 +688,8 @@ def serve(request):
             initial_peers=request["bootstrap"], dht_prefix=request["prefix"],
             converted_model_name_or_path=model_source, revision=model_revision,
             block_indices=f"{stage['start']}:{stage['end']}", device=stage["device"],
-            torch_dtype="float32", quant_type=QuantType.NONE, compression=CompressionType.NONE,
-            host_maddrs=["/ip4/0.0.0.0/tcp/31330"], announce_maddrs=request["advertise_maddrs"],
+            torch_dtype=dtype_name, quant_type=QuantType[quant_name], compression=CompressionType.NONE,
+            host_maddrs=[f"/ip4/0.0.0.0/tcp/{int(request.get('listen_port') or 31330)}"], announce_maddrs=request["advertise_maddrs"],
             # WSS mapped workers are DHT clients; direct LAN servers remain full peers.
             reachable_via_relay=is_wss, use_relay=True, use_auto_relay=True,
             skip_reachability_check=True,

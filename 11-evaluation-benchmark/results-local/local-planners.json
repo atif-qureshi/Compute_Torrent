@@ -1,0 +1,66 @@
+{
+ "experiment": "planners",
+ "measurement_kind": "real Petals servers on one computer; small random model; emulated distances",
+ "results": {
+  "baseline": {
+   "per_token": {
+    "mean": 0.264375,
+    "std": 0.000698072121990262,
+    "runs": 3
+   },
+   "first_token": {
+    "mean": 0.5203333333333333,
+    "std": 0.020744477176668833,
+    "runs": 3
+   },
+   "remaining_token": {
+    "mean": 0.25611827956989247,
+    "std": 0.00042592048000726716,
+    "runs": 3
+   },
+   "plan": "far 0-1, middle 2-3, near-1 4-5, near-2 6-6, near-3 7-7",
+   "planning_seconds": 0.0007878830001573078,
+   "predicted_per_token": null
+  },
+  "petals": {
+   "per_token": {
+    "mean": 0.1521875,
+    "std": 0.0009535091438995256,
+    "runs": 3
+   },
+   "first_token": {
+    "mean": 0.28733333333333333,
+    "std": 0.0050332229568471705,
+    "runs": 3
+   },
+   "remaining_token": {
+    "mean": 0.1478279569892473,
+    "std": 0.0008301883073960277,
+    "runs": 3
+   },
+   "plan": "far 0-7",
+   "planning_seconds": 0.002953938999780803,
+   "predicted_per_token": null
+  },
+  "sun": {
+   "per_token": {
+    "mean": 0.06872916666666667,
+    "std": 0.0024725708828733997,
+    "runs": 3
+   },
+   "first_token": {
+    "mean": 0.14633333333333334,
+    "std": 0.014364307617610159,
+    "runs": 3
+   },
+   "remaining_token": {
+    "mean": 0.06622580645161291,
+    "std": 0.0030093506720257177,
+    "runs": 3
+   },
+   "plan": "near-3 0-2, near-2 3-5, near-1 6-7",
+   "planning_seconds": 0.0015562560001853853,
+   "predicted_per_token": 0.06822517649993642
+  }
+ }
+}

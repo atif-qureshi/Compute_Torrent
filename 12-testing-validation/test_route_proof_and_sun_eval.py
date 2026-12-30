@@ -128,7 +128,7 @@ class SunPredictionVsActualTests(unittest.TestCase):
         self.assertAlmostEqual(ev["per_token_error_pct"], 0.0)
         self.assertAlmostEqual(ev["sun_vs_baseline_predicted_speedup_pct"], 20.0)
 
-    def test_prepare_sun_servers_skips_uncalibrated_standby_nodes(self):
+    def test_prepare_sun_servers_labels_the_links_it_had_to_assume(self):
         now = 1_700_000_000.0
         spec = {"model_id": "HuggingFaceTB/SmolLM-1.7B", "revision": "rev1", "layers": 24, "min_peers": 2}
         peers = {
@@ -153,7 +153,7 @@ class SunPredictionVsActualTests(unittest.TestCase):
             "cache_bytes_per_block": 8 * 2**20,
             "inference_rps": 50.0,
         }
-        # Calibrate only n1 & n2; leave n3 & n4 as uncalibrated standby nodes
+        # Calibrate only n1 & n2; n3 & n4 joined later and were never measured
         cal = {}
         for nid in ("n1", "n2"):
             k = sun_runtime.calibration_key(spec, nid, peers[nid], "cpu")
@@ -164,8 +164,9 @@ class SunPredictionVsActualTests(unittest.TestCase):
                 "source": "gateway-stage-rpc-residual-v1",
                 "transport": "wss",
             }
-        servers, devices, _, _ = sun_runtime.prepare_sun_servers(spec, peers, cap_fn, native_fn, cal, now=now)
-        self.assertEqual(sorted(s.node_id for s in servers), ["n1", "n2"])
+        servers, devices, _, evidence = sun_runtime.prepare_sun_servers(spec, peers, cap_fn, native_fn, cal, now=now)
+        self.assertEqual(sorted(s.node_id for s in servers), ["n1", "n2", "n3", "n4"])
+        self.assertEqual(sorted(n for n, e in evidence.items() if e.get("assumed")), ["n3", "n4"])
         self.assertEqual(devices["n1"], "cpu")
 
         # When fewer than min_peers are calibrated, CalibrationUnavailable is raised

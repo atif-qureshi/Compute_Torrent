@@ -406,6 +406,8 @@ sudo tc qdisc del dev "$IFACE" root
 
 ---
 
+> **Scripts:** `11-evaluation-benchmark/run_live_experiments.py` runs T2, T3, T4 and T5 on the real providers and prints rows with mean ± std (commands in `11-evaluation-benchmark/README.md`). Fill the *TBD* cells below only from its output, never from the local or simulated experiments.
+
 ### 4.4 Ready-to-Fill Comparison Tables (For Your Thesis / Report)
 
 #### Table C1 — ComputeTorrent vs. Petals (ACL & NeurIPS 2023) Network & Concurrency Comparison

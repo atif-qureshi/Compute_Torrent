@@ -6,6 +6,7 @@ import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "orchestrator/app"))
 
 
 def module(name, path):
@@ -54,6 +55,7 @@ class SchedulingTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "found 0"):
             distributed.placement(spec, {"old": {"profile": profile}})
         profile["petals_network_revision"] = 2
+        profile["petals_capacity_protocol"] = 2
         plan = distributed.placement(spec, {"current": {"profile": profile}})
         self.assertEqual(plan[0]["end"], 24)
 

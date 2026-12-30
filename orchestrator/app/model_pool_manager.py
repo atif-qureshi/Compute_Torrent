@@ -43,6 +43,9 @@ class PoolStage:
     container_id: Optional[str] = None
     relay_lease: Optional[Dict[str, Any]] = None
     route_verified: bool = False
+    # Job whose petals_start launched this container. The provider keeps
+    # reporting that job ID, so later requests must match on it, not their own.
+    started_by: Optional[str] = None
 
 
 @dataclass
@@ -59,6 +62,39 @@ class ModelPool:
     last_used_at: float = field(default_factory=time.time)
     target_requests: int = 1
     retired_nodes: Set[str] = field(default_factory=set)
+    # Sun Server models as measured before the blocks were loaded. Free memory
+    # reported afterwards already excludes them and would undercount capacity.
+    servers: Dict[str, Any] = field(default_factory=dict)
+    algorithm: Optional[str] = None
+    policy: str = "auto"  # The planner that arranged it; experiments compare them.
+    # What a background load needs to know: the resolved model and bootstrap.
+    spec: Dict[str, Any] = field(default_factory=dict)
+    health: Dict[str, Any] = field(default_factory=dict)
+
+    def live_stages(self, *, serving_only: bool = False) -> list[PoolStage]:
+        """Stages a route may use, replicas included."""
+        return [st for st in self.stages.values()
+                if (st.status == "serving" and st.peer_id if serving_only else st.status not in {"failed", "stopped"})]
+
+    def covers(self, stages: Iterable[PoolStage]) -> bool:
+        """True when the ranges together span every layer (overlaps allowed)."""
+        boundary = 0
+        for st in sorted(stages, key=lambda s: s.start):
+            if st.start > boundary:
+                return False
+            boundary = max(boundary, st.end)
+        return boundary >= self.layers
+
+    def recompute_state(self) -> str:
+        """A pool is usable while some set of its stages covers the model.
+
+        Losing a replica therefore no longer degrades it, and a replica that is
+        still downloading no longer delays the requests that do not need it.
+        """
+        if self.state != "stopped":
+            self.state = ("ready" if self.covers(self.live_stages(serving_only=True))
+                          else "initializing" if self.covers(self.live_stages()) else "degraded")
+        return self.state
 
     def matches_plan(self, plan: Iterable[dict]) -> bool:
         plan_map = {
@@ -77,7 +113,7 @@ class ModelPool:
         return (
             self.state == "ready"
             and bool(self.stages)
-            and all(st.status == "serving" and bool(st.peer_id) for st in self.stages.values())
+            and self.covers(self.live_stages(serving_only=True))
         )
 
     def snapshot(self) -> Dict[str, Any]:
@@ -211,6 +247,7 @@ class ModelPoolManager:
                         container_id=prev.container_id,
                         relay_lease=prev.relay_lease,
                         route_verified=prev.route_verified,
+                        started_by=prev.started_by,
                     )
                     retired_nodes.discard(nid)
                 else:
@@ -220,7 +257,6 @@ class ModelPoolManager:
                         end=st_end,
                         device=st_dev,
                     )
-            all_serving = bool(stages) and all(st.status == "serving" and st.peer_id for st in stages.values())
             pool = ModelPool(
                 pool_id=pid,
                 model_id=model_id,
@@ -228,12 +264,12 @@ class ModelPoolManager:
                 dht_prefix=prefix,
                 layers=int(layers),
                 stages=stages,
-                state="ready" if all_serving else "initializing",
                 created_at=now,
                 last_used_at=now,
                 target_requests=max(1, int(target_requests)),
                 retired_nodes=retired_nodes,
             )
+            pool.recompute_state()
             self._pools[pid] = pool
             for nid in stages:
                 self._peer_to_pool[nid] = pid
@@ -249,7 +285,7 @@ class ModelPoolManager:
         container_id: Optional[str] = None,
         relay_lease: Optional[Dict[str, Any]] = None,
     ) -> bool:
-        """Update stage readiness; returns True when all pool stages are serving."""
+        """Update stage readiness; returns True once serving stages cover the model."""
         with self._lock:
             pool = self._pools.get(pool_id)
             if pool is None or node_id not in pool.stages:
@@ -262,13 +298,21 @@ class ModelPoolManager:
                 st.container_id = container_id
             if relay_lease:
                 st.relay_lease = dict(relay_lease)
-            if pool.stages and all(s.status == "serving" and s.peer_id for s in pool.stages.values()):
-                pool.state = "ready"
-                return True
-            return False
+            return pool.recompute_state() == "ready"
+
+    def drop_stage(self, pool_id: str, node_id: str) -> Optional[PoolStage]:
+        """Forget one stage, for example a replica whose provider left."""
+        with self._lock:
+            pool = self._pools.get(pool_id)
+            stage = pool.stages.pop(node_id, None) if pool else None
+            if stage is not None:
+                if self._peer_to_pool.get(node_id) == pool_id:
+                    self._peer_to_pool.pop(node_id, None)
+                pool.recompute_state()
+            return stage
 
     def mark_peer_disconnected(self, node_id: str) -> Optional[ModelPool]:
-        """Mark any pool hosting node_id as degraded if that peer drops."""
+        """Fail the stage on node_id; the pool degrades only if layers are lost."""
         with self._lock:
             pid = self._peer_to_pool.get(node_id)
             if not pid:
@@ -278,8 +322,7 @@ class ModelPoolManager:
                 return None
             if node_id in pool.stages:
                 pool.stages[node_id].status = "failed"
-            if pool.state != "stopped":
-                pool.state = "degraded"
+            pool.recompute_state()
             return pool
 
     def add_replica_stage(
@@ -314,6 +357,7 @@ class ModelPoolManager:
             )
             pool.stages[node_id] = st
             self._peer_to_pool[node_id] = pool_id
+            pool.recompute_state()
             return st
 
     def replace_failed_stage(
@@ -351,10 +395,7 @@ class ModelPoolManager:
                 status="serving" if peer_id else "initializing",
             )
             self._peer_to_pool[replacement_node_id] = pool_id
-            if all(s.status == "serving" and s.peer_id for s in pool.stages.values()):
-                pool.state = "ready"
-            else:
-                pool.state = "initializing"
+            pool.recompute_state()
             return pool
 
     def allowed_peer_ids(self, pool_id: str) -> list[str]:

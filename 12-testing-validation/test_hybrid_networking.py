@@ -173,9 +173,9 @@ class HybridNetworkingTests(unittest.IsolatedAsyncioTestCase):
         spec = {"model_id": "bigscience/bloom-560m", "layers": 24, "hidden_size": 1024, "min_peers": 2, "max_peers": 4}
         peers = {
             "node-1": {"profile": {"petals_enabled": True, "docker_ok": True, "petals_protocol_version": 1,
-                                   "petals_network_revision": 2, "free_ram_gb": 4, "memory_limit_gb": 4, "disk_free_gb": 10}},
+                                   "petals_network_revision": 2, "petals_capacity_protocol": 2, "free_ram_gb": 4, "memory_limit_gb": 4, "disk_free_gb": 10}},
             "node-2": {"profile": {"petals_enabled": True, "docker_ok": True, "petals_protocol_version": 1,
-                                   "petals_network_revision": 2, "free_ram_gb": 4, "memory_limit_gb": 4, "disk_free_gb": 10}},
+                                   "petals_network_revision": 2, "petals_capacity_protocol": 2, "free_ram_gb": 4, "memory_limit_gb": 4, "disk_free_gb": 10}},
         }
         plan = distributed.placement(spec, peers)
         self.assertEqual(len(plan), 2)
@@ -192,7 +192,7 @@ class HybridNetworkingTests(unittest.IsolatedAsyncioTestCase):
             "gpu-provider": {
                 "profile": {
                     "petals_enabled": True, "docker_ok": True, "petals_protocol_version": 1,
-                    "petals_network_revision": 2, "free_ram_gb": 16, "memory_limit_gb": 16,
+                    "petals_network_revision": 2, "petals_capacity_protocol": 2, "free_ram_gb": 16, "memory_limit_gb": 16,
                     "disk_free_gb": 50, "gpu_free_mib": 10240, "petals_cuda_ready": True
                 }
             },
@@ -200,7 +200,7 @@ class HybridNetworkingTests(unittest.IsolatedAsyncioTestCase):
             "cpu-laptop": {
                 "profile": {
                     "petals_enabled": True, "docker_ok": True, "petals_protocol_version": 1,
-                    "petals_network_revision": 2, "free_ram_gb": 4, "memory_limit_gb": 4,
+                    "petals_network_revision": 2, "petals_capacity_protocol": 2, "free_ram_gb": 4, "memory_limit_gb": 4,
                     "disk_free_gb": 20, "gpu_free_mib": 0, "petals_cuda_ready": False
                 }
             }
@@ -237,7 +237,7 @@ class HybridNetworkingTests(unittest.IsolatedAsyncioTestCase):
             self.manager.seeder_info[n].update(
                 busy=False,
                 profile={"petals_enabled": True, "docker_ok": True, "petals_protocol_version": 1,
-                         "petals_network_revision": 2, "free_ram_gb": 6, "memory_limit_gb": 6, "disk_free_gb": 10}
+                         "petals_network_revision": 2, "petals_capacity_protocol": 2, "free_ram_gb": 6, "memory_limit_gb": 6, "disk_free_gb": 10}
             )
 
         # Plan with node-1 and node-2

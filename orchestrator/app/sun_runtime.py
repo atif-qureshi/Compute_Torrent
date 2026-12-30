@@ -1,16 +1,35 @@
 """Measured single-job bridge to Sun kernels; no invented link costs.
 
-Current workers are ephemeral and the coordinator admits one job. We therefore
-materialize only the chosen processed ranges. Hosted replica placement remains
-in diagnostics; this is NOT a persistent multi-request deployment of Algorithm 2.
+Ephemeral mode loads only the ranges one request will process. Persistent mode
+deploys Algorithm 2: every CG-BP range, replicas included, stays loaded in a
+shared pool and WS-RR picks a route through it for each request.
 """
-from dataclasses import asdict
+from dataclasses import asdict, replace
 import hashlib
 import json
 import math
+import os
 import statistics
 import time
-from sun_optimizer import Server, cg_block_placement, shortest_route, Infeasible
+from sun_optimizer import Placement, Server, Stage, cg_block_placement, shortest_route, Infeasible
+
+
+def calibration_ttl():
+    """How long a measured link stays usable. Every completed run refreshes it.
+
+    It was fixed at 900 s, so any pause longer than 15 minutes silently put the
+    planner back on the baseline.
+    """
+    try:
+        value = float(os.getenv('COMPUTETORRENT_CALIBRATION_TTL_SECONDS', '21600'))
+    except ValueError:
+        return 21600.0
+    return value if math.isfinite(value) and value >= 60 else 21600.0
+
+
+# Keep an already downloaded Sun split unless the new one is predicted to be at
+# least this much faster; measurement noise alone must not move gigabytes.
+REPLAN_GAIN = 0.05
 
 
 class CalibrationUnavailable(ValueError):
@@ -26,14 +45,25 @@ def calibration_key(spec, node, info, device):
                  runtime=runtime,cpu_limit=profile.get('cpu_limit'),
                  memory_limit_gb=profile.get('memory_limit_gb'),client_ip=info.get('client_ip'),
                  coordinator=info.get('server_host'),network_mode=info.get('network_mode'))
+    value['transfer'] = os.getenv('COMPUTETORRENT_TRANSFER_COMPRESSION', 'float16')  # Changes link time.
+    record = profile.get('petals_capacity') or {}
+    if (record.get('dtype'), record.get('quant_type')) not in {('float32', 'none'), (None, None)}:
+        value['weights'] = [record.get('dtype'), record.get('quant_type')]  # Speeds differ per format.
     return hashlib.sha256(json.dumps(value,sort_keys=True).encode()).hexdigest()
+
+
+def memory_budget(info, device, native):
+    profile = info['profile']
+    memory = (float(profile.get('gpu_free_mib', 0)) * 2**20 if device == 'cuda' else
+              min(float(profile.get('free_ram_gb', 0)), float(profile.get('memory_limit_gb', 0))) * 2**30)
+    return int(min(float(native['available_bytes']), memory) - float(native['reserve_bytes']))
 
 
 def prepare_sun_servers(spec, peers, capacity_fn, native_fn, calibration, now=None):
     """Build validated Sun Server models from live peer telemetry and calibration."""
     now = time.time() if now is None else now
     servers, devices, capacities, evidence = [], {}, {}, {}
-    uncalibrated_reasons = []
+    uncalibrated_reasons, newcomers = [], []
     for node, info in peers.items():
         cap, device = capacity_fn(spec, info)
         if cap <= 0:
@@ -49,19 +79,27 @@ def prepare_sun_servers(spec, peers, capacity_fn, native_fn, calibration, now=No
             continue
         record = calibration.get(key)
         measured_at = record.get('measured_at') if isinstance(record, dict) else None
-        if type(measured_at) not in (int, float) or not math.isfinite(measured_at) or not 0 <= now - measured_at <= 900:
+        if type(measured_at) not in (int, float) or not math.isfinite(measured_at) or not 0 <= now - measured_at <= calibration_ttl():
             uncalibrated_reasons.append(f'{node}: fresh model-activation link calibration is missing')
+            newcomers.append((node, info, cap, device, native))
             continue
+        observed, blocks = record.get('observed_p95_rpc_seconds'), record.get('blocks')
+        if (record.get('source') == 'pending-compute-calibration' and _finite_pos(observed)
+                and type(blocks) is int and blocks > 0):
+            # Real RPCs ran faster than the standalone block probe, so the two
+            # cannot be separated yet. Charge the whole observed RPC to compute:
+            # it reproduces the measurement, and the next different split size
+            # resolves the link through the linear fit. Rejecting the record
+            # instead kept auto on the same baseline split forever.
+            record = {**record, 'source': 'gateway-stage-linear-fit-v1', 'link_unresolved': True,
+                      'estimated_round_trip_seconds': 0.0, 'estimated_block_seconds': observed / blocks}
         latency = record.get('estimated_round_trip_seconds')
         if (type(latency) not in (int, float) or not math.isfinite(latency) or latency < 0
                 or record.get('source') not in {'gateway-stage-rpc-residual-v1', 'gateway-stage-linear-fit-v1'}
                 or record.get('transport') not in {'direct', 'wss'}):
             uncalibrated_reasons.append(f'{node}: invalid activation calibration')
             continue
-        profile = info['profile']
-        memory = (float(profile.get('gpu_free_mib', 0)) * 2**20 if device == 'cuda' else
-                  min(float(profile.get('free_ram_gb', 0)), float(profile.get('memory_limit_gb', 0))) * 2**30)
-        budget = int(min(float(native['available_bytes']), memory) - float(native['reserve_bytes']))
+        budget = memory_budget(info, device, native)
         if budget <= 0:
             continue
         compute = record.get('estimated_block_seconds', 1 / float(native['inference_rps']))
@@ -77,12 +115,30 @@ def prepare_sun_servers(spec, peers, capacity_fn, native_fn, calibration, now=No
                               prefill_seconds=float(prefill_block) if has_prefill else None,
                               prefill_latency={'coordinator': float(prefill_rtt)} if has_prefill else None))
         devices[node], capacities[node], evidence[node] = device, cap, record
-    if len({(s.block_bytes, s.cache_bytes) for s in servers}) > 1:
-        raise CalibrationUnavailable('Worker block/cache byte measurements are incompatible')
     if len(servers) < spec.get('min_peers', 2):
         if uncalibrated_reasons:
             raise CalibrationUnavailable('; '.join(uncalibrated_reasons[:3]))
         raise Infeasible('Insufficient measured Sun candidates')
+    # A provider that just joined has no measured link, and would never get one
+    # if it were left out. Assume the slowest link seen so far: a clearly faster
+    # machine is then tried, and its first run replaces the assumption.
+    known = list(servers)
+    use_prefill = all(s.prefill_seconds is not None and s.prefill_latency is not None for s in known)
+    for node, info, cap, device, native in newcomers:
+        budget = memory_budget(info, device, native)
+        if budget <= 0 or not known:
+            continue
+        compute = 1 / float(native['inference_rps'])
+        link = max(s.latency['coordinator'] for s in known)
+        servers.append(Server(node, budget, int(native['block_bytes']), int(native['cache_bytes_per_block']),
+                              compute, {'coordinator': link}, cap,
+                              prefill_seconds=compute * max(s.prefill_seconds / s.decode_seconds for s in known)
+                              if use_prefill else None,
+                              prefill_latency={'coordinator': max(s.prefill_latency['coordinator'] for s in known)}
+                              if use_prefill else None))
+        devices[node], capacities[node] = device, cap
+        evidence[node] = dict(source='assumed-slowest-known-link', assumed=True, link_unresolved=True,
+                              estimated_round_trip_seconds=link, estimated_block_seconds=compute)
     return servers, devices, capacities, evidence
 
 
@@ -98,13 +154,24 @@ def sun_plan(
     target_requests=1,
     persistent=False,
     active_sessions=None,
+    previous_plan=None,
 ):
     now = time.time() if now is None else now
     target_r = max(1, int(target_requests))
     servers, devices, capacities, evidence = prepare_sun_servers(
         spec, peers, capacity_fn, native_fn, calibration, now=now
     )
-    placement=cg_block_placement(servers,spec['layers'],target_r,['coordinator'])
+    requested_r=target_r
+    while True:
+        try:
+            placement=cg_block_placement(servers,spec['layers'],target_r,['coordinator'])
+            break
+        except Infeasible:
+            # Too little memory to promise that many parallel requests. Serve
+            # fewer at once with Sun's plan rather than drop to the baseline.
+            if target_r==1:
+                raise
+            target_r-=1
     use_prefill=all(s.prefill_seconds is not None and s.prefill_latency is not None and 'coordinator' in s.prefill_latency for s in servers)
     output_tokens=spec.get('max_new_tokens',32)
     parameters=dict(output_tokens=output_tokens,waiting=True,
@@ -121,13 +188,25 @@ def sun_plan(
         route=shortest_route(servers,placement,spec['layers'],'coordinator',allow_partial=True,**parameters)
         constrained=True
     algo_name = 'sun_cg_bp_ws_rr_persistent' if persistent else 'sun_cg_bp_ws_rr_single_request'
+    by_id={server.node_id:server for server in servers}
+    stages,per_token,generation,reused=route.stages,route.per_token_seconds,route.completion_estimate_seconds,False
+    if previous_plan and all(
+            p['node_id'] in by_id
+            and p['end']-p['start']<=by_id[p['node_id']].capacity(spec['layers'],target_r) for p in previous_plan):
+        kept=tuple(Stage(p['node_id'],p['start'],p['end'],p['start'],p['end'],
+                         by_id[p['node_id']].edge_seconds('coordinator',p['end']-p['start'],output_tokens,use_prefill))
+                   for p in previous_plan)
+        cost=sum(s.inference_seconds for s in kept)
+        if (spec.get('min_peers',2)<=len(kept)<=spec.get('max_peers',8)
+                and [(s.node_id,s.start,s.end) for s in kept]!=[(s.node_id,s.start,s.end) for s in stages]
+                and cost*(1-REPLAN_GAIN)<=per_token):
+            stages,per_token,generation,reused=kept,cost,output_tokens*cost,True
     plan=[dict(node_id=s.node_id,start=s.start,end=s.end,device=devices[s.node_id],
                capacity_layers=capacities[s.node_id],allocation_weight=1/next(p.amortized_seconds for p in placement if p.node_id==s.node_id),
                allocation_basis=algo_name,
-               proposed_host_start=s.host_start,proposed_host_end=s.host_end) for s in route.stages]
-    by_id={server.node_id:server for server in servers}
-    comm_per_token=sum(by_id[s.node_id].latency['coordinator'] for s in route.stages)
-    compute_per_token=sum(by_id[s.node_id].decode_seconds*(s.end-s.start) for s in route.stages)
+               proposed_host_start=s.host_start,proposed_host_end=s.host_end) for s in stages]
+    comm_per_token=sum(by_id[s.node_id].latency['coordinator'] for s in stages)
+    compute_per_token=sum(by_id[s.node_id].decode_seconds*(s.end-s.start) for s in stages)
     per_node_memory={
         s.node_id:dict(
             block_bytes=(s.end-s.start)*by_id[s.node_id].block_bytes,
@@ -136,19 +215,21 @@ def sun_plan(
             budget_bytes=by_id[s.node_id].memory_bytes,
             utilization=round(((s.end-s.start)*(by_id[s.node_id].block_bytes+target_r*by_id[s.node_id].cache_bytes))/by_id[s.node_id].memory_bytes,4),
         )
-        for s in route.stages
+        for s in stages
     }
-    diagnostics=dict(algorithm=algo_name,target_requests=target_r,
+    diagnostics=dict(algorithm=algo_name,target_requests=target_r,requested_target_requests=requested_r,
                      execution_mode='persistent' if persistent else 'ephemeral',
                      topology='client-centric',
                      objective='estimated_total_per_token_latency_eq8' if use_prefill else 'estimated_decode_latency',
                      reference_placement=[asdict(p) for p in placement],
-                     selected_route=[asdict(s) for s in route.stages],
-                     estimated_per_token_seconds=route.per_token_seconds,
-                     estimated_generation_seconds=route.completion_estimate_seconds,
-                     estimated_throughput_tokens_per_sec=round(1.0/route.per_token_seconds,4) if route.per_token_seconds>0 else None,
+                     selected_route=[asdict(s) for s in stages],
+                     estimated_per_token_seconds=per_token,
+                     estimated_generation_seconds=generation,
+                     estimated_throughput_tokens_per_sec=round(1.0/per_token,4) if per_token>0 else None,
                      communication_seconds_per_token=round(comm_per_token,6),
                      compute_seconds_per_token=round(compute_per_token,6),
+                     reused_previous_sun_split=reused,
+                     new_split_estimated_per_token_seconds=route.per_token_seconds,
                      wait_seconds=round(route.wait_seconds,6),
                      memory_utilization_by_node=per_node_memory,
                      participant_constraint_extension=constrained,
@@ -157,6 +238,7 @@ def sun_plan(
                                       else 'processed ranges only; no persistent replica pool'),
                      latency_source='observed stage-RPC residual or positive linear fit',
                      paper_performance_guarantee_claimed=False,
+                     unresolved_links=[n for n,r in evidence.items() if r.get('link_unresolved')],
                      calibration=evidence)
     if baseline_plan is not None:
         if all(stage['node_id'] in by_id for stage in baseline_plan):
@@ -168,6 +250,101 @@ def sun_plan(
             diagnostics['baseline_compute_seconds_per_token']=round(
                 sum(by_id[stage['node_id']].decode_seconds*(stage['end']-stage['start']) for stage in baseline_plan),6)
     return plan,diagnostics
+
+
+def hosting_from_plan(plan, evidence, devices=None):
+    """Every range the pool must load: all CG-BP hosts, or just the plan itself."""
+    known = {s['node_id']: s.get('device', 'cpu') for s in plan}
+    if evidence.get('hosted_ranges'):
+        return [dict(node_id=s['node_id'], start=s['start'], end=s['end'], device=s['device'])
+                for s in evidence['hosted_ranges']]
+    if not str(evidence.get('algorithm', '')).startswith('sun_cg_bp'):
+        return [dict(node_id=s['node_id'], start=s['start'], end=s['end'], device=known[s['node_id']]) for s in plan]
+    return [dict(node_id=p['node_id'], start=p['start'], end=p['end'],
+                 device=known.get(p['node_id']) or (devices or {}).get(p['node_id'], 'cpu'))
+            for p in evidence['reference_placement']]
+
+
+def as_placements(ranges, servers):
+    """Placement records for ranges that are already decided, e.g. a live pool."""
+    by_id = {s.node_id: s for s in servers}
+    result = []
+    for r in ranges:
+        server, count = by_id[r['node_id']], r['end'] - r['start']
+        spare = max(0, server.memory_bytes - server.block_bytes * count)
+        result.append(Placement(server.node_id, r['start'], r['end'], spare / (server.cache_bytes * count),
+                                server.decode_seconds + max(server.latency.values(), default=0) / count))
+    return result
+
+
+def pool_servers(pool, measured):
+    """Server models for a warm pool: memory from before loading, newest timings."""
+    fresh, servers = {s.node_id: s for s in measured or []}, []
+    for stage in pool.live_stages():
+        base, new = pool.servers.get(stage.node_id), fresh.get(stage.node_id)
+        if base and new:
+            base = replace(base, decode_seconds=new.decode_seconds, latency=new.latency,
+                           prefill_seconds=new.prefill_seconds, prefill_latency=new.prefill_latency)
+        elif new:
+            # Measured only after its blocks were loaded: add them back.
+            base = replace(new, max_blocks=None,
+                           memory_bytes=new.memory_bytes + (stage.end - stage.start) * new.block_bytes)
+        if base is None:
+            return None
+        servers.append(base)
+    return servers
+
+
+def pool_route(spec, pool, measured, sessions=None, now=None):
+    """WS-RR: this request's own cheapest route through the shared pool.
+
+    Returns (plan, servers, hosting, evidence), or None without measurements.
+    Ranges still downloading are used only when the ready ones cannot serve.
+    """
+    servers = pool_servers(pool, measured)
+    if not servers:
+        return None
+    now = time.time() if now is None else now
+    hosting = as_placements([dict(node_id=s.node_id, start=s.start, end=s.end) for s in pool.live_stages()], servers)
+    ready = {s.node_id for s in pool.live_stages(serving_only=True)}
+    tokens = spec.get('max_new_tokens', 32)
+    use_prefill = all(s.prefill_seconds is not None and 'coordinator' in (s.prefill_latency or {}) for s in servers)
+    options = dict(output_tokens=tokens, sessions=sessions or None, now=now, waiting=True,
+                   min_nodes=spec.get('min_peers', 2), max_nodes=spec.get('max_peers', 8), include_prefill=use_prefill)
+    choices = [[h for h in hosting if h.node_id in ready]] if pool.covers(pool.live_stages(serving_only=True)) else []
+    for usable in choices + [hosting]:
+        for partial in (False, True):
+            try:
+                route = shortest_route(servers, usable, spec['layers'], 'coordinator', allow_partial=partial, **options)
+            except Infeasible:
+                continue
+            by_stage = pool.stages
+            plan = [dict(node_id=s.node_id, start=s.start, end=s.end, device=by_stage[s.node_id].device,
+                         peer_id=by_stage[s.node_id].peer_id, transport=by_stage[s.node_id].transport,
+                         allocation_basis='sun_ws_rr_persistent_pool_reuse',
+                         proposed_host_start=s.host_start, proposed_host_end=s.host_end) for s in route.stages]
+            return plan, servers, hosting, dict(
+                estimated_per_token_seconds=route.per_token_seconds,
+                estimated_generation_seconds=route.completion_estimate_seconds,
+                wait_seconds=round(route.wait_seconds, 6), participant_constraint_extension=partial,
+                include_prefill_eq8=use_prefill,
+                routes_considered_over=[dict(node_id=h.node_id, start=h.start, end=h.end) for h in usable],
+                active_sessions_by_node={n: len(v) for n, v in (sessions or {}).items()})
+    raise Infeasible('No route through the pool can hold this request')
+
+
+def covering_chain(pool):
+    """One route through a pool that has no Sun measurements yet."""
+    stages = pool.live_stages(serving_only=True)
+    if not pool.covers(stages):
+        stages = pool.live_stages()
+    plan, boundary = [], 0
+    while boundary < pool.layers:
+        best = max((s for s in stages if s.start <= boundary < s.end), key=lambda s: (s.end, s.node_id))
+        plan.append(dict(node_id=best.node_id, start=boundary, end=best.end, device=best.device,
+                         peer_id=best.peer_id, transport=best.transport, allocation_basis='persistent_pool_reuse'))
+        boundary = best.end
+    return plan
 
 
 def record_calibration(job,peers,native_fn,now=None,previous_records=None):
@@ -204,7 +381,7 @@ def record_calibration(job,peers,native_fn,now=None,previous_records=None):
         except CalibrationUnavailable:continue
         old=previous_records.get(key,{})
         observations=[row for row in old.get('observations',[]) if isinstance(row,dict)
-            and type(row.get('measured_at')) in (int,float) and 0<=now-row['measured_at']<=900
+            and type(row.get('measured_at')) in (int,float) and 0<=now-row['measured_at']<=calibration_ttl()
             and row.get('transport')==transport
             and type(row.get('blocks')) is int and row['blocks']>0
             and type(row.get('rpc_seconds')) in (int,float) and math.isfinite(row['rpc_seconds']) and row['rpc_seconds']>0]
@@ -231,7 +408,7 @@ def record_calibration(job,peers,native_fn,now=None,previous_records=None):
         if prefill_seconds and all(type(t) in (int,float) and math.isfinite(t) and t>0 for t in prefill_seconds):
             prefill_obs=sorted(prefill_seconds)[math.ceil(.95*len(prefill_seconds))-1]
             prev_prefill=[row for row in old.get('prefill_observations',[]) if isinstance(row,dict)
-                and type(row.get('measured_at')) in (int,float) and 0<=now-row['measured_at']<=900
+                and type(row.get('measured_at')) in (int,float) and 0<=now-row['measured_at']<=calibration_ttl()
                 and row.get('transport')==transport
                 and type(row.get('blocks')) is int and row['blocks']>0
                 and type(row.get('rpc_seconds')) in (int,float) and math.isfinite(row['rpc_seconds']) and row['rpc_seconds']>0]

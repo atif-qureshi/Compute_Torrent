@@ -21,13 +21,13 @@ The MILP is an equivalent interval formulation, not a verbatim implementation of
 
 ## Actual coordinator integration
 
-`distributed.py` preserves the former planner as `baseline_placement`. `COMPUTETORRENT_PLANNER=auto|baseline|sun` controls selection. Auto requires fresh matching native memory/compute evidence and observed activation-path costs, then selects Sun only when its estimated decode cost is strictly below the baseline under the same model. Otherwise it retains the baseline and records the reason. Strict `sun` is for controlled experiments and fails explicitly when prerequisites are absent.
+`distributed.py` keeps the former planner as `baseline_placement`. `COMPUTETORRENT_PLANNER=auto|baseline|sun|petals` chooses the planner, and one request can override it with the recipe key `planner`. `auto` always uses Sun's plan when there are fresh matching compute, memory and link measurements; without them it uses the baseline, which also makes the missing measurements, and records the reason. `sun` fails with that reason instead of falling back. `petals` is the original Petals placement and routing (`petals_placement.py`), for comparison only. A pool is never shared between requests that ask for different planners, and pools of `baseline` and `petals` are not rearranged by Sun.
 
 `sun_runtime.py` converts current eligible peers into measured servers. It reuses actual CPU/GPU limits, available memory, model block bytes and cache bytes. Unknown latency is never zero. Calibration keys bind model revision, device, runtime digest, configured limits and network context. Records expire after 900 seconds. Only completed runs with passing existing verification and canary results contribute at least three decode samples. First-token and verification work are excluded. P95 RPC minus native compute is labelled a communication estimate; negative residuals remain non-routable evidence. Multiple stage lengths can fit a positive compute/intercept model with a bounded residual. This is not an independent bandwidth/RTT benchmark.
 
 `generate_job.py` records actual per-stage RPC timings. SQLite stores calibration without changing peer identities. Optional calibration write failures cannot invalidate completed inference. Recovery or a changed transport invalidates the modeled plan estimate. Job diagnostics distinguish reference hosted intervals from actual disjoint processed ranges.
 
-The existing runtime admits one active job and starts ephemeral workers. It materializes selected processed ranges only, not an always-on replicated CG-BP pool. Therefore full online multi-request deployment of Algorithm 2 is still pending. The tested reservation engine alone does not establish that feature. Model context, KV growth, network contention and churn can invalidate constant-cost predictions; actual end-to-end evaluation remains essential.
+With `COMPUTETORRENT_EXECUTION_MODE=persistent` the coordinator keeps the whole CG-BP placement loaded, including overlapping copies, gives each request its own WS-RR route and cache reservation, and uses providers that join later (`pool_rebalancer.py`). The default `ephemeral` mode still runs one job at a time and loads only its route. When a provider fails in the middle of an answer, only its stage is replaced and replayed (`StageRunner` in `generate_job.py`); restarting from the generated tokens remains as the fallback.
 
 The gateway image now uses `computetorrent-petals-gateway:local`, avoiding overwriting the provider-owned `computetorrent-petals:local` runtime/digest contract. Candidate gateway and coordinator images were built; existing running containers were not recreated. Source activation requires a separately approved local service restart. No installer rebuild is required for the timing collector, which runs in the gateway.
 
@@ -47,9 +47,9 @@ Reproduce selected tests with `python -m unittest discover -s 12-testing-validat
 
 1. Approve local coordinator/gateway activation; verify fresh successful calibration in a real pretrained run.
 2. Test heterogeneous physical CPU/GPU peers, model-specific cache/context limits and observed LAN/WAN costs. Retain the development fallback.
-3. Run repeated baseline-versus-Sun pretrained A/B trials with identical prompts/seeds/context/load; report TTFT, token latency, throughput, memory, failures and planning overhead with distributions.
-4. Implement persistent replica lifecycle and concurrent request admission/KV accounting before claiming full online Algorithm 2 service integration. Preserve recovery/session isolation.
+3. Run repeated baseline, Petals and Sun trials on real providers with `11-evaluation-benchmark/run_live_experiments.py` and report the measured mean and standard deviation.
+4. Validate the persistent multi-request pools on physical providers under load; so far they are tested with unit tests and local Petals servers.
 5. Evaluate queue prediction and placement refresh under churn and load; validate ISP/CGNAT/firewall/reconnection behavior separately.
 6. Review optional MILP dependency pinning and solver resource limits before adopting it beyond the bounded offline oracle.
 
-Phase 8 remains partially implemented/isolated validated. No claim of global optimality, global P2P production readiness, completed multi-request scheduling, or production release approval is made.
+Phase 8 is implemented and locally tested, not yet measured on physical providers. No claim of global optimality or production readiness is made.

@@ -6,6 +6,7 @@ COPY orchestrator/requirements.txt ./requirements.txt
 RUN pip install --no-cache-dir --timeout 180 --retries 10 -r requirements.txt
 
 COPY orchestrator/app/ ./app/
+COPY 05-allocator-churn/layer_planner.py ./05-allocator-churn/layer_planner.py
 COPY 04-task-slicer-scheduler/src/task_slicer.py ./04-task-slicer-scheduler/src/task_slicer.py
 COPY 06-verification-engine/src/verification.py ./06-verification-engine/src/verification.py
 ENV COMPUTETORRENT_MODULE_ROOT=/app

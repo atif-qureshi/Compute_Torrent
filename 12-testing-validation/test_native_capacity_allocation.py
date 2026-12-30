@@ -21,13 +21,14 @@ SPEC = dict(model_id="bigscience/bloom-560m", revision="a" * 40,
 
 def peer(ram=8):
     return dict(state="idle", busy=False, profile=dict(petals_enabled=True, docker_ok=True,
-        petals_protocol_version=1, petals_network_revision=2, free_ram_gb=ram,
-        memory_limit_gb=ram, disk_free_gb=20, gpu_free_mib=0, petals_capacity_protocol=1))
+        petals_protocol_version=1, petals_network_revision=2, petals_capacity_protocol=2, free_ram_gb=ram,
+        memory_limit_gb=ram, disk_free_gb=20, gpu_free_mib=0))
 
 
 def record(rate=4, capacity=24):
     return dict(model_id=SPEC["model_id"], revision=SPEC["revision"], device="cpu",
-        dtype="float32", quant_type="none", block_bytes=64 * 2**20,
+        dtype="float32", quant_type="none", architecture_layers=24, architecture_hidden_size=1024,
+        attention_heads=16, kv_groups=16, kv_heads=16, head_dim=64, block_bytes=64 * 2**20,
         cache_bytes_per_block=8 * 2**20, available_bytes=6 * 2**30,
         reserve_bytes=256 * 2**20, capacity_layers=capacity, inference_rps=rate,
         measured_at=time.time(), source="petals-native-v1")
@@ -76,6 +77,7 @@ class ProfilingFlowTests(unittest.IsolatedAsyncioTestCase):
         for info in manager.seeder_info.values():
             info["profile"]["petals_capacity"] = record(1, 0)
         events = []
+        request = SimpleNamespace(state=SimpleNamespace())
         async def send(message, node):
             events.append((message["type"], node))
             info = manager.seeder_info[node]
@@ -103,15 +105,15 @@ class ProfilingFlowTests(unittest.IsolatedAsyncioTestCase):
             distributed.install(app, manager)
             submit = next(r.endpoint for r in app.routes if r.path == "/api/distributed/jobs" and "POST" in r.methods)
             listing = next(r.endpoint for r in app.routes if r.path == "/api/distributed/jobs" and "GET" in r.methods)
-            await submit(distributed.Upload(content={**SPEC, "prompt": "fixture"}))
+            await submit(distributed.Upload(content={**SPEC, "prompt": "fixture"}), request)
             for _ in range(100):
-                jobs = await listing()
+                jobs = await listing(request)
                 if jobs[0]["status"] in {"completed", "failed"}:
                     break
                 await asyncio.sleep(.01)
             for shutdown in app.router.on_shutdown:
                 await shutdown()
-            job = (await listing())[0]
+            job = (await listing(request))[0]
         self.assertEqual(job["status"], "completed", job)
         self.assertEqual([kind for kind, _ in events[:4]],
                          ["petals_capacity", "petals_capacity", "petals_start", "petals_start"])
