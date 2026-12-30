@@ -1,4 +1,4 @@
-﻿# Build and atomically publish a new ComputeTorrent Provider update to EC2.
+# Build and atomically publish a new ComputeTorrent Provider update to EC2.
 # Usage:
 #   powershell -NoProfile -ExecutionPolicy Bypass -File 08-provider-node\05-desktop-app-shell\publish_update.ps1 `
 #       -Notes "Fix shard download and auto-update"
