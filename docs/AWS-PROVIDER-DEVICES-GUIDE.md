@@ -177,6 +177,12 @@ If you have `tools/aws_fleet_portal.py` in your local ComputeTorrent repo:
 6. Paste your **Enrollment Code** (memory-only, never saved to disk) and click **`Connect / Enroll All Devices`**.
 7. Watch all 3 devices turn green (**`● Connected & Running`**) and appear as **Eligible** on your live ComputeTorrent Dashboard (`http://<YOUR_SERVER_IP>:3000`)!
 
+**What the devices rent out:** pressing Connect here confirms the limits saved on each device, because a device without a screen cannot show the confirmation window. The log on each card shows them as `RENT_CONFIRMED`, and `RENT_CHECK` when a job starts. Without saved limits, a device rents 2 CPU cores and up to 8 GB RAM. To change that, stop the provider and edit `cpu_limit` and `memory_limit_gb` in `~/.local/share/ComputeTorrent/seeder-settings.json` on the device.
+
+**Devices in another AWS account:** save that account's key next to the first one as `ct-key-2.pem` (any name like `ct-key*.pem`, at most five keys). The portal tries each key. Add the devices with **+ Add Device**.
+
+**Updating:** the update button stops the provider, updates the code and the Docker image together, and starts the provider again if it was running. After updating this file itself, close and reopen the portal.
+
 ### Option B — Connect Manually via EC2 Terminal (No Local Portal Needed)
 On each EC2 device, create `~/auto_connect_provider.py` and run it with your Coordinator URL and Enrollment Code:
 ```bash
@@ -184,6 +190,14 @@ cat << 'EOF' > ~/auto_connect_provider.py
 import os, sys
 sys.path.insert(0, os.path.expanduser("~/Compute_Torrent/08-provider-node/05-desktop-app-shell"))
 import production_seeder
+
+# Nobody can press Confirm here, so starting this script confirms the saved limits.
+def confirm(app, limits, on_confirm, on_cancel):
+    print("RENT_CONFIRMED", limits.text, *limits.notes, sep=" | ", flush=True)
+    on_confirm()
+
+production_seeder.ui.confirm_sharing = confirm
+production_seeder.ui.rent_warning = lambda app, text: print("RENT_CHECK", text, flush=True)
 
 app = production_seeder.ComputeTorrentSeeder()
 app.orchestrator_url = os.environ.get("CT_COORDINATOR_URL", "ws://<YOUR_SERVER_IP>:8001/ws/seeder")
@@ -203,6 +217,8 @@ def _auto():
         app.enrollment_entry.delete(0, "end")
         app.enrollment_entry.insert(0, code)
     app.start_connection()
+    if app.connection_thread is None:
+        print("AUTO_CONNECT_FAILED", app.connection_error.cget("text"), flush=True)
 
 app.after(2000, _auto)
 app.mainloop()

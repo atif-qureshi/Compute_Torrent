@@ -41,18 +41,19 @@ IP_RE = re.compile(r"^[a-zA-Z0-9.\-]{3,128}$")
 USER_RE = re.compile(r"^[a-zA-Z0-9._\-]{1,64}$")
 
 
-def resolve_ssh_key() -> Path:
-    candidates = [
-        Path.home() / ".ssh" / "ct-key.pem",
-        Path(r"D:\pem_key\ct-key.pem"),
-        Path(r"D:\downloads\ct-key.pem"),
-        Path.home() / "Downloads" / "ct-key.pem",
-    ]
-    for path in candidates:
-        if path.is_file():
+def resolve_ssh_keys() -> list[Path]:
+    """Every ct-key*.pem, so that devices of different AWS accounts can use different keys.
+
+    ssh offers them in turn. Keys found outside ~/.ssh are copied there once.
+    """
+    ssh_dir = Path.home() / ".ssh"
+    found: dict[str, Path] = {}
+    for folder in (ssh_dir, Path(r"D:\pem_key"), Path(r"D:\downloads"), Path.home() / "Downloads"):
+        for path in sorted(folder.glob("ct-key*.pem")) if folder.is_dir() else []:
+            if path.name in found or not path.is_file():
+                continue
             # Ensure Windows OpenSSH strict permissions on user .ssh copy
-            if path.parent.name != ".ssh" and os.name == "nt":
-                ssh_dir = Path.home() / ".ssh"
+            if folder != ssh_dir and os.name == "nt":
                 ssh_dir.mkdir(parents=True, exist_ok=True)
                 target = ssh_dir / path.name
                 shutil.copy2(path, target)
@@ -63,9 +64,10 @@ def resolve_ssh_key() -> Path:
                         capture_output=True,
                         check=False,
                     )
-                return target
-            return path
-    return candidates[0]
+                path = target
+            found[path.name] = path
+    # ct-key.pem first. A server refuses the login after six wrong keys.
+    return sorted(found.values(), key=lambda p: (p.name != "ct-key.pem", p.name))[:5]
 
 
 def load_devices() -> list[dict]:
@@ -88,9 +90,9 @@ def save_devices(devices: list[dict]) -> None:
 
 
 def run_ssh_script(ip: str, user: str, script: str, timeout: int = 25) -> tuple[bool, str, str]:
-    key_path = resolve_ssh_key()
-    if not key_path.is_file():
-        return False, "", f"SSH key not found at {key_path}"
+    keys = resolve_ssh_keys()
+    if not keys:
+        return False, "", f"No SSH key found. Save it as {Path.home() / '.ssh' / 'ct-key.pem'}"
     cmd = [
         "ssh",
         "-o", "StrictHostKeyChecking=no",
@@ -98,7 +100,8 @@ def run_ssh_script(ip: str, user: str, script: str, timeout: int = 25) -> tuple[
         "-o", "BatchMode=yes",
         "-o", "ConnectTimeout=6",
         "-o", "LogLevel=ERROR",
-        "-i", str(key_path),
+        "-o", "IdentitiesOnly=yes",
+        *(arg for key in keys for arg in ("-i", str(key))),
         f"{user}@{ip}",
         "bash", "-s",
     ]
@@ -322,6 +325,16 @@ if token_file.is_file():
         except OSError:
             pass
 
+# Nobody can press Confirm on a device without a screen. Its owner started this
+# runner, so the saved limits count as confirmed. They are logged here, and the app
+# still checks them when a job starts.
+def _confirm(app, limits, on_confirm, on_cancel):
+    print("RENT_CONFIRMED", limits.text, *limits.notes, sep=" | ", flush=True)
+    on_confirm()
+
+production_seeder.ui.confirm_sharing = _confirm
+production_seeder.ui.rent_warning = lambda app, text: None  # _watch_rent logs it.
+
 app = production_seeder.ComputeTorrentSeeder()
 
 _tries = [0]
@@ -335,6 +348,16 @@ def _auto():
         app.enrollment_entry.insert(0, enroll_code)
     print("AUTO_CONNECT_START node_id=", app.node_id or "(enrolling)", "docker_ok=", app.profile.get("docker_ok"), flush=True)
     app.start_connection()
+    if app.connection_thread is None:
+        print("AUTO_CONNECT_FAILED", app.connection_error.cget("text"), flush=True)
+
+_logged = [None]
+def _watch_rent():
+    text = (getattr(app.petals, "rent", None) or {{}}).get("text")
+    if text and text != _logged[0]:
+        print("RENT_CHECK", text, flush=True)
+    _logged[0] = text
+    app.after(2000, _watch_rent)
 
 def _report():
     print(
@@ -343,6 +366,7 @@ def _report():
     )
 
 app.after(2000, _auto)
+app.after(2000, _watch_rent)
 app.after(8000, _report)
 app.after(15000, _report)
 app.mainloop()
@@ -414,20 +438,30 @@ echo "RESET_ID_OK"
 
 
 def update_device_runtime(device: dict) -> dict:
+    # Code, runtime image and running app must change together: the container gets
+    # layer_server.py from the folder, but model_adapter.py from the image.
     script = r"""
 set -e
 cd ~/Compute_Torrent
 git fetch origin main
+if pgrep -f "auto_connect_provider.py|production_seeder.py" >/dev/null; then echo "WAS_RUNNING"; fi
+pkill -f auto_connect_provider.py 2>/dev/null || true
+pkill -f production_seeder.py 2>/dev/null || true
+docker ps -aq --filter label=computetorrent.role=layer-provider | xargs -r docker rm -f >/dev/null
 git reset --hard origin/main
 git lfs pull
 cd ~/Compute_Torrent/08-provider-node/05-desktop-app-shell
 ~/ct-venv/bin/python -c "from pathlib import Path; from petals_control import PetalsControl; c = PetalsControl(Path.home() / '.local/share/ComputeTorrent'); img = c.install_runtime('cpu'); print('RUNTIME_OK:', img[:16])"
 """
-    ok, out, err = run_ssh_script(device["ip"], device.get("user", "ubuntu"), script, timeout=180)
+    ok, out, err = run_ssh_script(device["ip"], device.get("user", "ubuntu"), script, timeout=900)
+    was_running = "WAS_RUNNING" in out
+    if ok and was_running:
+        return start_device_provider(device)  # Keeps the saved address, identity and limits.
     status = probe_device(device)
     status["action_ok"] = ok
     if not ok:
-        status["action_error"] = (err or out).strip()[:400]
+        stopped = "Provider is stopped; update again, then connect. " if was_running else ""
+        status["action_error"] = stopped + (err or out).strip()[-400:]
     return status
 
 
