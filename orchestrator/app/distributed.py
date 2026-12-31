@@ -990,7 +990,7 @@ class Upload(BaseModel):
 _SAFE_PROFILE_KEYS = (
     "cpu_model", "cpu_cores", "physical_cores", "logical_cores",
     "RAM", "free_ram_gb", "memory_limit_gb",
-    "GPU", "VRAM", "gpu_free_mib", "gpu_devices", "CUDA",
+    "GPU", "VRAM", "gpu_free_mib", "gpu_limit_mib", "gpu_devices", "CUDA",
     "disk_free_gb", "cpu_load_pct", "docker_ok",
     "petals_image_ready", "petals_cuda_ready", "petals_enabled",
     "petals_protocol_version", "petals_network_revision",

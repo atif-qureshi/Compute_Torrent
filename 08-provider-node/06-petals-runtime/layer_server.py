@@ -570,13 +570,32 @@ def install_local_slice_hooks(stage_dir, layer_files):
 
 def serve(request):
     import hivemind
+    from model_adapter import CUDA_OVERHEAD_MIB, TransferCodec, limit_vram, weight_format
     import torch
+    vram_limit = request.get("vram_limit_mib") if request["stage"]["device"] == "cuda" else None
+    vram = {}
+
+    def report_vram():
+        if vram:
+            used = torch.cuda.memory_reserved(0) // 2**20 + CUDA_OVERHEAD_MIB
+            _write_progress("/state/vram.json", {**vram, "used_mib": used})
+
+    def apply_vram_limit():
+        if vram_limit and not vram:
+            limit_vram(vram_limit)
+            vram.update(limit_mib=vram_limit, enforced=True)
+            _slice_log(f"GPU memory limited to {vram_limit} MiB")
+            report_vram()
+
     try:
         _orig_dht_init = hivemind.DHT.__init__
 
         def _patched_dht_init(self, *args, **kwargs):
             kwargs["ensure_bootstrap_success"] = False
-            return _orig_dht_init(self, *args, **kwargs)
+            result = _orig_dht_init(self, *args, **kwargs)
+            # The DHT process has forked by now, and nothing was loaded on the GPU yet.
+            apply_vram_limit()
+            return result
 
         hivemind.DHT.__init__ = _patched_dht_init
     except Exception:
@@ -586,7 +605,6 @@ def serve(request):
     from petals.server import server as petals_server_mod
     from petals.server.server import Server
     from petals.utils.convert_block import QuantType
-    from model_adapter import TransferCodec, weight_format
 
     spec, stage = request["spec"], request["stage"]
     is_wss = request.get("transport") == "wss"
@@ -701,6 +719,7 @@ def serve(request):
             update_period=20, expiration=300,
             request_timeout=300, step_timeout=300,
         )
+        apply_vram_limit()  # Does nothing if it was already applied.
         emit(status="loading", peer_id=str(server.dht.peer_id))
 
         def monitor():
@@ -712,6 +731,7 @@ def serve(request):
                 if status != previous:
                     emit(status=status, peer_id=str(server.dht.peer_id))
                     previous = status
+                report_vram()
                 time.sleep(1)
 
         threading.Thread(target=monitor, daemon=True).start()

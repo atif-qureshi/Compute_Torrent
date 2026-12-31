@@ -39,7 +39,9 @@ def unloaded_peers(pool, peers):
         record = profile.get("petals_capacity") or {}
         loaded = (stage.end - stage.start) * float(record.get("block_bytes") or 0)
         if stage.device == "cuda":
-            profile["gpu_free_mib"] = float(profile.get("gpu_free_mib") or 0) + loaded / 2**20
+            free = float(profile.get("gpu_free_mib") or 0) + loaded / 2**20
+            # The owner may rent out only part of the GPU.
+            profile["gpu_free_mib"] = min(free, float(profile.get("gpu_usable_mib") or free))
         else:
             profile["free_ram_gb"] = float(profile.get("free_ram_gb") or 0) + loaded / 2**30
         out[node] = {**info, "profile": profile, **(

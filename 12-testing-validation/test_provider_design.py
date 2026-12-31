@@ -12,6 +12,7 @@ from production_seeder import ComputeTorrentSeeder
 
 class Fixture(ctk.CTk):
     render_resources=ComputeTorrentSeeder.render_resources
+    render_rent=ComputeTorrentSeeder.render_rent
     render_connection_state=ComputeTorrentSeeder.render_connection_state
     update_work_history=ComputeTorrentSeeder.update_work_history
     def __init__(self):

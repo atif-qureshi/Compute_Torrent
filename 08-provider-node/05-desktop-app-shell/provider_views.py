@@ -1,6 +1,8 @@
 """Native provider presentation. Connection, execution and update logic stays in the app."""
 import customtkinter as ctk
 
+import rent_limits
+
 BG = ('#f6f7f9', '#131720')
 SURFACE = ('#ffffff', '#1b202c')
 INK = ('#202532', '#e9edf5')
@@ -235,6 +237,105 @@ def help_page(page):
         label(body, text, 12, color=MUTED, wraplength=620).pack(anchor="w")
 
 
+def dialog(app, title):
+    """A window over the app that must be answered before anything else."""
+    window = ctk.CTkToplevel(app, fg_color=BG)
+    window.title(title)
+    window.resizable(False, False)
+    window.transient(app)
+    body = ctk.CTkFrame(window, fg_color=BG, corner_radius=0)
+    body.pack(fill="both", expand=True, padx=26, pady=22)
+    def show():
+        if not window.winfo_exists():
+            return
+        window.update_idletasks()
+        x = app.winfo_rootx() + (app.winfo_width() - window.winfo_width()) // 2
+        y = app.winfo_rooty() + (app.winfo_height() - window.winfo_height()) // 2
+        window.geometry(f"+{max(0, x)}+{max(0, y)}")
+        window.lift()
+        window.focus_set()
+        try:
+            window.grab_set()
+        except Exception:
+            window.after(100, show)  # The window is not on the screen yet.
+    window.after(50, show)
+    return window, body
+
+
+def confirm_sharing(app, limits, on_confirm, on_cancel):
+    """Show exactly what will be rented out; nothing is shared before Confirm."""
+    profile, gpu = app.profile, rent_limits.rentable_gpu(app.profile)
+    window, body = dialog(app, "Confirm what you rent out")
+    label(body, "Confirm what you rent out", 20, True).pack(anchor="w")
+    label(body, "Jobs from the network can use at most this much of your computer.", 12, color=MUTED,
+          wraplength=520).pack(anchor="w", pady=(4, 16))
+    table = ctk.CTkFrame(body, fg_color=SURFACE, border_width=1, border_color=BORDER, corner_radius=8)
+    table.pack(fill="x")
+    table.grid_columnconfigure((0, 1, 2, 3), weight=1)
+    cores, ram = int(profile["cpu_cores"]), int(profile["RAM"])
+    rows = [("", "This computer", "You rent out", "Left for you"),
+            ("CPU cores", cores, limits.cpu, max(0, cores - limits.cpu)),
+            ("RAM", f"{ram} GB", f"{limits.ram_gb} GB", f"{max(0, ram - limits.ram_gb)} GB")]
+    if gpu:
+        total = int(gpu["vram_mib"])
+        rows.append(("GPU memory", f"{rent_limits.gb(total)} GB",
+                     f"{rent_limits.gb(limits.gpu_mib)} GB" if limits.gpu_mib else "Not rented",
+                     f"{rent_limits.gb(total - limits.gpu_mib)} GB"))
+    else:
+        rows.append(("GPU", "None usable", "Not rented", "—"))
+    for y, row in enumerate(rows):
+        for x, text in enumerate(row):
+            rented = x == 2 and y
+            label(table, str(text), 14 if rented else 12, bool(rented or not y or not x),
+                  ACCENT if rented else INK if y and x else MUTED).grid(
+                      row=y, column=x, sticky="w", padx=(18 if not x else 10, 14),
+                      pady=(12 if not y else 7, 12 if y == len(rows) - 1 else 5))
+    notes = [(note, WARNING) for note in (*limits.notes, *rent_limits.warnings(profile, limits))]
+    notes.append(("These are maximums. A small model uses less.", MUTED))
+    if limits.gpu_mib:
+        notes.append(("The limit is on GPU memory. A job may still use the GPU's full speed.", MUTED))
+    notes.append(("When a job starts, the app checks that it got exactly these limits and stops it if not.", MUTED))
+    for index, (text, color) in enumerate(notes):
+        label(body, text, 11, color=color, wraplength=520).pack(anchor="w", pady=(14 if not index else 4, 0))
+    actions = ctk.CTkFrame(body, fg_color="transparent")
+    actions.pack(fill="x", pady=(20, 0))
+    def close(then):
+        window.grab_release()
+        window.destroy()
+        then()
+    button(actions, "Confirm and connect", lambda: close(on_confirm)).pack(side="right")
+    button(actions, "Go back", lambda: close(on_cancel), True).pack(side="right", padx=(0, 12))
+    window.protocol("WM_DELETE_WINDOW", lambda: close(on_cancel))
+    window.bind("<Escape>", lambda _event: close(on_cancel))
+    return window
+
+
+def rent_warning(app, text):
+    window, body = dialog(app, "Job stopped")
+    label(body, "Job stopped: the limits did not match", 18, True, RED).pack(anchor="w")
+    label(body, text, 12, wraplength=460).pack(anchor="w", pady=(10, 18))
+    button(body, "OK", window.destroy).pack(anchor="e")
+    return window
+
+
+def rented_resources(app, grid):
+    """Proof of the limits of the running job, and what it uses of them."""
+    body = grid.add("Rented resources", "The most a job can use, and what the current job uses.")
+    app.rent_status = label(body, "", 13, True, wraplength=610)
+    app.rent_status.pack(anchor="w", pady=(0, 10))
+    app.rent_rows = {}
+    for key, title in [("cpu", "CPU"), ("ram", "RAM"), ("gpu", "GPU memory")]:
+        row = ctk.CTkFrame(body, fg_color="transparent")
+        row.pack(fill="x", pady=4)
+        text = label(row, "", 12, color=MUTED)
+        text.pack(anchor="w")
+        bar = ctk.CTkProgressBar(row, height=8, corner_radius=4, fg_color=BORDER, progress_color=ACCENT)
+        bar.set(0)
+        bar.pack(fill="x", pady=(2, 0))
+        app.rent_rows[key] = (title, text, bar)
+    app.render_rent()
+
+
 def onboarding(app):
     pages = shell(app)
     page = pages["Connection"]
@@ -248,7 +349,7 @@ def onboarding(app):
                             command=lambda: app.enrollment_entry.configure(show="" if reveal.get() else "•"))
     reveal.pack(anchor="w", pady=(0, 8))
     label(body, "Only needed for enrollment or credential recovery. The shared code is not saved to disk.", 11, color=MUTED, wraplength=610).pack(anchor="w")
-    limits = panel(page, "Resource sharing", "Set conservative limits to keep this computer usable.")
+    limits = panel(page, "Resource sharing", "The most a job may use. You confirm it before anything is shared.")
     grid = ctk.CTkFrame(limits, fg_color="transparent")
     grid.pack(fill="x")
     grid.grid_columnconfigure((0, 1), weight=1)
@@ -256,6 +357,18 @@ def onboarding(app):
         box = ctk.CTkFrame(grid, fg_color="transparent")
         box.grid(row=0, column=column, sticky="ew", padx=(0, 12) if column==0 else (12, 0))
         setattr(app, attr, field(box, title, val))
+    app.gpu_switch = app.gpu_entry = None
+    gpu = rent_limits.rentable_gpu(app.profile)
+    if gpu:
+        app.gpu_switch = ctk.CTkSwitch(limits, text=f"Rent out the GPU · {gpu['name']}", font=(FONT, 12, "bold"),
+                                       text_color=INK, progress_color=ACCENT, button_color=SURFACE,
+                                       button_hover_color=BORDER)
+        app.gpu_switch.pack(anchor="w", pady=(4, 8))
+        if app.settings.get("gpu_shared", True):
+            app.gpu_switch.select()
+        saved = app.settings.get("gpu_limit_mib") or gpu["vram_mib"]
+        app.gpu_entry = field(limits, f"Maximum GPU memory · GB (this GPU has {rent_limits.gb(gpu['vram_mib'])})",
+                              rent_limits.gb(min(saved, gpu["vram_mib"])))
     app.layer_switch = ctk.CTkSwitch(limits, text="Share model layers", font=(FONT, 12, "bold"), text_color=INK,
                                      progress_color=ACCENT, button_color=SURFACE, button_hover_color=BORDER)
     app.layer_switch.pack(anchor="w", pady=(4, 8))
@@ -298,6 +411,7 @@ def dashboard(app):
         control.pack(anchor="w", pady=4)
         setattr(app, attr, control)
     app.render_resources()
+    rented_resources(app, app.overview_grid)
     task = app.overview_grid.add("Current assignment")
     app.status_label = label(task, "Activity: Waiting", 12, True, ACCENT, wraplength=610)
     app.status_label.pack(anchor="w")

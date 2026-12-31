@@ -3,6 +3,7 @@ import secrets
 from connection_routes import select_endpoint, candidates as route_candidates, proof as route_proof, register_digest
 import customtkinter as ctk
 import provider_views as ui
+import rent_limits
 from provider_views import onboarding as render_onboarding, dashboard as render_dashboard, NoticeLabel
 import asyncio
 import ipaddress
@@ -281,6 +282,8 @@ class ComputeTorrentSeeder(ctk.CTk):
             self.memory_limit_gb = max(2, int(self.settings.get("memory_limit_gb", 8)))
         except (TypeError, ValueError, OverflowError):
             self.cpu_limit, self.memory_limit_gb = 2, 8
+        self.gpu_limit_mib = None  # Chosen in the confirmation; 0 means that the GPU is not rented.
+        self._confirm_dialog = None
         self.paused = False
         self.event_loop = None
         self.shutting_down = False
@@ -373,6 +376,8 @@ class ComputeTorrentSeeder(ctk.CTk):
 
     def _apply_profile_update(self):
         """Safely updates UI cards after background hardware detection completes."""
+        if self._confirm_dialog is not None:
+            return  # Redrawing would close the confirmation; going back redraws.
         if hasattr(self, "server_entry") and self.server_entry.winfo_exists():
             saved = {
                 "orchestrator_url": self.server_entry.get(),
@@ -479,10 +484,12 @@ class ComputeTorrentSeeder(ctk.CTk):
         gpu = ", ".join(names) if names else None
 
         # Docker check
-        docker_ok = False
+        docker_ok, docker_cpus, docker_memory_gb = False, None, None
         try:
-            result = subprocess.run(['docker', 'info', '--format', '{{.ServerVersion}}'], capture_output=True, timeout=5)
+            result = subprocess.run(['docker', 'info', '--format', '{{.NCPU}} {{.MemTotal}}'],
+                                    capture_output=True, text=True, timeout=5)
             docker_ok = result.returncode == 0
+            docker_cpus, docker_memory_gb = rent_limits.docker_totals(result.stdout)
         except:
             pass
         
@@ -501,6 +508,8 @@ class ComputeTorrentSeeder(ctk.CTk):
             "RAM": ram_gb,
             "cpu_cores": cpu_cores,
             "docker_ok": docker_ok,
+            "docker_cpus": docker_cpus,
+            "docker_memory_gb": docker_memory_gb,
             "tier": tier
         }
     
@@ -936,8 +945,15 @@ class ComputeTorrentSeeder(ctk.CTk):
         # Background hardware scans must not discard an unsaved sharing choice.
         choice = (bool(self.layer_switch.get()) if hasattr(self, "layer_switch")
                   and self.layer_switch.winfo_exists() else self.petals_enabled)
+        old_switch, old_entry = getattr(self, "gpu_switch", None), getattr(self, "gpu_entry", None)
+        gpu = ((bool(old_switch.get()), old_entry.get())
+               if old_switch is not None and old_switch.winfo_exists() else None)
         render_onboarding(self)
         self.layer_switch.select() if choice else self.layer_switch.deselect()
+        if gpu and self.gpu_switch is not None:
+            self.gpu_switch.select() if gpu[0] else self.gpu_switch.deselect()
+            self.gpu_entry.delete(0, "end")
+            self.gpu_entry.insert(0, gpu[1])
 
     def install_petals_runtime(self, device):
         """Build a sandboxed Petals worker image on this volunteer PC."""
@@ -983,7 +999,7 @@ class ComputeTorrentSeeder(ctk.CTk):
     
     def start_connection(self):
         """Start connection to orchestrator"""
-        if self.connection_thread is not None or self.shutting_down:
+        if self.connection_thread is not None or self.shutting_down or self._confirm_dialog is not None:
             return
         try:
             target = normalize_coordinator_address(self.server_entry.get())
@@ -991,6 +1007,27 @@ class ComputeTorrentSeeder(ctk.CTk):
         except ValueError as error:
             self.connection_error.configure(text=str(error))
             return
+        try:
+            limits = rent_limits.choose(
+                self.profile, self.cpu_entry.get(), self.memory_entry.get(),
+                self.gpu_switch is not None and bool(self.gpu_switch.get()),
+                self.gpu_entry.get() if self.gpu_entry is not None else None)
+        except ValueError as error:
+            self.connection_error.configure(text=str(error))
+            return
+        self.connection_error.configure(text="")
+
+        def answered(confirmed):
+            self._confirm_dialog = None
+            if confirmed:
+                self.connect_with_limits(target, endpoint, limits)
+            else:
+                self._apply_profile_update()
+
+        self._confirm_dialog = ui.confirm_sharing(self, limits, lambda: answered(True), lambda: answered(False))
+
+    def connect_with_limits(self, target, endpoint, limits):
+        """Connect after the user confirmed exactly these limits."""
         entered_code = self.enrollment_entry.get().strip() if hasattr(self, "enrollment_entry") else ""
         self.enrollment_token = entered_code or self.enrollment_token or DEFAULT_ENROLLMENT_TOKEN
         try:
@@ -999,12 +1036,14 @@ class ComputeTorrentSeeder(ctk.CTk):
             same_coordinator = False
         if (not self.node_id or not self.access_token or not same_coordinator) and not self.enrollment_token:
             self.enrollment_token = DEFAULT_ENROLLMENT_TOKEN
-        try:
-            self.cpu_limit = min(max(int(self.cpu_entry.get()), 1), max(1, self.profile["cpu_cores"]))
-            self.memory_limit_gb = min(max(int(self.memory_entry.get()), 2), max(2, self.profile["RAM"]))
-        except ValueError:
-            self.connection_error.configure(text="CPU and RAM limits must be whole numbers")
-            return
+        if (limits.cpu, limits.ram_gb, limits.gpu_mib) != (self.cpu_limit, self.memory_limit_gb, self.gpu_limit_mib):
+            self.profile.pop("petals_capacity", None)  # Measured with other limits.
+        self.cpu_limit, self.memory_limit_gb, self.gpu_limit_mib = limits.cpu, limits.ram_gb, limits.gpu_mib
+        self.petals.gpu_limit_mib = limits.gpu_mib
+        if self.gpu_switch is not None:
+            self.settings["gpu_shared"] = bool(limits.gpu_mib)
+            if limits.gpu_mib:
+                self.settings["gpu_limit_mib"] = limits.gpu_mib
         if not same_coordinator:
             self.access_token = None
             self.node_id = None
@@ -1039,7 +1078,8 @@ class ComputeTorrentSeeder(ctk.CTk):
         parsed = urlsplit(self.orchestrator_url)
         scheme = "https" if parsed.scheme == "wss" else "http"
         enrollment_url = urlunsplit((scheme, parsed.netloc, "/api/seeders/enroll", "", ""))
-        payload = json.dumps({"tier": self.profile["tier"], "profile": self.profile}).encode("utf-8")
+        profile = rent_limits.shared_profile(self.profile, self.gpu_limit_mib)
+        payload = json.dumps({"tier": profile["tier"], "profile": profile}).encode("utf-8")
         token_to_send = (self.enrollment_token.strip() if self.enrollment_token else "") or DEFAULT_ENROLLMENT_TOKEN
         if not token_to_send:
             token_to_send = DEFAULT_ENROLLMENT_TOKEN
@@ -1267,15 +1307,16 @@ class ComputeTorrentSeeder(ctk.CTk):
                     reported_net_mode = "LAN" if is_local else "WAN"
                     self.network_mode = reported_net_mode
 
+                    shared = rent_limits.shared_profile(self.profile, getattr(self, "gpu_limit_mib", None))
                     register_msg = {
                         "type": "register",
                         "network_mode": reported_net_mode,
                         "node_id": self.node_id,
                         "tier": self.profile["tier"],
-                        "profile": {**self.profile,
+                        "profile": {**shared,
                             "GPU": self.profile["GPU"],
                             "VRAM": self.profile["VRAM"],
-                            "CUDA": self.profile["CUDA"],
+                            "CUDA": shared["CUDA"],
                             "gpu_count": self.profile["gpu_count"],
                             "gpu_devices": self.profile["gpu_devices"],
                             "RAM": self.profile["RAM"],
@@ -1426,10 +1467,15 @@ class ComputeTorrentSeeder(ctk.CTk):
             "host_lan_interface": host_lan_iface,
             "local_coordinator": local_coordinator,
             "layer_progress": layer_progress if isinstance(layer_progress, dict) and layer_progress else None,
-            "profile": self.profile,
+            "profile": rent_limits.shared_profile(self.profile, getattr(self, "gpu_limit_mib", None)),
         }))
         if not self.shutting_down:
             self.after(0, self.render_resources)
+        if hasattr(self.petals, "usage"):
+            # Last, because Docker takes about two seconds to measure.
+            self.rent_usage = await asyncio.to_thread(self.petals.usage)
+            if not self.shutting_down:
+                self.after(0, self.render_rent)
 
     async def handle_message(self, message):
         """Handle incoming messages"""
@@ -1555,6 +1601,8 @@ class ComputeTorrentSeeder(ctk.CTk):
         task_id = task_data.get("task_id")
         
         try:
+            if task_data.get("require_cuda") and not rent_limits.whole_gpu(self.profile, self.gpu_limit_mib):
+                raise RuntimeError("This task needs a whole GPU, which this provider does not rent out")
             await self.send_status("queued", task_id, chunk_id=task_data.get("chunk_id"))
             self.update_task_info(f"📥 Downloading: {task_id}")
             await self.send_status("downloading", task_id, chunk_id=task_data.get("chunk_id"))
@@ -1664,8 +1712,39 @@ class ComputeTorrentSeeder(ctk.CTk):
         self.memory_detail.configure(text=f"{self.profile.get('free_ram_gb', '—')} GB free · Limit {self.memory_limit_gb} GB")
         vram = self.profile.get("VRAM")
         gpu_memory = f"{vram / 1024:.1f} GB dedicated VRAM" if vram else "No dedicated VRAM reported"
+        limit = getattr(self, "gpu_limit_mib", None)
+        if limit is not None and rent_limits.rentable_gpu(self.profile):
+            gpu_memory += f" · Sharing up to {rent_limits.gb(limit)} GB" if limit else " · Not shared"
         self.gpu_detail.configure(text=gpu_memory)
         self.docker_detail.configure(text="Docker available" if self.profile.get("docker_ok") else "Docker unavailable")
+
+    def render_rent(self):
+        """Show the checked limits of the running job and what it uses right now."""
+        if not hasattr(self, "rent_status") or not self.rent_status.winfo_exists():
+            return
+        rent = getattr(getattr(self, "petals", None), "rent", None)
+        usage = (getattr(self, "rent_usage", None) or {}) if rent and rent["ok"] else {}
+        gpu = getattr(self, "gpu_limit_mib", None)
+        if rent:
+            self.rent_status.configure(text=rent["text"], text_color=ui.GREEN if rent["ok"] else ui.RED)
+        else:
+            self.rent_status.configure(text="No job is running. The limits are checked when one starts.",
+                                       text_color=ui.MUTED)
+        for key, used, limit, unit in (
+                ("cpu", usage.get("cpu_cores"), self.cpu_limit, "cores"),
+                ("ram", usage.get("ram_gb"), self.memory_limit_gb, "GB"),
+                ("gpu", usage["gpu_mib"] / 1024 if "gpu_mib" in usage else None, gpu / 1024 if gpu else 0, "GB")):
+            title, text, bar = self.rent_rows[key]
+            if not limit:
+                text.configure(text=f"{title}: not rented")
+            elif used is None:
+                text.configure(text=f"{title}: limit {limit:.3g} {unit}")
+            else:
+                text.configure(text=f"{title}: using {used:.1f} of {limit:.3g} {unit}")
+            bar.set(min(1, used / limit) if used is not None and limit else 0)
+        if rent and not rent["ok"] and rent is not getattr(self, "_warned_rent", None):
+            self._warned_rent = rent
+            ui.rent_warning(self, rent["text"])
 
     def update_status(self, text):
         if hasattr(self, 'status_label') and not self.shutting_down:
@@ -1721,7 +1800,10 @@ async def websocket_profile(app):
     if app.websocket:
         layer_active = app.profile.get('petals', {}).get('status', 'idle') not in {'idle', 'failed', 'stopped', 'cancelled'}
         state = 'paused' if app.paused else ('busy' if app.current_task or layer_active else 'idle')
-        await app.websocket.send(json.dumps({'type': 'heartbeat', 'state': state, 'profile': app.profile}))
+        await app.websocket.send(json.dumps({'type': 'heartbeat', 'state': state,
+            'profile': rent_limits.shared_profile(app.profile, getattr(app, 'gpu_limit_mib', None))}))
+        if hasattr(app, 'render_rent') and not app.shutting_down:
+            app.after(0, app.render_rent)
 
 
 def main():

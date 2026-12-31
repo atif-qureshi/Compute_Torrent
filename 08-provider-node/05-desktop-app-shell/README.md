@@ -33,3 +33,21 @@ When Inno Setup 7 is installed on the build machine, the script also creates `di
 The legacy coordinator update feed has been retired in source. The replacement updater requires a build-pinned HTTPS origin, an embedded signing public key, and signed Windows installer metadata. See [the security update audit](../../docs/security-update-audit.md) for release preparation and migration.
 
 The local app is not a Windows service or tray app. Closing it stops contributions. Credits shown by the app are demonstration accounting with no monetary value.
+
+## What you rent out
+
+Before connecting, the app shows the CPU cores, RAM and GPU memory that jobs may
+use and what is left for you. Nothing is shared until you confirm.
+
+- The limits are maximums; a small model uses less.
+- Docker enforces CPU and RAM. When a job starts, the app reads the limits back
+  from Docker and from inside the container. If they differ, it stops the job and
+  shows a warning.
+- Docker cannot limit GPU memory. The layer runtime caps its own PyTorch memory,
+  proves the cap by trying to exceed it, and the job is stopped if it did not.
+  512 MiB of the rented GPU memory is set aside for CUDA itself, which PyTorch
+  cannot cap. The GPU's speed is not limited.
+- Batch tasks that need CUDA run only when the whole GPU is rented out, because
+  their runtime has no GPU memory limit.
+- Docker Desktop runs in a virtual machine that is often smaller than the
+  computer. The confirmation offers no more than Docker can use.

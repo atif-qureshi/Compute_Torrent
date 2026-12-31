@@ -20,7 +20,7 @@ def measure(request):
     from petals.server.block_utils import get_block_size
     from petals.server.throughput import measure_compute_rps
     from petals.utils.convert_block import QuantType
-    from model_adapter import inspect_distributed_config, weight_format
+    from model_adapter import inspect_distributed_config, limit_vram, weight_format
     spec, device = request["spec"], request["device"]
     if device not in {"cpu", "cuda"}:
         raise ValueError("Unsupported capacity-probe device")
@@ -46,6 +46,7 @@ def measure(request):
                 / adapter_info["num_key_value_groups"])
     # tensor_parallel rejects a CUDA device object that has no index.
     torch_device = torch.device("cuda:0" if device == "cuda" else "cpu")
+    vram = limit_vram(request["vram_limit_mib"]) if device == "cuda" and request.get("vram_limit_mib") else None
     rps = measure_compute_rps(config, torch_device, dtype,
         quant_type=quant_type, tensor_parallel_devices=(torch_device,),
         n_tokens=1, n_steps=16, inference=True)
@@ -53,6 +54,8 @@ def measure(request):
     if device == "cuda":
         torch.cuda.empty_cache()
         available = torch.cuda.mem_get_info()[0]
+        if vram is not None:
+            available = min(available, vram)
         reserve = max(256 * 2**20, int(2 * 2**30 / 14336 * config.hidden_size))
     else:
         available = min(psutil.virtual_memory().available, int(request["memory_gb"] * 2**30))

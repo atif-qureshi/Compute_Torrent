@@ -44,6 +44,29 @@ def inspect_distributed_config(config):
     }
 
 
+# CUDA itself needs memory that PyTorch cannot cap; rent_limits.py plans with the same amount.
+CUDA_OVERHEAD_MIB = 512
+
+
+def limit_vram(limit_mib):
+    """Cap this process at the GPU memory its owner rents out, and prove that it holds.
+
+    Docker cannot limit GPU memory. Returns the bytes PyTorch may use. This starts
+    CUDA in this process, so call it after forking helpers that must not inherit it.
+    """
+    import torch
+    total = torch.cuda.get_device_properties(0).total_memory
+    allowed = min(int(limit_mib) * 2**20, total) - CUDA_OVERHEAD_MIB * 2**20
+    if allowed <= 0:
+        raise RuntimeError(f"A GPU memory limit of {limit_mib} MiB is too small")
+    torch.cuda.set_per_process_memory_fraction(allowed / total, 0)
+    try:
+        torch.empty(allowed + 64 * 2**20, dtype=torch.uint8, device="cuda:0")
+    except torch.cuda.OutOfMemoryError:
+        return allowed
+    raise RuntimeError(f"The GPU memory limit of {limit_mib} MiB is not enforced")
+
+
 # name -> (dtype of activations, KV cache and unquantized weights; Petals QuantType)
 WEIGHT_FORMATS = {
     "float32": ("float32", "NONE"),

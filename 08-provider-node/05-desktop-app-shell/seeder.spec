@@ -41,6 +41,7 @@ a = Analysis(
     hiddenimports=[
         'inference_runtime',
         'petals_control',
+        'rent_limits',
         'hardware_details',
         'provider_views',
         'provider_update',

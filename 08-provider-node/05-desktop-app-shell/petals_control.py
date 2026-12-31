@@ -12,6 +12,9 @@ from functools import lru_cache
 from pathlib import Path
 from urllib.parse import urlsplit
 
+sys.path.append(str(Path(__file__).resolve().parent))  # Tools and tests load this file by its path.
+import rent_limits  # noqa: E402
+
 CPU_IMAGE = "computetorrent-petals:local"
 CUDA_IMAGE = "computetorrent-petals:cuda-local"
 NETWORK_REVISION = 2
@@ -139,6 +142,8 @@ class PetalsControl:
         self.assignment = {}
         self._dl_probe = {}
         self.capacity_job_id = None
+        self.gpu_limit_mib = None  # None: no limit was chosen. 0: the GPU is not rented.
+        self.rent = None  # Result of checking the running container against the rented limits.
 
     def _validated_image_id(self, device):
         expected = runtime_digest(device)
@@ -191,11 +196,13 @@ class PetalsControl:
         device = data.get("device", "cpu")
         if device not in {"cpu", "cuda"}:
             raise ValueError("Invalid capacity-probe device")
+        self._require_rented(device)
         image = self._validated_image_id(device) or self.install_runtime(device)
         folder = self.root / job_id
         folder.mkdir(exist_ok=True)
         (folder / "capacity-request.json").write_text(json.dumps({
-            "spec": data["spec"], "device": device, "cpu_limit": cpu_limit, "memory_gb": memory_gb}))
+            "spec": data["spec"], "device": device, "cpu_limit": cpu_limit, "memory_gb": memory_gb,
+            **self._vram_request(device)}))
         self.capacity_job_id = job_id
         _write_lease(folder / "capacity-lease")
         name = "ct-capacity-" + job_id[:12] + "-" + hashlib.sha256(str(self.root).encode()).hexdigest()[:8]
@@ -219,6 +226,64 @@ class PetalsControl:
                 command(["docker", "rm", "-f", name], timeout=15)
             except Exception:
                 pass
+
+    def _require_rented(self, device):
+        if device == "cuda" and self.gpu_limit_mib == 0:
+            raise RuntimeError("The GPU of this provider is not rented out")
+
+    def _vram_request(self, device):
+        return {"vram_limit_mib": self.gpu_limit_mib} if device == "cuda" and self.gpu_limit_mib else {}
+
+    def _verify_rent(self, cpu_limit, memory_gb, device):
+        """Stop the new container unless it has exactly the limits the user confirmed."""
+        self.rent = None
+        gpu = self.gpu_limit_mib if device == "cuda" else 0
+        try:
+            checked = rent_limits.check_container(command, self.container, cpu_limit, memory_gb, device == "cuda")
+        except rent_limits.RentMismatch as exc:
+            self._reject_rent(exc)
+            raise
+        self.rent = {"ok": True, **checked, "gpu_mib": gpu or 0, "gpu_checked": not gpu,
+                     "text": "Verified: " + rent_limits.limits_text(cpu_limit, memory_gb)
+                     + (". The GPU memory limit is checked while the model loads." if gpu else "")}
+
+    def _reject_rent(self, error):
+        self.rent = {"ok": False, "text": str(error)}
+        try:
+            command(["docker", "rm", "-f", self.container], timeout=15)
+        except Exception:
+            pass
+
+    def _check_vram(self, folder, serving):
+        """The GPU memory cap is applied by the layer server, so it is proved after the start."""
+        rent = self.rent
+        if not rent or not rent["ok"] or rent["gpu_checked"]:
+            return
+        try:
+            record = json.loads((folder / "vram.json").read_text())
+        except (OSError, ValueError):
+            record = {} if not serving else {"limit_mib": None}
+        if rent_limits.check_vram(record, rent["gpu_mib"]):
+            rent.update(gpu_checked=True, text="Verified: " + rent_limits.limits_text(
+                rent["cpu"], rent["ram_gb"], rent["gpu_mib"]))
+
+    def usage(self):
+        """What the running job uses right now, or None when nothing runs."""
+        container, rent = self.container, self.rent
+        if not container or not rent or not rent["ok"]:
+            return None
+        try:
+            result = rent_limits.parse_stats(command(
+                ["docker", "stats", "--no-stream", "--format", "{{json .}}", container], timeout=10))
+        except Exception:
+            return None
+        if rent["gpu_mib"]:
+            folder = self.root / (f"pool-{self.pool_id}" if self.persistent and self.pool_id else str(self.job_id))
+            try:
+                result["gpu_mib"] = int(json.loads((folder / "vram.json").read_text())["used_mib"])
+            except (OSError, ValueError, KeyError, TypeError):
+                pass
+        return result
 
     def _is_container_running(self):
         if not self.container:
@@ -297,6 +362,7 @@ class PetalsControl:
             raise ValueError("model_id is required")
         if stage.get("device") not in {"cpu", "cuda"} or not 0 <= stage.get("start", -1) < stage.get("end", -1):
             raise ValueError("Invalid block assignment")
+        self._require_rented(stage["device"])
         expected_prefix = ("ct-pool-" + pool_id) if persistent else ("ct-" + job_id)
         if data.get("prefix") != expected_prefix:
             raise ValueError("Invalid job namespace")
@@ -310,7 +376,7 @@ class PetalsControl:
             self.container = "ct-layer-" + job_id[:10] + "-" + node_suffix
             folder = self.root / job_id
         folder.mkdir(exist_ok=True)
-        for stale_file in ("status.json", "status.tmp", "slice_progress.json"):
+        for stale_file in ("status.json", "status.tmp", "slice_progress.json", "vram.json"):
             try:
                 (folder / stale_file).unlink()
             except OSError:
@@ -390,7 +456,8 @@ class PetalsControl:
             advertise.append(f"/dns4/host.docker.internal/tcp/{self.host_port}")
         data = {**data, "bootstrap": bootstrap, "advertise_maddrs": advertise,
                 "advertise_host": address, "advertise_port": self.host_port,
-                "network_revision": NETWORK_REVISION, "runtime_digest": runtime_digest(stage["device"])}
+                "network_revision": NETWORK_REVISION, "runtime_digest": runtime_digest(stage["device"]),
+                **self._vram_request(stage["device"])}
         (folder / "request.json").write_text(json.dumps(data))
         _write_lease(folder / "lease")
         target_image = self._validated_image_id(stage["device"])
@@ -419,6 +486,7 @@ class PetalsControl:
         # Building a first runtime can take an hour; start the worker with a fresh lease.
         _write_lease(folder / "lease")
         command(args, timeout=60)
+        self._verify_rent(cpu_limit, memory_gb, stage["device"])
         self.phase = "loading_model"
 
     def fail_job(self, job_id, error):
@@ -467,6 +535,11 @@ class PetalsControl:
                 (folder / "container.log").write_text(tail[-16000:], encoding="utf-8")
                 last = tail.strip().splitlines()[-1] if tail.strip() else "No stderr retained"
                 result.update(status="failed", error="Petals layer container stopped: " + last[-1200:])
+            self._check_vram(folder, result.get("status") == "serving")
+        except rent_limits.RentMismatch as exc:
+            self._reject_rent(exc)
+            self.fail_job(self.job_id, str(exc))
+            return dict(self.failure_status)
         except Exception as exc:
             result.update(status="failed", error=result.get("error") or str(exc)[:1000])
             return result
@@ -691,6 +764,8 @@ class PetalsControl:
             except Exception:
                 pass
         self.container = self.job_id = None
+        if self.rent and self.rent["ok"]:
+            self.rent = None  # Keep a failed check visible until the next job.
         self.pool_id = None
         self.persistent = False
         self.pool_spec = None
