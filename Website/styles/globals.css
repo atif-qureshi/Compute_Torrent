@@ -46,6 +46,12 @@
 .req-label{font-size:10px;text-transform:uppercase;letter-spacing:.6px;font-weight:700;color:var(--muted)}
 .req-value{font-size:13px;font-weight:700;color:var(--ink);line-height:1.35}
 .req-item small{font-size:11px;color:var(--muted);line-height:1.4}
+.req-answer{border-left:3px solid var(--muted);background:var(--surface);border-radius:0 7px 7px 0;padding:12px 16px;margin-bottom:12px}
+.req-answer.positive{border-color:var(--green)}.req-answer.negative{border-color:var(--red)}.req-answer.attention{border-color:#c79212}
+.req-answer strong{font-size:16px}.req-answer p{font-size:12px;margin-top:3px}
+.req-providers{list-style:none;margin:12px 0 0;padding:0}
+.req-providers li{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:9px 2px;border-top:1px solid var(--border)}
+.req-providers small{display:block}.req-foot{font-size:11px;margin-top:10px}
 @media(max-width:600px){.req-grid{grid-template-columns:1fr}.req-item-wide{grid-column:span 1}}
 .public-nav{display:flex;align-items:center;gap:22px;font-size:12px;font-weight:500;color:var(--muted)}
 .public-nav a:hover{color:var(--ink)}

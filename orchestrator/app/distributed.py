@@ -17,13 +17,15 @@ from pydantic import BaseModel
 from typing import Union, Dict, Any, Optional
 from xml.etree import ElementTree
 
+import provider_sizing
+
 CATALOG = {
-    "bigscience/bloom-560m": {"layers": 24, "hidden_size": 1024, "label": "BLOOM 560M · Base completion"},
-    "bigscience/bloomz-560m": {"layers": 24, "hidden_size": 1024, "label": "BLOOMZ 560M · Recommended Q&A"},
-    "TinyLlama/TinyLlama-1.1B-Chat-v1.0": {"layers": 22, "hidden_size": 2048, "label": "TinyLlama 1.1B Chat · High accuracy"},
-    "HuggingFaceTB/SmolLM-1.7B": {"layers": 24, "hidden_size": 2048, "label": "SmolLM 1.7B · Llama · 2 safetensors shards"},
-    "openlm-research/open_llama_3b_v2": {"layers": 26, "hidden_size": 3200, "label": "OpenLLaMA 3B v2 · Llama 3B (26 layers)"},
-    "bigscience/bloom-7b1": {"layers": 30, "hidden_size": 4096, "label": "BLOOM 7.1B · Sharded (2 shards, 8GB+ gateway)"},
+    "bigscience/bloom-560m": {"layers": 24, "hidden_size": 1024, "parameters": 559214592, "label": "BLOOM 560M · Base completion"},
+    "bigscience/bloomz-560m": {"layers": 24, "hidden_size": 1024, "parameters": 559214592, "label": "BLOOMZ 560M · Recommended Q&A"},
+    "TinyLlama/TinyLlama-1.1B-Chat-v1.0": {"layers": 22, "hidden_size": 2048, "parameters": 1100048384, "label": "TinyLlama 1.1B Chat · High accuracy"},
+    "HuggingFaceTB/SmolLM-1.7B": {"layers": 24, "hidden_size": 2048, "parameters": 1711376384, "label": "SmolLM 1.7B · Llama · 2 safetensors shards"},
+    "openlm-research/open_llama_3b_v2": {"layers": 26, "hidden_size": 3200, "parameters": 3426473600, "label": "OpenLLaMA 3B v2 · Llama 3B (26 layers)"},
+    "bigscience/bloom-7b1": {"layers": 30, "hidden_size": 4096, "parameters": 7069016064, "label": "BLOOM 7.1B · Sharded (2 shards, 8GB+ gateway)"},
 }
 PETALS_NETWORK_REVISION = 2
 PETALS_CAPACITY_PROTOCOL = 2
@@ -65,13 +67,14 @@ def parse_manifest(content, format="json", extra_catalog: Optional[Dict[str, dic
                 value[key] = int(value[key])
             except ValueError as exc:
                 raise ValueError(f"{key} must be an integer") from exc
-    if "benchmark" in value:
-        if isinstance(value["benchmark"], str):
-            value["benchmark"] = value["benchmark"].strip().lower() == "true"
-        elif not isinstance(value["benchmark"], bool):
-            value["benchmark"] = False
+    for key in ("benchmark", "auto_peers"):
+        if key in value:
+            if isinstance(value[key], str):
+                value[key] = value[key].strip().lower() == "true"
+            elif not isinstance(value[key], bool):
+                value[key] = False
 
-    allowed_keys = {"model_id", "revision", "prompt", "max_new_tokens", "min_peers", "max_peers", "benchmark", "layers", "hidden_size", "label", "weights_bytes", "planner"}
+    allowed_keys = {"model_id", "revision", "prompt", "max_new_tokens", "min_peers", "max_peers", "auto_peers", "benchmark", "layers", "hidden_size", "label", "weights_bytes", "planner"}
     if not isinstance(value, dict) or set(value) - allowed_keys:
         raise ValueError(f"Allowed fields: {', '.join(sorted(allowed_keys))}")
     if value.get("planner") is not None and value["planner"] not in PLANNERS:
@@ -198,109 +201,6 @@ def resolve_revision(spec, extra_catalog: Optional[Dict[str, dict]] = None):
     return result
 
 
-
-def estimate_model_requirements(spec: dict, peers: Optional[dict] = None) -> dict:
-    """Calculate compute & provider requirements for a catalog or private model.
-
-    Totals assume float32, the CPU default; a provider that loads float16, int8
-    or nf4 needs less, and provider_capacity() counts that per peer. Adapts min/max providers to the live capacities of
-    currently connected peers so only peers that can handle the model are counted.
-    """
-    layers = max(1, int(spec.get("layers") or 24))
-    hidden_size = max(256, int(spec.get("hidden_size") or 1024))
-    per_layer_mib = math.ceil(12 * (hidden_size ** 2) * 4 / (2 ** 20)) + 24
-    total_layer_mib = layers * per_layer_mib
-    total_layer_gb = total_layer_mib / 1024.0
-
-    # Baseline minimum when no peers are connected (assuming ~4.5 GiB usable per peer).
-    baseline_min = max(1, min(8, layers, math.ceil(total_layer_gb / 4.5)))
-    min_providers = baseline_min
-
-    total_online = len(peers) if isinstance(peers, dict) else 0
-    capable_providers = 0
-    cluster_layer_capacity = 0
-    cluster_can_host = False
-
-    if isinstance(peers, dict) and peers:
-        caps = sorted(
-            (
-                provider_capacity({"layers": layers, "hidden_size": hidden_size}, info, use_native=False)[0]
-                for info in peers.values()
-            ),
-            reverse=True,
-        )
-        positive_caps = [c for c in caps if c > 0]
-        capable_providers = len(positive_caps)
-        cluster_layer_capacity = sum(positive_caps)
-        if positive_caps:
-            covered = 0
-            needed = 0
-            for c in positive_caps:
-                covered += c
-                needed += 1
-                if covered >= layers:
-                    break
-            if covered >= layers:
-                cluster_can_host = True
-                min_providers = max(1, min(8, needed))
-            else:
-                # Connected capable peers cannot cover all layers yet; estimate total needed.
-                avg_cap = max(1.0, cluster_layer_capacity / len(positive_caps))
-                est_needed = math.ceil(layers / avg_cap)
-                min_providers = max(baseline_min, min(8, max(len(positive_caps) + 1, est_needed)))
-
-    # Size max_providers to BOTH the model's memory footprint and live capable peers.
-    # Avoid fanning out tiny models across 8 hops when 2-4 peers handle them efficiently,
-    # and never exceed the number of connected peers that can actually host this model.
-    model_ideal_max = max(min_providers, min(8, layers, math.ceil(total_layer_gb / 1.5)))
-    if capable_providers > 0 and cluster_can_host:
-        max_providers = max(min_providers, min(model_ideal_max, capable_providers))
-    elif capable_providers > 0:
-        max_providers = max(min_providers, min(8, layers, model_ideal_max))
-    else:
-        max_providers = max(min_providers, min(8, layers, model_ideal_max))
-
-    if min_providers > max_providers:
-        min_providers = max_providers
-
-    # Total system RAM required across the cluster (model layers + runtime overhead per node)
-    total_ram_gb = round(max(1.5, total_layer_gb + (min_providers * 0.6)), 1)
-    ram_per_provider_gb = round(max(1.0, total_ram_gb / max(1, min_providers)), 1)
-
-    # Total GPU VRAM required if running on CUDA (weights + activations + KV buffer)
-    total_vram_gb = round(max(1.5, total_layer_gb * 1.15), 1)
-    vram_per_gpu_gb = round(max(1.0, total_vram_gb / max(1, min_providers)), 1)
-
-    if total_layer_gb <= 3.0:
-        gpu_spec = "Optional · NVIDIA CUDA GPU (CC ≥ 7.0) or CPU-only"
-        cpu_spec = f"2+ vCPU / node (x86_64 AVX2) · {min_providers * 2}+ vCPU total"
-    elif total_layer_gb <= 10.0:
-        gpu_spec = "Optional · NVIDIA CUDA GPU (4+ GB VRAM/node) or multi-node CPU"
-        cpu_spec = f"2–4 vCPU / node (x86_64 AVX2) · {min_providers * 2}+ vCPU total"
-    else:
-        gpu_spec = "Recommended · NVIDIA CUDA GPU (8+ GB VRAM/node) or 8-node CPU cluster"
-        cpu_spec = f"4+ vCPU / node (x86_64 AVX2/AVX-512) · {min_providers * 4}+ vCPU total"
-
-    return {
-        "min_providers": int(min_providers),
-        "max_providers": int(max_providers),
-        "capable_providers": int(capable_providers),
-        "total_online_providers": int(total_online),
-        "cluster_layer_capacity": int(cluster_layer_capacity),
-        "cluster_can_host": bool(cluster_can_host),
-        "total_ram_gb": total_ram_gb,
-        "ram_per_provider_gb": ram_per_provider_gb,
-        "gpu_spec": gpu_spec,
-        "total_vram_gb": total_vram_gb,
-        "vram_per_gpu_gb": vram_per_gpu_gb,
-        "cpu_spec": cpu_spec,
-        "per_layer_mib": int(per_layer_mib),
-        "estimated_model_memory_gb": round(total_layer_gb, 1),
-        "layers": layers,
-        "hidden_size": hidden_size,
-    }
-
-
 # name -> (record dtype, record quant_type, bytes per weight). 4-bit NF4 carries
 # quantization tables, hence 4.25 bits as Petals measured.
 WEIGHT_FORMATS = {
@@ -309,16 +209,22 @@ WEIGHT_FORMATS = {
 }
 
 
+def wanted_weights(device):
+    """Weight format configured for up-to-date providers."""
+    wanted = (os.getenv("COMPUTETORRENT_GPU_WEIGHTS", "float16") if device == "cuda"
+              else os.getenv("COMPUTETORRENT_CPU_WEIGHTS", "float32")).strip().lower()
+    return wanted if wanted in WEIGHT_FORMATS else "float32"
+
+
 def planned_weights(info, device):
     """Weight format this provider will load, measure and be planned with.
 
     Providers that do not list formats run the older float32-only app.
     """
-    wanted = (os.getenv("COMPUTETORRENT_GPU_WEIGHTS", "float16") if device == "cuda"
-              else os.getenv("COMPUTETORRENT_CPU_WEIGHTS", "float32")).strip().lower()
+    wanted = wanted_weights(device)
     formats = info.get("profile", {}).get("petals_weight_formats")
     supported = formats.get(device) if isinstance(formats, dict) else None
-    return wanted if wanted in WEIGHT_FORMATS and isinstance(supported, list) and wanted in supported else "float32"
+    return wanted if isinstance(supported, list) and wanted in supported else "float32"
 
 
 def transfer_compression():
@@ -329,7 +235,7 @@ def transfer_compression():
 
 def estimated_block_mib(spec, info, device):
     """Weights of one layer plus 24 MiB of runtime overhead, before measuring."""
-    return math.ceil(12 * spec["hidden_size"] ** 2 * WEIGHT_FORMATS[planned_weights(info, device)][2] / 2**20) + 24
+    return provider_sizing.block_mib(spec["hidden_size"], WEIGHT_FORMATS[planned_weights(info, device)][2])
 
 
 def provider_capacity(spec, info, *, use_native=True):
@@ -479,33 +385,97 @@ def replacement_stage(spec, stage, peers, assigned_nodes):
     return {**stage, "node_id": node, "device": device}
 
 
+def baseline_candidates(spec, peers):
+    """Providers with room for this model, the ones to use first at the front."""
+    candidates = []
+    for node, info in peers.items():
+        cap, device = provider_capacity(spec, info)
+        if cap > 0:
+            candidates.append({"node_id": node, "capacity": cap, "device": device,
+                               "weight": provider_weight(spec, info, cap, device), "count": 0})
+    # All weights have the same units: native per-block rate or memory capacity.
+    measured = {c["node_id"]: native_capacity(spec, peers[c["node_id"]]) for c in candidates}
+    basis = "estimated_memory_capacity"
+    if candidates and all(measured.values()):
+        basis = "native_inference_rps"
+        for c in candidates:
+            c["weight"] = measured[c["node_id"]]["inference_rps"]
+    candidates.sort(key=lambda x: (-x["weight"], -x["capacity"], x["node_id"]))
+    return candidates, basis
+
+
+def model_requirements(spec):
+    """What a catalog or private model needs, whoever is online."""
+    return provider_sizing.official_requirements(
+        spec, *((name, WEIGHT_FORMATS[name][2]) for name in (wanted_weights("cpu"), wanted_weights("cuda"))))
+
+
+def live_selection(spec, peers):
+    """How many of these providers a run of this model should use, and which.
+
+    The portal shows this and auto_peer_limits() plans with it, so the number on
+    the screen is the number the run gets as long as the providers stay the same.
+    """
+    spec = {**spec, "layers": max(1, int(spec.get("layers") or 24)), "hidden_size": int(spec.get("hidden_size") or 1024)}
+    if not spec.get("revision") or spec["revision"] == "main":
+        # The catalog names no commit: use the one the newest measurements are for.
+        wanted = spec.get("source_identifier") or spec.get("model_id")
+        records = [r for r in ((i.get("profile") or {}).get("petals_capacity") for i in peers.values())
+                   if isinstance(r, dict) and r.get("model_id") == wanted
+                   and type(r.get("measured_at")) in (int, float)]
+        spec["revision"] = max(records, key=lambda r: r["measured_at"])["revision"] if records else None
+    ordered, basis = baseline_candidates(spec, peers)
+    capacities, needs = [c["capacity"] for c in ordered], model_requirements(spec)
+    blocks = needs["ram_per_layer_mib"], needs["vram_per_layer_mib"]
+    result = provider_sizing.size_selection(spec["layers"], capacities)
+    chosen = provider_sizing.keep_enough_capacity(ordered, spec["layers"], result["max_providers"] or 0)
+    found, expected, rows = {c["node_id"]: c for c in ordered}, {c["node_id"] for c in chosen}, []
+    for node, info in peers.items():
+        profile, one = info.get("profile") or {}, found.get(node)
+        try:
+            gpu = float(profile.get("gpu_free_mib") or 0)
+            ram = min(float(profile.get("free_ram_gb") or 0), float(profile.get("memory_limit_gb") or 0))
+        except (TypeError, ValueError):
+            gpu, ram = 0.0, 0.0
+        device = one["device"] if one else "cuda" if profile.get("petals_cuda_ready") and gpu >= 2048 else "cpu"
+        free = gpu / 1024 if device == "cuda" else ram
+        rows.append({
+            "node_id": node, "device": device, "free_gb": round(free, 1) if math.isfinite(free) else None,
+            "capacity_layers": one["capacity"] if one else 0, "expected": node in expected,
+            "measured": bool(one and native_capacity(spec, info)),
+            "busy": bool(info.get("busy") or info.get("state") == "busy"), "paused": info.get("state") == "paused",
+        })
+    rows.sort(key=lambda r: (not r["expected"], -r["capacity_layers"], r["node_id"]))
+    return {
+        **result, "layers": spec["layers"], "online_providers": len(peers), "capable_providers": len(ordered),
+        "layer_capacity": sum(capacities), "basis": basis, "providers": rows,
+        "shortage": None if result["can_host"] else provider_sizing.shortage(spec["layers"], capacities, *blocks),
+        "smooth_shortage": provider_sizing.shortage(spec["layers"], capacities, *blocks, comfortable=True)
+        if result["can_host"] and not result["smooth"] else None,
+    }
+
+
+def auto_peer_limits(spec, peers):
+    """The recipe with min/max providers sized to these peers, if it asked for that.
+
+    Peers that cannot hold the model leave the limits wide open, so that the
+    planner reports its own reason.
+    """
+    if not spec.get("auto_peers"):
+        return spec
+    sized = live_selection(spec, peers)
+    return {**spec, "min_peers": sized["min_providers"] or 1,
+            "max_peers": sized["max_providers"] or provider_sizing.MAX_PROVIDERS}
+
+
 def baseline_placement(spec, peers):
     """
     Allocate model layers according to Petals capacity-aware load balancing.
     Peers with higher capacity (e.g. GPUs, more VRAM/RAM) receive proportionally
     more layers. Weaker devices receive smaller segments, avoiding equal-split bottlenecks.
     """
-    candidates = []
-    for node, info in peers.items():
-        cap, device = provider_capacity(spec, info)
-        if cap > 0:
-            weight = provider_weight(spec, info, cap, device)
-            candidates.append({
-                "node_id": node,
-                "capacity": cap,
-                "device": device,
-                "weight": weight,
-                "count": 0
-            })
-
-    measured = {c["node_id"]: native_capacity(spec, peers[c["node_id"]]) for c in candidates}
-    if candidates and all(measured.values()):
-        for c in candidates:
-            c["weight"] = measured[c["node_id"]]["inference_rps"]
-    # All weights now have the same units: native per-block rate or memory capacity.
-    # Sort candidates by capacity weight (most capable peers first)
-    candidates.sort(key=lambda x: (-x["weight"], -x["capacity"], x["node_id"]))
-    candidates = candidates[:spec.get("max_peers", 8)]
+    candidates, basis = baseline_candidates(spec, peers)
+    candidates = provider_sizing.keep_enough_capacity(candidates, spec["layers"], spec.get("max_peers", 8))
     min_p = spec.get("min_peers", 2)
     if len(candidates) < min_p:
         raise ValueError(f"Need at least {min_p} connected layer provider(s), but found {len(candidates)}")
@@ -551,7 +521,7 @@ def baseline_placement(spec, peers):
             "device": c["device"],
             "capacity_layers": c["capacity"],
             "allocation_weight": round(c["weight"], 4),
-            "allocation_basis": "native_inference_rps" if candidates and all(measured.values()) else "estimated_memory_capacity"
+            "allocation_basis": basis
         })
         start += c["count"]
 
@@ -594,7 +564,7 @@ def shard_aware_placement(spec, peers):
         candidates.append({"node_id": node, "capacity": capacity, "device": device,
                            "weight": max(weight, 1e-9)})
     candidates.sort(key=lambda item: (-item["weight"], -item["capacity"], item["node_id"]))
-    candidates = candidates[:int(spec.get("max_peers", 8))]
+    candidates = provider_sizing.keep_enough_capacity(candidates, layers, int(spec.get("max_peers", 8)))
     min_peers = int(spec.get("min_peers", 1))
     max_stages = min(len(candidates), len(boundaries) - 1, int(spec.get("max_peers", 8)))
 
@@ -1158,17 +1128,10 @@ def install(app, manager, get_user_models=None, get_node_owner=None, event_cb=No
     @router.get("/catalog")
     async def catalog(request: Request):
         principal = _principal(request)
-        active_peers = {n: i for n, i in manager.seeder_info.items() if n in manager.active_seeders}
-        base = [
-            {"model_id": k, **v, "is_private": False, "requirements": estimate_model_requirements(v, active_peers)}
-            for k, v in CATALOG.items()
-        ]
-        private_map = _user_catalog(principal)
-        private = [
-            {"model_id": k, **v, "requirements": estimate_model_requirements(v, active_peers)}
-            for k, v in private_map.items()
-        ]
-        return [*private, *base]
+        def entry(model):
+            return {**model, "requirements": model_requirements(model), "selection": _selection_now(model)}
+        private = [entry({"model_id": k, **v}) for k, v in _user_catalog(principal).items()]
+        return [*private, *(entry({"model_id": k, **v, "is_private": False}) for k, v in CATALOG.items())]
 
     stale_stop_sent = {}
     reconcile_task = None
@@ -1338,6 +1301,54 @@ def install(app, manager, get_user_models=None, get_node_owner=None, event_cb=No
                     nodes.update(stages.keys())
         return nodes
 
+    def _warm_pool(spec):
+        """The loaded pool a request for this model would share, if there is one."""
+        if scheduler.execution_mode != "persistent":
+            return None
+        for snap in _pool_snapshots():
+            if snap.get("model_id") != spec.get("model_id") or spec.get("revision") not in (None, "main", snap.get("revision")):
+                continue
+            pool = pool_manager.get(snap["pool_id"])
+            if pool is not None and pool.covers([st for st in pool.live_stages() if st.node_id in manager.active_seeders]):
+                return pool
+        return None
+
+    def _planning_peers(spec, *, ignore_busy=False):
+        """Connected providers as the next dispatch of this model would see them."""
+        warm, reserved = _persistent_pool_nodes(), scheduler.active_nodes()
+        peers = {}
+        for n, i in manager.seeder_info.items():
+            if n not in manager.active_seeders:
+                continue
+            if i.get("state") not in {"paused", "offline"}:
+                if n in warm or ignore_busy:
+                    i = {**i, "busy": False, "state": "idle"}
+                elif n in reserved:
+                    i = {**i, "busy": True}
+            if native_capacity(spec, i) and provider_capacity(spec, i)[0] == 0:
+                # Measured while its memory was full. It is measured again before
+                # the run, so go by the memory that it reports now.
+                i = {**i, "profile": {k: v for k, v in i["profile"].items() if k != "petals_capacity"}}
+            peers[n] = i
+        return peers
+
+    def _selection_now(spec):
+        """The live half of the portal's capacity check."""
+        pool = _warm_pool(spec)
+        found = live_selection(spec, _planning_peers(spec))
+        if pool is not None:
+            # Already loaded: a run takes a route through these and loads nothing.
+            nodes = {st.node_id for st in pool.live_stages()}
+            for row in found["providers"]:
+                row["expected"] = row["node_id"] in nodes
+            return {**found, "can_host": True, "smooth": True, "status": "loaded", "shortage": None,
+                    "smooth_shortage": None, "min_providers": 1,
+                    "max_providers": min(provider_sizing.MAX_PROVIDERS, len(nodes))}
+        status = "smooth" if found["smooth"] else "tight" if found["can_host"] else "short"
+        if status == "short" and live_selection(spec, _planning_peers(spec, ignore_busy=True))["can_host"]:
+            status = "busy"  # It fits once running work finishes, so a run would queue.
+        return {**found, "status": status}
+
     @router.get("/dht")
     async def dht_discovery(request: Request, prefix: Optional[str] = None, layers: Optional[int] = None):
         """Return live Petals DHT layer advertisers, health, stale records, and rebalance history."""
@@ -1441,7 +1452,8 @@ def install(app, manager, get_user_models=None, get_node_owner=None, event_cb=No
             return
         job.update(status="profiling_capacity")
         save(job)
-        min_required = int(job["spec"].get("min_peers", 1))
+        # Automatic limits are worked out again from these measurements.
+        min_required = 1 if job["spec"].get("auto_peers") else int(job["spec"].get("min_peers", 1))
         failed_cap_nodes = {}
         try:
             active_targets = []
@@ -1632,6 +1644,7 @@ def install(app, manager, get_user_models=None, get_node_owner=None, event_cb=No
                 await profile_capacity(job, peers)
                 peers = {n: i for n, i in manager.seeder_info.items() if n in manager.active_seeders}
                 decision = {}
+                job["spec"] = auto_peer_limits(job["spec"], peers)
                 plan = placement(job["spec"], peers, calibration=store.calibrations(), diagnostics=decision, past_jobs=store.all())
                 pool_key = (job["spec"]["model_id"], job["spec"]["revision"])
                 admitted, _, _ = scheduler.try_reserve(
@@ -2658,6 +2671,8 @@ def install(app, manager, get_user_models=None, get_node_owner=None, event_cb=No
                 )
 
         if reused_existing_pool is None:
+            # Sized again now that every provider has been measured for this model.
+            resolved_spec = auto_peer_limits(resolved_spec, peers)
             try:
                 planning_started = time.perf_counter()
                 plan = placement(
@@ -2682,9 +2697,10 @@ def install(app, manager, get_user_models=None, get_node_owner=None, event_cb=No
                 )
                 if has_busy:
                     try:
+                        everyone = _cluster_peers_ignoring_busy()
                         placement(
-                            resolved_spec,
-                            _cluster_peers_ignoring_busy(),
+                            auto_peer_limits(resolved_spec, everyone),
+                            everyone,
                             calibration=store.calibrations(),
                             diagnostics={},
                             target_requests=target_r,
@@ -2844,8 +2860,19 @@ def install(app, manager, get_user_models=None, get_node_owner=None, event_cb=No
     async def _run_full_preflight(spec, extra_catalog, combined_catalog):
         """Run complete pre-submit preflight: access, config/adapter/dtype, weights/shards, and cluster hardware."""
         resolved = await asyncio.to_thread(resolve_revision, spec, extra_catalog)
+        full_spec = {**combined_catalog[spec["model_id"]], **resolved}
+        if spec.get("auto_peers"):
+            pool = _warm_pool(full_spec)
+            if pool is not None:
+                from sun_runtime import covering_chain
+                return resolved, covering_chain(pool)
+            found = _selection_now(full_spec)
+            if found["status"] == "short":
+                raise ValueError(provider_sizing.shortage_text(found["shortage"], found["layers"]))
+            peers = _planning_peers(full_spec, ignore_busy=found["status"] == "busy")
+            return resolved, baseline_placement(auto_peer_limits(full_spec, peers), peers)
         preflight_peers = _preflight_peers(combined_catalog, resolved)
-        plan = baseline_placement({**combined_catalog[spec["model_id"]], **resolved}, preflight_peers)
+        plan = baseline_placement(full_spec, preflight_peers)
         return resolved, plan
 
     @router.post("/preflight")
@@ -2921,7 +2948,7 @@ def install(app, manager, get_user_models=None, get_node_owner=None, event_cb=No
         old_spec = dict(old.get("spec") or {})
         clean_spec = {
             k: old_spec[k]
-            for k in ("model_id", "revision", "prompt", "max_new_tokens", "min_peers", "max_peers", "benchmark")
+            for k in ("model_id", "revision", "prompt", "max_new_tokens", "min_peers", "max_peers", "auto_peers", "benchmark")
             if k in old_spec
         }
         # Allow retrying pinned SHAs or main cleanly
@@ -2936,7 +2963,9 @@ def install(app, manager, get_user_models=None, get_node_owner=None, event_cb=No
         try:
             spec = parse_manifest(clean_spec, "json", extra_catalog=extra_catalog)
             preflight = _preflight_peers(combined_catalog, spec)
-            baseline_placement({**spec, **combined_catalog[spec["model_id"]]}, preflight)
+            full_spec = {**spec, **combined_catalog[spec["model_id"]]}
+            if not (spec.get("auto_peers") and _warm_pool(full_spec)):
+                baseline_placement(auto_peer_limits(full_spec, preflight), preflight)
         except ValueError as exc:
             raise HTTPException(422, str(exc)) from exc
         new_job = {
@@ -3161,7 +3190,7 @@ def install(app, manager, get_user_models=None, get_node_owner=None, event_cb=No
                 return False
             peers = {n: i for n, i in manager.seeder_info.items() if n in manager.active_seeders}
             found = pool_rebalancer.better_placement(
-                pool.spec, pool, peers, provider_capacity, native_capacity, store.calibrations())
+                auto_peer_limits(pool.spec, pool_rebalancer.unloaded_peers(pool, peers)), pool, peers, provider_capacity, native_capacity, store.calibrations())
             if found is None:
                 return False
             hosting, decision, measured = found

@@ -53,3 +53,9 @@ Reproduce selected tests with `python -m unittest discover -s 12-testing-validat
 6. Review optional MILP dependency pinning and solver resource limits before adopting it beyond the bounded offline oracle.
 
 Phase 8 is implemented and locally tested, not yet measured on physical providers. No claim of global optimality or production readiness is made.
+
+## Automatic provider count
+
+With `auto_peers: true` in the recipe (the Studio's default) the coordinator sets `min_peers` and `max_peers` itself, with the arithmetic in `provider_sizing.py` that Step 2 of the Studio also shows. The minimum is the fewest providers that hold every layer. The maximum is enough that every layer would still fit without the largest of them, up to 8. It is worked out again after the providers are measured, just before planning.
+
+The limit counts the providers of one answer. In `persistent` mode Sun's extra copies are still loaded on other providers, and a request may take any route through a pool that is already loaded. If Sun's placement over all providers needs more hops than the limit, Sun plans over the largest providers only.

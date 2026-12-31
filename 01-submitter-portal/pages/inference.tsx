@@ -7,7 +7,8 @@ import { CapacitySummary, useData } from '../components/Data'
 import { Empty, ErrorNotice, ResourceError, Section, Skeleton } from '../components/UI'
 import { modelName, readyNode, request } from '../lib/portal'
 import { initialRecipe, Recipe, validateRecipe } from '../lib/recipe'
-import { computeModelRequirements } from '../lib/requirements'
+import { LiveSelectionCard, ModelNeedsCard } from '../components/CapacityCheck'
+import { liveSelection, modelNeeds } from '../lib/requirements'
 
 export default function Studio() {
   const router = useRouter()
@@ -19,39 +20,27 @@ export default function Studio() {
   const [source, setSource] = useState('')
   const titleRef = useRef<HTMLHeadingElement>(null)
   const restored = useRef('')
-  const manualPeersRef = useRef(false)
-  const lastAutoModelRef = useRef('')
+  const [manualPeers, setManualPeers] = useState(false)
 
   const canInfer = user?.role !== 'worker'
   const eligible = nodes.filter(n => readyNode(n, providers))
   const gateway = resources.capacity?.data?.status === 'ready'
   const unavailable = !!resources.nodes?.error || !!resources.capacity?.error || !resources.nodes?.updated || !resources.capacity?.updated
   const selected = catalog.find(m => m.model_id === recipe.model_id)
-  const requirements = computeModelRequirements(selected, eligible)
+  const needs = modelNeeds(selected)
+  const live = liveSelection(selected)
+  const auto = !manualPeers && !!live
+  const enoughProviders = auto ? live?.status !== 'short' : eligible.length >= recipe.min_peers
 
-  const clusterRamGb = Math.round(
-    eligible.reduce((sum, n) => sum + Number(n?.profile?.free_ram_gb ?? n?.profile?.RAM ?? 0), 0) * 10
-  ) / 10
-  const clusterVramGb = Math.round(
-    (eligible.reduce((sum, n) => sum + Number(n?.profile?.gpu_free_mib ?? n?.profile?.VRAM ?? 0), 0) / 1024) * 10
-  ) / 10
-  const clusterCpuCores = eligible.reduce((sum, n) => sum + Number(n?.profile?.cpu_cores ?? n?.profile?.logical_cores ?? 0), 0)
-
+  // Automatic: keep showing and sending what the coordinator would pick now.
   useEffect(() => {
-    if (!selected || !requirements) return
-    if (lastAutoModelRef.current !== selected.model_id) {
-      lastAutoModelRef.current = selected.model_id
-      manualPeersRef.current = false
-    }
-    if (manualPeersRef.current) return
-    if (recipe.min_peers !== requirements.min_providers || recipe.max_peers !== requirements.max_providers) {
-      setRecipe(r => ({
-        ...r,
-        min_peers: requirements.min_providers,
-        max_peers: requirements.max_providers,
-      }))
-    }
-  }, [selected?.model_id, requirements?.min_providers, requirements?.max_providers])
+    setRecipe(r => {
+      const min = auto && live?.min_providers ? live.min_providers : r.min_peers
+      const max = auto && live?.max_providers ? live.max_providers : r.max_peers
+      return r.min_peers === min && r.max_peers === max && !!r.auto_peers === auto
+        ? r : { ...r, min_peers: min, max_peers: max, auto_peers: auto }
+    })
+  }, [auto, live?.min_providers, live?.max_providers, recipe.min_peers, recipe.max_peers])
 
   useEffect(() => {
     const queryModel = typeof router.query.model === 'string' ? router.query.model : ''
@@ -70,8 +59,8 @@ export default function Studio() {
     const old = jobs.find(j => j.id === id)
     if (old && restored.current !== id) {
       restored.current = id
-      manualPeersRef.current = true
       const s = old.spec || {}
+      setManualPeers(!s.auto_peers)
       setRecipe({
         ...initialRecipe,
         ...(s.model_id != null ? { model_id: s.model_id } : {}),
@@ -86,21 +75,8 @@ export default function Studio() {
   }, [jobs, router.query.from])
 
   function update(k: keyof Recipe, v: any) {
-    if (k === 'model_id') {
-      manualPeersRef.current = false
-      const nextModel = catalog.find(m => m.model_id === v)
-      const nextReq = computeModelRequirements(nextModel, eligible)
-      setRecipe(r => ({
-        ...r,
-        model_id: v,
-        ...(nextReq ? { min_peers: nextReq.min_providers, max_peers: nextReq.max_providers } : {}),
-      }))
-      setError('')
-      return
-    }
-    if (k === 'min_peers' || k === 'max_peers') {
-      manualPeersRef.current = true
-    }
+    if (k === 'model_id') setManualPeers(false)
+    if (k === 'min_peers' || k === 'max_peers') setManualPeers(true)
     setRecipe(r => ({ ...r, [k]: v }))
     setError('')
   }
@@ -111,8 +87,10 @@ export default function Studio() {
       setError('Select a supported model first.')
       return
     }
-    if (step === 1 && (unavailable || !gateway || eligible.length < recipe.min_peers)) {
-      setError('The current gateway and provider requirements are not met. Refresh or connect eligible providers.')
+    if (step === 1 && (unavailable || !gateway || !enoughProviders)) {
+      setError(!unavailable && gateway
+        ? 'The online providers cannot run this model yet. See what is missing below, or go back and pick a smaller model.'
+        : 'The model gateway or the provider list is not available. Refresh and try again.')
       return
     }
     if (step === 2) {
@@ -129,7 +107,7 @@ export default function Studio() {
 
   async function submit() {
     setError('')
-    if (unavailable || !gateway || eligible.length < recipe.min_peers) {
+    if (unavailable || !gateway || !enoughProviders) {
       setError('Provider availability changed. Check compatibility before submitting.')
       return
     }
@@ -188,7 +166,7 @@ export default function Studio() {
             <p style={{ fontSize: 12, marginBottom: 24 }}>
               {[
                 'Only models supported by this coordinator are listed. Choose an instruction-tuned model for Q&A accuracy.',
-                'These checks use the current coordinator snapshot. Exact model capacity and routes are measured after acceptance.',
+                'First what the model needs, then what your network can give it right now.',
                 'Write your prompt directly in plain text—no JSON or XML formatting required.',
                 'The coordinator will lock your submitted prompt, assign layer ranges, and stream output.',
               ][step]}
@@ -236,89 +214,23 @@ export default function Studio() {
                   <StatusBadge status={resources.capacity?.data?.status} />
                 </div>
                 <div className="list-row">
-                  <span>Eligible connected providers</span>
-                  <strong>
-                    {unavailable
-                      ? 'Unknown'
-                      : requirements?.capable_providers != null && requirements.capable_providers < eligible.length
-                        ? `${requirements.capable_providers} capable (of ${eligible.length} online)`
-                        : (requirements?.capable_providers ?? eligible.length)}{' '}
-                    / {recipe.min_peers} minimum
-                  </strong>
-                </div>
-                <div className="list-row">
                   <span>Model</span>
                   <strong>{selected?.label || recipe.model_id}</strong>
                 </div>
 
-                {requirements && (
-                  <div className="req-card" aria-label="Model compute requirements">
-                    <div className="req-card-head">
-                      <div>
-                        <h3>Model Compute Requirements</h3>
-                        <p>
-                          Automatically calculated for <strong>{modelName(selected?.model_id || recipe.model_id)}</strong> ({requirements.layers} layers · ~{requirements.estimated_model_memory_gb} GB weights)
-                        </p>
-                      </div>
-                      <span className={`badge ${requirements.cluster_can_host === false && eligible.length > 0 ? 'warning' : 'positive'}`}>
-                        {requirements.cluster_can_host === false && eligible.length > 0 ? 'Capacity warning' : 'Auto-configured'}
-                      </span>
-                    </div>
-                    <div className="req-grid">
-                      <div className="req-item">
-                        <span className="req-label">Minimum Providers</span>
-                        <strong className="req-value">{requirements.min_providers} {requirements.min_providers === 1 ? 'provider' : 'providers'}</strong>
-                        <small>
-                          {(() => {
-                            const cap = requirements.capable_providers ?? eligible.length
-                            if (requirements.cluster_can_host) {
-                              return `${cap} capable online · fits all ${requirements.layers} layers`
-                            }
-                            if (cap > 0 && requirements.cluster_layer_capacity != null) {
-                              return `Only ${cap} capable online (${requirements.cluster_layer_capacity}/${requirements.layers} layers)`
-                            }
-                            return cap >= requirements.min_providers
-                              ? `${cap} capable online now`
-                              : `Need ${requirements.min_providers - cap} more capable`
-                          })()}
-                        </small>
-                      </div>
-                      <div className="req-item">
-                        <span className="req-label">Maximum Providers</span>
-                        <strong className="req-value">{requirements.max_providers} {requirements.max_providers === 1 ? 'provider' : 'providers'}</strong>
-                        <small>
-                          {(requirements.capable_providers ?? 0) > 0
-                            ? `Sized to model & ${requirements.capable_providers} capable peer${requirements.capable_providers === 1 ? '' : 's'}`
-                            : `Auto-set limit (up to ${requirements.layers} layers)`}
-                        </small>
-                      </div>
-                      <div className="req-item">
-                        <span className="req-label">RAM</span>
-                        <strong className="req-value">{requirements.total_ram_gb} GB total</strong>
-                        <small>~{requirements.ram_per_provider_gb} GB / node · Cluster free: {unavailable ? '—' : `${clusterRamGb} GB`}</small>
-                      </div>
-                      <div className="req-item">
-                        <span className="req-label">VRAM</span>
-                        <strong className="req-value">{requirements.total_vram_gb} GB total</strong>
-                        <small>~{requirements.vram_per_gpu_gb} GB / GPU (if CUDA) · Cluster: {unavailable ? '—' : `${clusterVramGb} GB`}</small>
-                      </div>
-                      <div className="req-item req-item-wide">
-                        <span className="req-label">GPU</span>
-                        <strong className="req-value">{requirements.gpu_spec}</strong>
-                        <small>Supports distributed CPU-only, GPU-only, or hybrid CPU+GPU execution</small>
-                      </div>
-                      <div className="req-item req-item-wide">
-                        <span className="req-label">CPU</span>
-                        <strong className="req-value">{requirements.cpu_spec}</strong>
-                        <small>Cluster online: {unavailable ? '—' : `${clusterCpuCores} vCPU across ${eligible.length} eligible nodes`}</small>
-                      </div>
-                    </div>
+                {needs && <ModelNeedsCard name={modelName(selected?.source_identifier || recipe.model_id)} needs={needs} />}
+                {live && !unavailable && <LiveSelectionCard live={live} />}
+                {(!needs || !live) && (
+                  <div className="selection-note" style={{ marginTop: 20 }}>
+                    This coordinator does not report model needs and provider selection yet. Update it to see them here.
                   </div>
                 )}
-
-                <div className="selection-note" style={{ marginTop: 20 }}>
-                  Preflight checks node readiness; the backend measures model-specific memory and throughput before selecting contiguous layer ranges.
-                </div>
+                {live && !auto && (
+                  <div className="selection-note" style={{ marginTop: 20 }}>
+                    You set the provider limits yourself ({recipe.min_peers}–{recipe.max_peers}), so the run follows those.{' '}
+                    <button className="table-link text-link" onClick={() => setManualPeers(false)}>Set automatically</button>
+                  </div>
+                )}
                 {providers
                   .filter(p => !p.layer_ready)
                   .map(p => (
@@ -386,7 +298,7 @@ export default function Studio() {
                       disabled={busy}
                       onChange={e => update('min_peers', Number(e.target.value))}
                     />
-                    {requirements && <small>Auto-set to {requirements.min_providers} for this model</small>}
+                    {live && <small>{auto ? 'Set automatically from your network' : 'Set by you'}</small>}
                   </label>
                   <label className="field">
                     Maximum providers
@@ -398,7 +310,7 @@ export default function Studio() {
                       disabled={busy}
                       onChange={e => update('max_peers', Number(e.target.value))}
                     />
-                    {requirements && <small>Auto-set to {requirements.max_providers} for this model</small>}
+                    {live && (auto ? <small>Set automatically from your network</small> : <button type="button" className="table-link text-link" onClick={() => setManualPeers(false)}>Set automatically</button>)}
                   </label>
                 </div>
               </>
@@ -411,7 +323,7 @@ export default function Studio() {
                     ['Model', recipe.model_id],
                     ['Revision', recipe.revision],
                     ['New tokens', recipe.max_new_tokens],
-                    ['Providers', `${recipe.min_peers}–${recipe.max_peers}`],
+                    ['Providers', `${recipe.min_peers === recipe.max_peers ? recipe.max_peers : `${recipe.min_peers}–${recipe.max_peers}`}${auto ? ' (automatic)' : ''}`],
                     ['Eligible now', unavailable ? 'Unknown' : eligible.length],
                   ].map(([k, v]) => (
                     <div key={String(k)}>
@@ -444,7 +356,7 @@ export default function Studio() {
                   Continue →
                 </button>
               ) : (
-                <button className="button" disabled={!canInfer || busy || unavailable || !gateway || eligible.length < recipe.min_peers || !recipe.prompt.trim()} onClick={submit}>
+                <button className="button" disabled={!canInfer || busy || unavailable || !gateway || !enoughProviders || !recipe.prompt.trim()} onClick={submit}>
                   {busy ? 'Submitting run…' : 'Start model run →'}
                 </button>
               )}

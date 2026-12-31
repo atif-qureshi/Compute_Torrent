@@ -162,16 +162,17 @@ def sun_plan(
         spec, peers, capacity_fn, native_fn, calibration, now=now
     )
     requested_r=target_r
-    while True:
-        try:
-            placement=cg_block_placement(servers,spec['layers'],target_r,['coordinator'])
-            break
-        except Infeasible:
-            # Too little memory to promise that many parallel requests. Serve
-            # fewer at once with Sun's plan rather than drop to the baseline.
-            if target_r==1:
-                raise
-            target_r-=1
+    def place(hosts,wanted):
+        while True:
+            try:
+                return cg_block_placement(hosts,spec['layers'],wanted,['coordinator']),wanted
+            except Infeasible:
+                # Too little memory to promise that many parallel requests. Serve
+                # fewer at once with Sun's plan rather than drop to the baseline.
+                if wanted==1:
+                    raise
+                wanted-=1
+    placement,target_r=place(servers,target_r)
     use_prefill=all(s.prefill_seconds is not None and s.prefill_latency is not None and 'coordinator' in s.prefill_latency for s in servers)
     output_tokens=spec.get('max_new_tokens',32)
     parameters=dict(output_tokens=output_tokens,waiting=True,
@@ -185,7 +186,16 @@ def sun_plan(
     except Infeasible:
         # Existing user contract can require multiple PCs even if one can hold
         # the full model. This explicit extension allows a host prefix to be used.
-        route=shortest_route(servers,placement,spec['layers'],'coordinator',allow_partial=True,**parameters)
+        try:
+            route=shortest_route(servers,placement,spec['layers'],'coordinator',allow_partial=True,**parameters)
+        except Infeasible:
+            if not spec.get('auto_peers') or active_sessions:
+                raise
+            # Spread over everyone, the layers need more hops than the automatic
+            # limit allows. Its largest providers always hold the model together.
+            largest=sorted(servers,key=lambda s:(-s.capacity(spec['layers'],1),s.node_id))[:spec['max_peers']]
+            placement,target_r=place(largest,target_r)
+            route=shortest_route(largest,placement,spec['layers'],'coordinator',**{**parameters,'min_nodes':1})
         constrained=True
     algo_name = 'sun_cg_bp_ws_rr_persistent' if persistent else 'sun_cg_bp_ws_rr_single_request'
     by_id={server.node_id:server for server in servers}
@@ -309,8 +319,11 @@ def pool_route(spec, pool, measured, sessions=None, now=None):
     ready = {s.node_id for s in pool.live_stages(serving_only=True)}
     tokens = spec.get('max_new_tokens', 32)
     use_prefill = all(s.prefill_seconds is not None and 'coordinator' in (s.prefill_latency or {}) for s in servers)
+    # Automatic limits decide what to load. This pool is loaded already, so its
+    # requests may take any route through it.
+    limits = (1, 8) if spec.get('auto_peers') else (spec.get('min_peers', 2), spec.get('max_peers', 8))
     options = dict(output_tokens=tokens, sessions=sessions or None, now=now, waiting=True,
-                   min_nodes=spec.get('min_peers', 2), max_nodes=spec.get('max_peers', 8), include_prefill=use_prefill)
+                   min_nodes=limits[0], max_nodes=limits[1], include_prefill=use_prefill)
     choices = [[h for h in hosting if h.node_id in ready]] if pool.covers(pool.live_stages(serving_only=True)) else []
     for usable in choices + [hosting]:
         for partial in (False, True):

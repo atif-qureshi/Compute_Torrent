@@ -168,6 +168,7 @@ export default function RunDetail({ job }: { job: any }) {
         max_new_tokens: s.max_new_tokens ?? 32,
         min_peers: s.min_peers ?? 2,
         max_peers: s.max_peers ?? 4,
+        ...(s.auto_peers ? { auto_peers: true } : {}),
         benchmark: false,
       }
       const res = await request('/api/ct/distributed/jobs', {
@@ -813,7 +814,7 @@ export default function RunDetail({ job }: { job: any }) {
               {[
                 ['Model', current.spec?.model_id],
                 ['Max new tokens', current.spec?.max_new_tokens],
-                ['Providers range', `${current.spec?.min_peers ?? '—'}–${current.spec?.max_peers ?? '—'}`],
+                ['Providers range', `${current.spec?.min_peers ?? '—'}–${current.spec?.max_peers ?? '—'}${current.spec?.auto_peers ? ' (automatic)' : ''}`],
                 ['Revision', current.spec?.revision],
                 ['Baseline comparison', current.spec?.benchmark ? 'Enabled' : 'Disabled'],
               ].map(([k, v]) => (
