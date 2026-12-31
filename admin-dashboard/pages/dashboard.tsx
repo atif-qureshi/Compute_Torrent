@@ -76,9 +76,9 @@ export default function DashboardOverview() {
             <span>Aggregate Bandwidth</span>
             <span>Live Reported</span>
           </div>
-          <div className="metric-value" style={{ fontSize: 22 }}>
+          <div className="metric-value compact">
             {bw.aggregate_download_bps != null || bw.aggregate_upload_bps != null
-              ? `↓ ${formatBps(bw.aggregate_download_bps)} / ↑ ${formatBps(bw.aggregate_upload_bps)}`
+              ? <><span>↓ {formatBps(bw.aggregate_download_bps)}</span> <span>↑ {formatBps(bw.aggregate_upload_bps)}</span></>
               : 'N/A'}
           </div>
           <small>
@@ -93,7 +93,7 @@ export default function DashboardOverview() {
             <span>Coordinator Uptime</span>
             <StatusBadge status={sys.status || 'unavailable'} />
           </div>
-          <div className="metric-value" style={{ fontSize: 24 }}>
+          <div className="metric-value compact">
             {formatUptime(sys.uptime_seconds)}
           </div>
           <small>
@@ -108,16 +108,16 @@ export default function DashboardOverview() {
           note="Real-time online devices and active tasks sampled by coordinator."
           action={
             <Link href="/analytics" className="text-link">
-              Full Analytics →
+              Full Analytics
             </Link>
           }
         >
           <TrendChart
             data={history}
             series={[
-              { key: 'online_devices', label: 'Online Devices', color: '#5750d5' },
-              { key: 'working_devices', label: 'Working Devices', color: '#13775e' },
-              { key: 'active_tasks', label: 'Active Tasks', color: '#c79212' },
+              { key: 'online_devices', label: 'Online Devices', color: 'var(--chart-1)' },
+              { key: 'working_devices', label: 'Working Devices', color: 'var(--chart-2)' },
+              { key: 'active_tasks', label: 'Active Tasks', color: 'var(--chart-3)' },
             ]}
           />
         </Section>
@@ -127,7 +127,7 @@ export default function DashboardOverview() {
           note="Live control plane and subsystem health."
           action={
             <Link href="/system" className="text-link">
-              Health &amp; Controls →
+              Health &amp; Controls
             </Link>
           }
         >
@@ -170,7 +170,7 @@ export default function DashboardOverview() {
           note="Latest GGUF chunk tasks and distributed layer runs."
           action={
             <Link href="/tasks" className="text-link">
-              View all tasks →
+              View all tasks
             </Link>
           }
         >
@@ -214,7 +214,7 @@ export default function DashboardOverview() {
           note="Latest events received over /ws/admin."
           action={
             <Link href="/logs" className="text-link">
-              Open Console →
+              Open Console
             </Link>
           }
         >
@@ -227,7 +227,7 @@ export default function DashboardOverview() {
               {recentLogs.map((evt) => (
                 <div className="list-row" key={evt.id}>
                   <div style={{ minWidth: 0 }}>
-                    <strong style={{ fontSize: 12, display: 'block' }}>{evt.message}</strong>
+                    <strong style={{ fontSize: 'var(--text-sm)', display: 'block' }}>{evt.message}</strong>
                     <small>
                       {formatTimeOnly(evt.timestamp)} · {evt.category}
                       {evt.node_id ? ` · ${evt.node_id}` : ''}

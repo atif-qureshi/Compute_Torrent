@@ -3,16 +3,26 @@ import customtkinter as ctk
 
 import rent_limits
 
-BG = ('#f6f7f9', '#131720')
-SURFACE = ('#ffffff', '#1b202c')
-INK = ('#202532', '#e9edf5')
-MUTED = ('#697386', '#a7b1c3')
-BORDER = ('#e5e8ee', '#343d4d')
-ACCENT = ('#5750d5', '#b0aaff')
-SOFT = ('#eeedff', '#343057')
-GREEN = ('#13775e', '#77d8b7')
-RED = ('#b13e42', '#ffafb3')
-WARNING = ("#967016", "#f0cc79")
+# The same palette as styles/theme.css in the websites: (light, dark).
+BG = ('#f3f5f8', '#0c1522')
+SURFACE = ('#ffffff', '#142031')
+INK = ('#14233a', '#e8eef6')
+MUTED = ('#56657b', '#9fb0c5')
+BORDER = ('#dde3eb', '#283a51')
+OUTLINE = ('#b9c4d2', '#3e5470')  # Buttons and fields need a stronger edge than cards.
+ACCENT = ('#1b5fc4', '#85b4f7')
+SOFT = ('#e8f0fb', '#1b3457')
+GREEN = ('#0b7257', '#6fd3b3')
+RED = ('#b3302f', '#ff9f9a')
+WARNING = ('#875a06', '#efc46a')
+PRIMARY = ('#1b5fc4', '#2c6fd6')
+PRIMARY_HOVER = ('#164ea3', '#3b7ee4')
+# The sidebar stays navy in both themes, like the websites.
+NAV_BG = ('#10213a', '#0a121e')
+NAV_INK = '#f2f6fb'
+NAV_MUTED = '#a9bad0'
+NAV_HOVER = '#1a2f4e'
+NAV_SELECTED = '#24497c'
 FONT = "Segoe UI"
 
 
@@ -20,30 +30,43 @@ class NoticeLabel(ctk.CTkLabel):
     """Translate legacy notification colors for a light surface, without changing updater logic."""
     def configure(self, require_redraw=False, **kwargs):
         colors = {"#94a3b8": MUTED, "#38bdf8": ACCENT, "#86efac": GREEN,
-                  "#fbbf24": WARNING, "#f87171": RED, "#a855f7": ACCENT, "#64748b": MUTED, "#00d4ff": ACCENT, "#7ce4bc": GREEN}
+                  "#fbbf24": WARNING, "#f87171": RED, "#a855f7": ACCENT, "#64748b": MUTED, "#00d4ff": ACCENT, "#7ce4bc": GREEN,
+                  "#2563eb": ACCENT, "#7c3aed": ACCENT, "#d97706": WARNING, "#dc2626": RED}
         if "text_color" in kwargs:
             kwargs["text_color"] = colors.get(kwargs["text_color"], kwargs["text_color"])
         return super().configure(require_redraw=require_redraw, **kwargs)
 
 
-def label(parent, text, size=12, bold=False, color=INK, **kw):
+class UpdateButton(ctk.CTkButton):
+    """Show the updater's own button colors in the shared palette, without changing updater logic."""
+    def configure(self, require_redraw=False, **kwargs):
+        colors = {"#5750d5": PRIMARY, "#4942be": PRIMARY_HOVER,
+                  "#ea580c": ("#a85a08", "#a85a08"), "#c2410c": ("#8a4906", "#8a4906")}
+        for key in ("fg_color", "hover_color"):
+            if key in kwargs:
+                kwargs[key] = colors.get(kwargs[key], kwargs[key])
+        return super().configure(require_redraw=require_redraw, **kwargs)
+
+
+def label(parent, text, size=13, bold=False, color=INK, **kw):
     return NoticeLabel(parent, text=text, font=(FONT, size, "bold" if bold else "normal"),
                         text_color=color, anchor="w", justify="left", **kw)
 
 
 def button(parent, text, command, secondary=False, **kw):
-    return ctk.CTkButton(parent, text=text, command=command, height=36, corner_radius=6,
-                        font=(FONT, 12, "bold"), fg_color=SURFACE if secondary else "#5750d5",
-                        hover_color=BG if secondary else "#4942be", text_color=INK if secondary else "white",
-                        border_width=1, border_color=BORDER if secondary else "#5750d5", **kw)
+    kw.setdefault("width", max(140, 8 * len(text) + 40))  # Room on both sides of the text.
+    return ctk.CTkButton(parent, text=text, command=command, height=40, corner_radius=6,
+                        font=(FONT, 13, "bold"), fg_color=SURFACE if secondary else PRIMARY,
+                        hover_color=BG if secondary else PRIMARY_HOVER, text_color=INK if secondary else "white",
+                        border_width=1, border_color=OUTLINE if secondary else PRIMARY, **kw)
 
 
 def panel(parent, title, note=None):
     box = ctk.CTkFrame(parent, fg_color=SURFACE, border_width=1, border_color=BORDER, corner_radius=8)
     box.pack(fill="x", pady=(0, 18))
-    label(box, title, 15, True).pack(anchor="w", padx=22, pady=(18, 2))
+    label(box, title, 16, True).pack(anchor="w", padx=22, pady=(18, 2))
     if note:
-        label(box, note, 11, color=MUTED, wraplength=620).pack(anchor="w", padx=22, pady=(0, 12))
+        label(box, note, 12, color=MUTED, wraplength=620).pack(anchor="w", padx=22, pady=(0, 12))
     body = ctk.CTkFrame(box, fg_color="transparent")
     body.pack(fill="x", padx=22, pady=(12, 20))
     return body
@@ -100,10 +123,10 @@ class PanelGrid(ctk.CTkFrame):
 
 
 def field(parent, title, value, secret=False, width=None):
-    label(parent, title, 12, True).pack(anchor="w", pady=(0, 6))
+    label(parent, title, 13, True).pack(anchor="w", pady=(0, 6))
     kw = {"width": width} if width else {}
-    entry = ctk.CTkEntry(parent, height=38, corner_radius=6, fg_color=SURFACE,
-                         border_color=BORDER, text_color=INK, font=(FONT, 12),
+    entry = ctk.CTkEntry(parent, height=40, corner_radius=6, border_width=1, fg_color=SURFACE,
+                         border_color=OUTLINE, text_color=INK, font=(FONT, 13),
                          show="•" if secret else "", **kw)
     entry.pack(fill="x", pady=(0, 16))
     entry.insert(0, str(value))
@@ -124,16 +147,13 @@ def shell(app, connected=False):
     root.pack(fill="both", expand=True)
     root.grid_columnconfigure(1, weight=1)
     root.grid_rowconfigure(0, weight=1)
-    sidebar = ctk.CTkFrame(root, fg_color=SURFACE, width=190, corner_radius=0,
-                           border_width=1, border_color=BORDER)
+    sidebar = ctk.CTkFrame(root, fg_color=NAV_BG, width=216, corner_radius=0)
     sidebar.grid(row=0, column=0, sticky="nsew")
     sidebar.grid_propagate(False)
-    label(sidebar, "CT", 20, True, ACCENT).pack(anchor="w", padx=22, pady=(26, 2))
-    label(sidebar, "PROVIDER WORKSPACE", 9, True, MUTED).pack(anchor="w", padx=22)
-    label(sidebar, "This computer", 13, True).pack(anchor="w", padx=22, pady=(26, 2))
-    label(sidebar, "Volunteer compute node", 10, color=MUTED).pack(anchor="w", padx=22, pady=(0, 24))
+    label(sidebar, "This computer", 17, True, NAV_INK).pack(anchor="w", padx=24, pady=(26, 0))
+    label(sidebar, "Volunteer compute node", 12, color=NAV_MUTED).pack(anchor="w", padx=24, pady=(0, 22))
     content = ctk.CTkFrame(root, fg_color=BG, corner_radius=0)
-    content.grid(row=0, column=1, sticky="nsew", padx=24, pady=20)
+    content.grid(row=0, column=1, sticky="nsew", padx=(28, 16), pady=(24, 16))
     content.grid_columnconfigure(0, weight=1)
     content.grid_rowconfigure(0, weight=1)
     pages, nav, hosts = {}, {}, {}
@@ -147,8 +167,8 @@ def shell(app, connected=False):
             else:
                 host.grid_forget()
         for key, control in nav.items():
-            control.configure(fg_color=SOFT if key == name else SURFACE,
-                              text_color=ACCENT if key == name else MUTED)
+            control.configure(fg_color=NAV_SELECTED if key == name else NAV_BG,
+                              text_color="#ffffff" if key == name else NAV_MUTED)
         app._provider_page = name
     for name in names:
         host = ctk.CTkFrame(content, fg_color=BG, corner_radius=0)
@@ -158,37 +178,35 @@ def shell(app, connected=False):
         page.pack(fill="both", expand=True)
         pages[name] = page
         nav[name] = ctk.CTkButton(sidebar, text=name, anchor="w", command=lambda n=name: select(n),
-                                  height=36, corner_radius=6, font=(FONT, 12), fg_color=SURFACE,
-                                  hover_color=BG, text_color=MUTED)
+                                  height=40, corner_radius=6, font=(FONT, 14), fg_color=NAV_BG,
+                                  hover_color=NAV_HOVER, text_color=NAV_MUTED)
         nav[name].pack(fill="x", padx=12, pady=3)
     def appearance(mode):
         ctk.set_appearance_mode(mode)
         app.settings["appearance"] = mode
         try:
             app.save_settings()
-            theme_note.configure(text="Theme saved on this computer", text_color=MUTED)
+            theme_note.configure(text="Theme saved on this computer", text_color=NAV_MUTED)
         except OSError:
-            theme_note.configure(text="Theme applied; could not save", text_color=RED)
+            theme_note.configure(text="Theme applied; could not save", text_color="#ffaca7")
     theme_box = ctk.CTkFrame(sidebar, fg_color="transparent")
     theme_box.pack(side="bottom", fill="x", padx=18, pady=12)
-    label(theme_box, "APPEARANCE", 9, True, MUTED).pack(anchor="w", pady=(0, 6))
+    label(theme_box, "Appearance", 12, True, NAV_MUTED).pack(anchor="w", pady=(0, 6))
     app.appearance_menu = ctk.CTkOptionMenu(theme_box, values=["Light", "Dark", "System"], command=appearance,
-        width=150, height=32, fg_color=BG, button_color=BORDER, button_hover_color=SOFT,
-        text_color=INK, dropdown_fg_color=SURFACE, dropdown_text_color=INK, dropdown_hover_color=SOFT,
-        font=(FONT, 11))
+        width=150, height=36, fg_color=NAV_HOVER, button_color=NAV_SELECTED, button_hover_color=NAV_SELECTED,
+        text_color=NAV_INK, dropdown_fg_color=SURFACE, dropdown_text_color=INK, dropdown_hover_color=SOFT,
+        font=(FONT, 12))
     app.appearance_menu.set(mode if mode in {"Light", "Dark", "System"} else "Light")
     app.appearance_menu.pack(fill="x")
-    theme_note = label(theme_box, "Saved on this computer", 9, color=MUTED, wraplength=150)
+    theme_note = label(theme_box, "Saved on this computer", 12, color=NAV_MUTED, wraplength=150)
     theme_note.pack(anchor="w", pady=(4, 0))
-    label(sidebar, "ComputeTorrent / MVP", 10, color=MUTED).pack(side="bottom", anchor="w", padx=22, pady=20)
     select(previous if previous in pages else names[0])
     return pages
 
 
 def heading(page, title, subtitle):
-    label(page, "COMPUTETORRENT / PROVIDER", 9, True, MUTED).pack(anchor="w", pady=(0, 8))
     label(page, title, 26, True).pack(anchor="w")
-    label(page, subtitle, 12, color=MUTED, wraplength=650).pack(anchor="w", pady=(8, 24))
+    label(page, subtitle, 13, color=MUTED, wraplength=650).pack(anchor="w", pady=(8, 24))
 
 
 def clean_processor_name(name):
@@ -216,12 +234,12 @@ def hardware(app, page, setup=False):
     for key, val in rows:
         row = ctk.CTkFrame(body, fg_color="transparent")
         row.pack(fill="x", pady=7)
-        label(row, key, 11, color=MUTED, width=170).pack(side="left", anchor="n")
-        label(row, str(val) if val is not None else "Not reported", 12, wraplength=380).pack(side="left", fill="x", expand=True)
+        label(row, key, 12, color=MUTED, width=170).pack(side="left", anchor="n")
+        label(row, str(val) if val is not None else "Not reported", 13, wraplength=380).pack(side="left", fill="x", expand=True)
     if setup:
         button(page, "Refresh hardware detection", app.refresh_hardware_profile, True).pack(anchor="w", pady=(0, 14))
     else:
-        label(page, "Disconnect before changing sharing limits or preparing a runtime.", 11, color=MUTED, wraplength=600).pack(anchor="w")
+        label(page, "Disconnect before changing sharing limits or preparing a runtime.", 12, color=MUTED, wraplength=600).pack(anchor="w")
 
 
 def help_page(page):
@@ -234,7 +252,7 @@ def help_page(page):
         ("Connection or runtime failure", "Read the connection message and exact provider diagnostics. Check the address, Docker, free memory, disk, and model route. Sharing Wi-Fi does not guarantee container reachability."),
         ("Your controls", "Pause stops accepting new tasks while the current task finishes. Disconnect ends this provider session. Updates remain available through the existing update control in the top bar.")]:
         body = panel(page, title)
-        label(body, text, 12, color=MUTED, wraplength=620).pack(anchor="w")
+        label(body, text, 13, color=MUTED, wraplength=620).pack(anchor="w")
 
 
 def dialog(app, title):
@@ -267,7 +285,7 @@ def confirm_sharing(app, limits, on_confirm, on_cancel):
     profile, gpu = app.profile, rent_limits.rentable_gpu(app.profile)
     window, body = dialog(app, "Confirm what you rent out")
     label(body, "Confirm what you rent out", 20, True).pack(anchor="w")
-    label(body, "Jobs from the network can use at most this much of your computer.", 12, color=MUTED,
+    label(body, "Jobs from the network can use at most this much of your computer.", 13, color=MUTED,
           wraplength=520).pack(anchor="w", pady=(4, 16))
     table = ctk.CTkFrame(body, fg_color=SURFACE, border_width=1, border_color=BORDER, corner_radius=8)
     table.pack(fill="x")
@@ -286,7 +304,7 @@ def confirm_sharing(app, limits, on_confirm, on_cancel):
     for y, row in enumerate(rows):
         for x, text in enumerate(row):
             rented = x == 2 and y
-            label(table, str(text), 14 if rented else 12, bool(rented or not y or not x),
+            label(table, str(text), 15 if rented else 13, bool(rented or not y or not x),
                   ACCENT if rented else INK if y and x else MUTED).grid(
                       row=y, column=x, sticky="w", padx=(18 if not x else 10, 14),
                       pady=(12 if not y else 7, 12 if y == len(rows) - 1 else 5))
@@ -296,7 +314,7 @@ def confirm_sharing(app, limits, on_confirm, on_cancel):
         notes.append(("The limit is on GPU memory. A job may still use the GPU's full speed.", MUTED))
     notes.append(("When a job starts, the app checks that it got exactly these limits and stops it if not.", MUTED))
     for index, (text, color) in enumerate(notes):
-        label(body, text, 11, color=color, wraplength=520).pack(anchor="w", pady=(14 if not index else 4, 0))
+        label(body, text, 12, color=color, wraplength=520).pack(anchor="w", pady=(14 if not index else 4, 0))
     actions = ctk.CTkFrame(body, fg_color="transparent")
     actions.pack(fill="x", pady=(20, 0))
     def close(then):
@@ -313,7 +331,7 @@ def confirm_sharing(app, limits, on_confirm, on_cancel):
 def rent_warning(app, text):
     window, body = dialog(app, "Job stopped")
     label(body, "Job stopped: the limits did not match", 18, True, RED).pack(anchor="w")
-    label(body, text, 12, wraplength=460).pack(anchor="w", pady=(10, 18))
+    label(body, text, 13, wraplength=460).pack(anchor="w", pady=(10, 18))
     button(body, "OK", window.destroy).pack(anchor="e")
     return window
 
@@ -321,15 +339,15 @@ def rent_warning(app, text):
 def rented_resources(app, grid):
     """Proof of the limits of the running job, and what it uses of them."""
     body = grid.add("Rented resources", "The most a job can use, and what the current job uses.")
-    app.rent_status = label(body, "", 13, True, wraplength=610)
+    app.rent_status = label(body, "", 14, True, wraplength=610)
     app.rent_status.pack(anchor="w", pady=(0, 10))
     app.rent_rows = {}
     for key, title in [("cpu", "CPU"), ("ram", "RAM"), ("gpu", "GPU memory")]:
         row = ctk.CTkFrame(body, fg_color="transparent")
         row.pack(fill="x", pady=4)
-        text = label(row, "", 12, color=MUTED)
+        text = label(row, "", 13, color=MUTED)
         text.pack(anchor="w")
-        bar = ctk.CTkProgressBar(row, height=8, corner_radius=4, fg_color=BORDER, progress_color=ACCENT)
+        bar = ctk.CTkProgressBar(row, height=8, corner_radius=4, fg_color=BORDER, progress_color=PRIMARY)
         bar.set(0)
         bar.pack(fill="x", pady=(2, 0))
         app.rent_rows[key] = (title, text, bar)
@@ -342,13 +360,13 @@ def onboarding(app):
     heading(page, "Connect this computer", "Join a trusted workspace and choose how much compute to contribute.")
     body = panel(page, "Coordinator connection", "Use the address supplied by the workspace operator.")
     app.server_entry = field(body, "Coordinator address", app.orchestrator_url)
-    label(body, "Same network: private LAN IP or ws://…/ws/seeder. Remote: wss://…/ws/seeder.", 11, color=MUTED, wraplength=610).pack(anchor="w", pady=(0, 16))
+    label(body, "Same network: private LAN IP or ws://…/ws/seeder. Remote: wss://…/ws/seeder.", 12, color=MUTED, wraplength=610).pack(anchor="w", pady=(0, 16))
     app.enrollment_entry = field(body, "Enrollment code", app.enrollment_token, secret=True)
-    reveal = ctk.CTkCheckBox(body, text="Show enrollment code", font=(FONT, 11), text_color=MUTED,
-                            fg_color=ACCENT, hover_color=ACCENT, border_color=BORDER, checkbox_width=16, checkbox_height=16,
+    reveal = ctk.CTkCheckBox(body, text="Show enrollment code", font=(FONT, 12), text_color=MUTED,
+                            fg_color=ACCENT, hover_color=ACCENT, border_color=OUTLINE, border_width=2, checkbox_width=16, checkbox_height=16,
                             command=lambda: app.enrollment_entry.configure(show="" if reveal.get() else "•"))
     reveal.pack(anchor="w", pady=(0, 8))
-    label(body, "Only needed for enrollment or credential recovery. The shared code is not saved to disk.", 11, color=MUTED, wraplength=610).pack(anchor="w")
+    label(body, "Only needed for enrollment or credential recovery. The shared code is not saved to disk.", 12, color=MUTED, wraplength=610).pack(anchor="w")
     limits = panel(page, "Resource sharing", "The most a job may use. You confirm it before anything is shared.")
     grid = ctk.CTkFrame(limits, fg_color="transparent")
     grid.pack(fill="x")
@@ -360,33 +378,33 @@ def onboarding(app):
     app.gpu_switch = app.gpu_entry = None
     gpu = rent_limits.rentable_gpu(app.profile)
     if gpu:
-        app.gpu_switch = ctk.CTkSwitch(limits, text=f"Rent out the GPU · {gpu['name']}", font=(FONT, 12, "bold"),
-                                       text_color=INK, progress_color=ACCENT, button_color=SURFACE,
-                                       button_hover_color=BORDER)
+        app.gpu_switch = ctk.CTkSwitch(limits, text=f"Rent out the GPU · {gpu['name']}", font=(FONT, 13, "bold"),
+                                       text_color=INK, progress_color=PRIMARY, fg_color=OUTLINE, button_color=("#10213a", "#ffffff"),
+                                       button_hover_color=("#10213a", "#ffffff"))
         app.gpu_switch.pack(anchor="w", pady=(4, 8))
         if app.settings.get("gpu_shared", True):
             app.gpu_switch.select()
         saved = app.settings.get("gpu_limit_mib") or gpu["vram_mib"]
         app.gpu_entry = field(limits, f"Maximum GPU memory · GB (this GPU has {rent_limits.gb(gpu['vram_mib'])})",
                               rent_limits.gb(min(saved, gpu["vram_mib"])))
-    app.layer_switch = ctk.CTkSwitch(limits, text="Share model layers", font=(FONT, 12, "bold"), text_color=INK,
-                                     progress_color=ACCENT, button_color=SURFACE, button_hover_color=BORDER)
+    app.layer_switch = ctk.CTkSwitch(limits, text="Share model layers", font=(FONT, 13, "bold"), text_color=INK,
+                                     progress_color=PRIMARY, fg_color=OUTLINE, button_color=("#10213a", "#ffffff"), button_hover_color=("#10213a", "#ffffff"))
     app.layer_switch.pack(anchor="w", pady=(4, 8))
     if app.petals_enabled:
         app.layer_switch.select()
-    label(limits, "The coordinator assigns contiguous layer ranges using reported capacity.", 11, color=MUTED, wraplength=610).pack(anchor="w")
+    label(limits, "The coordinator assigns contiguous layer ranges using reported capacity.", 12, color=MUTED, wraplength=610).pack(anchor="w")
     runtime = panel(page, "Model runtime", "Docker runs the assigned model layers on this computer.")
     actions = ctk.CTkFrame(runtime, fg_color="transparent")
     actions.pack(fill="x", pady=(0, 12))
     button(actions, "Prepare CPU runtime", lambda: app.install_petals_runtime("cpu"), True).pack(side="left", padx=(0, 12))
     if app.profile.get("CUDA"):
         button(actions, "Prepare CUDA runtime", lambda: app.install_petals_runtime("cuda"), True).pack(side="left")
-    app.runtime_label = label(runtime, f"Docker: {'available' if app.profile.get('docker_ok') else 'unavailable'}  /  CPU runtime: {'installed' if app.profile.get('petals_image_ready') else 'not prepared'}", 11, color=MUTED, wraplength=610)
+    app.runtime_label = label(runtime, f"Docker: {'available' if app.profile.get('docker_ok') else 'unavailable'}  /  CPU runtime: {'installed' if app.profile.get('petals_image_ready') else 'not prepared'}", 12, color=MUTED, wraplength=610)
     app.runtime_label.pack(anchor="w")
-    app.connection_error = label(page, app.connection_note, 12, color=RED, wraplength=640)
+    app.connection_error = label(page, app.connection_note, 13, color=RED, wraplength=640)
     app.connection_error.pack(anchor="w", pady=(0, 12))
     button(page, "Connect to workspace", app.start_connection).pack(fill="x", pady=(0, 16))
-    label(page, "Registration and model readiness are confirmed separately by the coordinator.", 10, color=MUTED, wraplength=620).pack(anchor="w", pady=(0, 14))
+    label(page, "Registration and model readiness are confirmed separately by the coordinator.", 12, color=MUTED, wraplength=620).pack(anchor="w", pady=(0, 14))
     hardware(app, pages["Hardware"], True)
     help_page(pages["Help"])
 
@@ -397,27 +415,27 @@ def dashboard(app):
     heading(page, "Provider overview", "Your connection, current assignment, and contribution in one place.")
     app.overview_grid = PanelGrid(page)
     body = app.overview_grid.add("Workspace connection")
-    app.connection_badge = label(body, "", 14, True)
+    app.connection_badge = label(body, "", 15, True)
     app.connection_badge.pack(anchor="w")
-    app.node_label = label(body, "", 11, color=MUTED, wraplength=610)
+    app.node_label = label(body, "", 12, color=MUTED, wraplength=610)
     app.node_label.pack(anchor="w", pady=4)
-    app.connection_detail = label(body, "", 12, color=MUTED, wraplength=610)
+    app.connection_detail = label(body, "", 13, color=MUTED, wraplength=610)
     app.connection_detail.pack(anchor="w", pady=(0, 12))
     button(body, "Disconnect", app.disconnect_provider, True).pack(anchor="w")
     app.render_connection_state()
     resources = app.overview_grid.add("Resource snapshot", "Reported resources, not proof of a working model route.")
     for attr in ["cpu_detail", "memory_detail", "gpu_detail", "docker_detail"]:
-        control = label(resources, "", 12, color=MUTED, wraplength=620)
+        control = label(resources, "", 13, color=MUTED, wraplength=620)
         control.pack(anchor="w", pady=4)
         setattr(app, attr, control)
     app.render_resources()
     rented_resources(app, app.overview_grid)
     task = app.overview_grid.add("Current assignment")
-    app.status_label = label(task, "Activity: Waiting", 12, True, ACCENT, wraplength=610)
+    app.status_label = label(task, "Activity: Waiting", 13, True, ACCENT, wraplength=610)
     app.status_label.pack(anchor="w")
-    app.layer_label = label(task, "Layer sharing enabled · waiting for assignment" if app.petals_enabled else "Layer sharing disabled", 12, color=MUTED, wraplength=610)
+    app.layer_label = label(task, "Layer sharing enabled · waiting for assignment" if app.petals_enabled else "Layer sharing disabled", 13, color=MUTED, wraplength=610)
     app.layer_label.pack(anchor="w", pady=8)
-    app.task_label = label(task, "No current task. Assign work from Model Studio in the portal.", 12, wraplength=610)
+    app.task_label = label(task, "No current task. Assign work from Model Studio in the portal.", 13, wraplength=610)
     app.task_label.pack(anchor="w", pady=(0, 12))
     app.pause_btn = button(task, "Resume contributions" if app.paused else "Pause contributions", app.toggle_pause, True)
     app.pause_btn.pack(anchor="w")
@@ -433,10 +451,10 @@ def dashboard(app):
     activity = pages["Activity"]
     heading(activity, "Activity", "Recorded task contributions on this provider.")
     totals = panel(activity, "Contribution summary", "Demo credits have no monetary value. These counters are reported by the running app.")
-    label(totals, "Completed contributions", 11, color=MUTED).pack(anchor="w")
+    label(totals, "Completed contributions", 12, color=MUTED).pack(anchor="w")
     app.count_label = label(totals, str(app.tasks_completed), 30, True)
     app.count_label.pack(anchor="w", pady=(0, 16))
-    label(totals, "Demo credits earned", 11, color=MUTED).pack(anchor="w")
+    label(totals, "Demo credits earned", 12, color=MUTED).pack(anchor="w")
     app.credits_label = label(totals, str(app.credits_earned), 30, True)
     app.credits_label.pack(anchor="w")
     history = panel(activity, "Recent contributions", "Saved contribution records; model-run details remain in the portal.")

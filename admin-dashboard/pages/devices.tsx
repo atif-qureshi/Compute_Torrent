@@ -479,7 +479,7 @@ export default function DevicesPage() {
                   <div className="fleet-log-head">
                     <span>node telemetry &amp; events ({nodeLogs.length})</span>
                     <button type="button" className="fleet-log-expand" onClick={() => setLogsNode(n)}>
-                      Expand ⤢
+                      Expand
                     </button>
                   </div>
                   <pre className="fleet-log-pre">{logPreviewText}</pre>

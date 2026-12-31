@@ -47,12 +47,12 @@ export default function ForgotPasswordPage() {
               <Icon name="model" size={20} />
             </span>
             <span>
-              ComputeTorrent<small>ACCOUNT RECOVERY</small>
+              ComputeTorrent<small>Account recovery</small>
             </span>
           </Link>
           <div>
-            <p className="eyebrow" style={{ color: '#c0baff' }}>
-              SECURE RECOVERY
+            <p className="eyebrow">
+              Secure recovery
             </p>
             <h1>
               Reset access.
@@ -64,14 +64,14 @@ export default function ForgotPasswordPage() {
               link valid for 30 minutes.
             </p>
           </div>
-          <small style={{ color: '#b9c0d4' }}>
+          <small>
             <Link href="/login">← Back to sign in</Link>
           </small>
         </section>
 
         <section className="login-form">
           <div style={{ width: 390 }}>
-            <p className="eyebrow">PASSWORD RECOVERY</p>
+            <p className="eyebrow">Password recovery</p>
             <h1>Forgot your password?</h1>
             <p>We&apos;ll email you a secure link to choose a new password for your account.</p>
 
@@ -110,7 +110,7 @@ export default function ForgotPasswordPage() {
               </label>
 
               <button className="button" disabled={loading} type="submit">
-                {loading ? 'Sending reset link…' : 'Send password reset link →'}
+                {loading ? 'Sending reset link…' : 'Send password reset link'}
               </button>
             </form>
 
@@ -119,7 +119,7 @@ export default function ForgotPasswordPage() {
                 ← Back to login
               </Link>
               <Link className="text-link" href="/register">
-                Create account →
+                Create account
               </Link>
             </div>
           </div>

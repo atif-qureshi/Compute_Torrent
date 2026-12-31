@@ -206,7 +206,7 @@ export default function PrivateModels() {
       actions={
         canManage && (
           <Link className="button" href="/inference">
-            Open Model Studio →
+            Open Model Studio
           </Link>
         )
       }
@@ -397,7 +397,7 @@ export default function PrivateModels() {
               </label>
 
               <button type="submit" className="button" style={{ width: '100%' }} disabled={!canManage || busy}>
-                {busy ? 'Saving model…' : 'Save to Private Workspace →'}
+                {busy ? 'Saving model…' : 'Save to Private Workspace'}
               </button>
             </form>
           </div>

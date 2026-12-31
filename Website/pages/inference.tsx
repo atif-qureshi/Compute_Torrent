@@ -135,7 +135,7 @@ export default function Studio() {
       subtitle="Enter a plain-text prompt and run distributed inference across connected providers."
       actions={
         <Link className="button secondary" href="/deployments">
-          View model runs →
+          View model runs
         </Link>
       }
     >
@@ -159,11 +159,11 @@ export default function Studio() {
             ))}
           </ol>
           <div className="panel-body">
-            <p className="eyebrow">STEP {step + 1} OF 4</p>
-            <h2 ref={titleRef} tabIndex={-1} style={{ fontSize: 21, marginBottom: 10 }}>
+            <p className="eyebrow">Step {step + 1} of 4</p>
+            <h2 ref={titleRef} tabIndex={-1} style={{ fontSize: 'var(--text-xl)', marginBottom: 10 }}>
               {['Choose your model', 'Check connected capacity', 'Enter plain-text prompt', 'Ready to submit?'][step]}
             </h2>
-            <p style={{ fontSize: 12, marginBottom: 24 }}>
+            <p style={{ fontSize: 'var(--text-sm)', marginBottom: 24 }}>
               {[
                 'Only models supported by this coordinator are listed. Choose an instruction-tuned model for Q&A accuracy.',
                 'First what the model needs, then what your network can give it right now.',
@@ -244,7 +244,7 @@ export default function Studio() {
                     Refresh capacity
                   </button>
                   <Link className="text-link" href="/nodes">
-                    Manage providers →
+                    Manage providers
                   </Link>
                 </div>
               </>
@@ -334,7 +334,7 @@ export default function Studio() {
                 </dl>
                 <div className="inline-actions" style={{ justifyContent: 'space-between', margin: '24px 0 10px' }}>
                   <h3>Your submitted prompt</h3>
-                  <span className="mono" style={{ fontSize: 11, color: 'var(--muted)' }}>
+                  <span className="mono" style={{ fontSize: 'var(--text-sm)', color: 'var(--muted)' }}>
                     Read-only once started
                   </span>
                 </div>
@@ -353,11 +353,11 @@ export default function Studio() {
               </button>
               {step < 3 ? (
                 <button className="button" disabled={busy || (step === 0 && !selected) || (step === 2 && !recipe.prompt.trim())} onClick={next}>
-                  Continue →
+                  Continue
                 </button>
               ) : (
                 <button className="button" disabled={!canInfer || busy || unavailable || !gateway || !enoughProviders || !recipe.prompt.trim()} onClick={submit}>
-                  {busy ? 'Submitting run…' : 'Start model run →'}
+                  {busy ? 'Submitting run…' : 'Start model run'}
                 </button>
               )}
             </div>
@@ -389,7 +389,7 @@ export default function Studio() {
             </ol>
           </Section>
           <Link className="text-link" href="/help#first-run">
-            First run checklist →
+            First run checklist
           </Link>
         </div>
       </div>

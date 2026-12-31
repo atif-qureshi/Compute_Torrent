@@ -79,11 +79,11 @@ def _wrap_html(title: str, intro: str, cta_label: str, cta_url: str, footer_note
     safe_footer = escape(footer_note)
     return f"""<!DOCTYPE html>
 <html>
-<body style="margin:0;padding:24px;background:#131720;color:#e9edf5;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;">
-  <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="max-width:540px;margin:0 auto;background:#1b202c;border:1px solid #343d4d;border-radius:12px;overflow:hidden;">
+<body style="margin:0;padding:24px;background:#0c1522;color:#e9edf5;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;">
+  <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="max-width:540px;margin:0 auto;background:#142031;border:1px solid #283a51;border-radius:12px;overflow:hidden;">
     <tr>
-      <td style="padding:28px 30px;border-bottom:1px solid #343d4d;">
-        <div style="font-size:12px;letter-spacing:1.4px;text-transform:uppercase;color:#b0aaff;font-weight:700;">ComputeTorrent</div>
+      <td style="padding:28px 30px;border-bottom:1px solid #283a51;">
+        <div style="font-size:12px;letter-spacing:1.4px;text-transform:uppercase;color:#85b4f7;font-weight:700;">ComputeTorrent</div>
         <h1 style="margin:8px 0 0;font-size:22px;color:#ffffff;">{safe_title}</h1>
       </td>
     </tr>
@@ -91,14 +91,14 @@ def _wrap_html(title: str, intro: str, cta_label: str, cta_url: str, footer_note
       <td style="padding:26px 30px;font-size:14px;line-height:1.7;color:#c9d2e3;">
         <p style="margin:0 0 22px;">{safe_intro}</p>
         <p style="margin:0 0 24px;">
-          <a href="{safe_url}" style="display:inline-block;padding:12px 22px;background:#5750d5;color:#ffffff;text-decoration:none;border-radius:8px;font-weight:600;font-size:14px;">{safe_cta}</a>
+          <a href="{safe_url}" style="display:inline-block;padding:12px 22px;background:#2c6fd6;color:#ffffff;text-decoration:none;border-radius:8px;font-weight:600;font-size:14px;">{safe_cta}</a>
         </p>
-        <p style="margin:0 0 8px;font-size:12px;color:#8f9bb0;">Or copy and paste this link into your browser:</p>
-        <p style="margin:0;font-size:12px;word-break:break-all;color:#b0aaff;">{safe_url}</p>
+        <p style="margin:0 0 8px;font-size:12px;color:#9fb0c5;">Or copy and paste this link into your browser:</p>
+        <p style="margin:0;font-size:12px;word-break:break-all;color:#85b4f7;">{safe_url}</p>
       </td>
     </tr>
     <tr>
-      <td style="padding:18px 30px;background:#161b26;border-top:1px solid #343d4d;font-size:12px;color:#8f9bb0;">
+      <td style="padding:18px 30px;background:#0f1a2a;border-top:1px solid #283a51;font-size:12px;color:#9fb0c5;">
         {safe_footer}
       </td>
     </tr>

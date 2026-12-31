@@ -54,12 +54,12 @@ export default function Login() {
               <Icon name="model" size={20} />
             </span>
             <span>
-              ComputeTorrent<small>VOLUNTEER COMPUTE NETWORK</small>
+              ComputeTorrent<small>Volunteer compute network</small>
             </span>
           </Link>
           <div>
-            <p className="eyebrow" style={{ color: '#c0baff' }}>
-              COMPUTE, TOGETHER.
+            <p className="eyebrow">
+              Compute, together.
             </p>
             <h1>
               More possibility.
@@ -71,7 +71,7 @@ export default function Login() {
               inference across verified compute nodes.
             </p>
           </div>
-          <small style={{ color: '#b9c0d4' }}>
+          <small>
             <Link href="/">← Back to public landing page</Link>
           </small>
         </section>
@@ -82,7 +82,7 @@ export default function Login() {
               <Link href="/login" className="active">Login</Link>
               <Link href="/register">Register</Link>
             </div>
-            <p className="eyebrow">{operatorMode ? 'OPERATOR ACCESS' : 'ACCOUNT SIGN IN'}</p>
+            <p className="eyebrow">{operatorMode ? 'Operator access' : 'Account sign in'}</p>
             <h1>Welcome back.</h1>
             <p>
               {operatorMode
@@ -110,7 +110,7 @@ export default function Login() {
                 <span style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10 }}>
                   <span>{operatorMode ? 'Operator workspace password' : 'Password'}</span>
                   {!operatorMode && (
-                    <Link className="text-link" href="/forgot-password" style={{ fontSize: 11 }}>
+                    <Link className="text-link" href="/forgot-password" style={{ fontSize: 'var(--text-sm)' }}>
                       Forgot password?
                     </Link>
                   )}
@@ -133,13 +133,13 @@ export default function Login() {
               )}
 
               <button className="button" disabled={loading} type="submit">
-                {loading ? 'Signing in…' : 'Sign in to ComputeTorrent →'}
+                {loading ? 'Signing in…' : 'Sign in to ComputeTorrent'}
               </button>
             </form>
 
             <div className="inline-actions" style={{ justifyContent: 'space-between', marginTop: 22 }}>
               <Link className="text-link" href="/register">
-                Create an account →
+                Create an account
               </Link>
               <button
                 type="button"

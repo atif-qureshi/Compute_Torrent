@@ -64,25 +64,12 @@ export default function WorkspaceOverview() {
       />
       <div className="hero-strip">
         <div>
-          <p className="eyebrow">ISOLATED ACCOUNT WORKSPACE</p>
+          <p className="eyebrow">Isolated account workspace</p>
           <h2>Your models and prompts stay private.</h2>
           <p>
             Upload private models in Private Models or run supported models in Model Studio across shared active nodes. Other
             users can see node hardware specs, never your models or prompts.
           </p>
-        </div>
-        <div className="hero-art" aria-hidden="true">
-          <span>
-            <Icon name="nodes" />
-          </span>
-          —
-          <span>
-            <Icon name="model" />
-          </span>
-          —
-          <span>
-            <Icon name="check" />
-          </span>
         </div>
         <Link className="button secondary" href={canInfer ? '/inference' : '/nodes'}>
           {canInfer ? 'Open Model Studio' : 'Inspect Network Nodes'}
@@ -97,7 +84,7 @@ export default function WorkspaceOverview() {
             note="Strictly filtered to your authenticated account."
             action={
               <Link className="text-link" href="/deployments">
-                View all runs →
+                View all runs
               </Link>
             }
           >
@@ -116,7 +103,7 @@ export default function WorkspaceOverview() {
                 </p>
               </div>
               <Link className="text-link" href="/deployments">
-                Inspect →
+                Inspect
               </Link>
             </div>
           </Section>
@@ -137,7 +124,7 @@ export default function WorkspaceOverview() {
             ))}
             <div className="panel-body">
               <Link className="text-link" href="/monitoring">
-                Open monitoring →
+                Open monitoring
               </Link>
             </div>
           </Section>

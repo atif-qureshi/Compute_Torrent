@@ -197,21 +197,13 @@ export default function RunDetail({ job }: { job: any }) {
   ]
 
   const runtimeProgressBanner = active && (
-    <div
-      style={{
-        marginBottom: 16,
-        padding: 14,
-        borderRadius: 8,
-        border: '1px solid var(--border)',
-        background: 'var(--panel-subtle, rgba(255,255,255,0.03))',
-      }}
-    >
+    <div className="run-phase">
       <div className="inline-actions" style={{ justifyContent: 'space-between', marginBottom: 8 }}>
-        <strong style={{ fontSize: 13 }}>
+        <strong style={{ fontSize: 'var(--text-base)' }}>
           Live Phase: {statusLabel(current.status)}
           {current.status === 'running' && maxNewTokens ? ` (${generatedTokens || 0}/${maxNewTokens} tokens)` : ''}
         </strong>
-        <span className="mono" style={{ fontSize: 12, color: 'var(--muted)' }}>
+        <span className="mono" style={{ fontSize: 'var(--text-sm)', color: 'var(--muted)' }}>
           {m.elapsed_seconds != null ? `${m.elapsed_seconds}s elapsed` : 'Updating every 2s'}
         </span>
       </div>
@@ -228,7 +220,7 @@ export default function RunDetail({ job }: { job: any }) {
             const connectStep = st.connect_step || lp?.connect_step
             const pct = typeof lp?.percent === 'number' ? lp.percent : st.status === 'serving' ? 100 : null
             return (
-              <div key={p.node_id} style={{ fontSize: 12 }}>
+              <div key={p.node_id} style={{ fontSize: 'var(--text-sm)' }}>
                 <div className="inline-actions" style={{ justifyContent: 'space-between', marginBottom: 4 }}>
                   <span>
                     Provider {idx + 1} (Layers {p.start}–{p.end - 1}) · <strong>{statusLabel(st.status)}</strong>
@@ -247,21 +239,21 @@ export default function RunDetail({ job }: { job: any }) {
                   </span>
                 </div>
                 {pct != null && (
-                  <div style={{ height: 6, borderRadius: 4, background: 'rgba(255,255,255,0.08)', overflow: 'hidden' }}>
-                    <div style={{ width: `${Math.min(100, Math.max(2, pct))}%`, height: '100%', background: 'var(--accent, #6d5dfc)' }} />
+                  <div style={{ height: 6, borderRadius: 4, background: 'var(--border)', overflow: 'hidden' }}>
+                    <div style={{ width: `${Math.min(100, Math.max(2, pct))}%`, height: '100%', background: 'var(--chart-1)' }} />
                   </div>
                 )}
               </div>
             )
           })}
-          <p className="muted" style={{ fontSize: 11, marginTop: 4 }}>
+          <p className="muted" style={{ fontSize: 'var(--text-sm)', marginTop: 4 }}>
             Assigned layer weights stream into each provider&apos;s isolated runtime cache volume; progress reflects verified weight bytes rather than container overlay writes.
           </p>
         </div>
       )}
 
       {current.status === 'downloading_model' && (
-        <div style={{ fontSize: 12 }}>
+        <div style={{ fontSize: 'var(--text-sm)' }}>
           <div className="inline-actions" style={{ justifyContent: 'space-between', marginBottom: 4 }}>
             <span>{coordinatorStage.stage_detail || 'Coordinator Gateway preparing tokenizer & head weights'}</span>
             <span className="mono" style={{ color: 'var(--muted)' }}>
@@ -271,15 +263,15 @@ export default function RunDetail({ job }: { job: any }) {
             </span>
           </div>
           {coordinatorStage.percent != null && (
-            <div style={{ height: 6, borderRadius: 4, background: 'rgba(255,255,255,0.08)', overflow: 'hidden' }}>
-              <div style={{ width: `${Math.min(100, Math.max(2, coordinatorStage.percent))}%`, height: '100%', background: 'var(--accent, #6d5dfc)' }} />
+            <div style={{ height: 6, borderRadius: 4, background: 'var(--border)', overflow: 'hidden' }}>
+              <div style={{ width: `${Math.min(100, Math.max(2, coordinatorStage.percent))}%`, height: '100%', background: 'var(--chart-1)' }} />
             </div>
           )}
         </div>
       )}
 
       {current.status === 'running' && (
-        <div style={{ display: 'flex', gap: 16, flexWrap: 'wrap', fontSize: 12, color: 'var(--muted)' }}>
+        <div style={{ display: 'flex', gap: 16, flexWrap: 'wrap', fontSize: 'var(--text-sm)', color: 'var(--muted)' }}>
           <span>Speed: <strong>{throughput}</strong></span>
           <span>Latency: <strong>{latencyPerToken}</strong></span>
           {m.prefill_latency_seconds != null && <span>TTFT: <strong>{m.prefill_latency_seconds}s</strong></span>}
@@ -364,8 +356,8 @@ export default function RunDetail({ job }: { job: any }) {
             <div className="inline-actions" style={{ justifyContent: 'space-between', marginBottom: 10 }}>
               <h3>Model response</h3>
               {isStreaming && (
-                <span className="mono" style={{ fontSize: 12, color: 'var(--accent, #7c6cf6)' }}>
-                  LIVE STREAM · {generatedTokens || 0}/{maxNewTokens || '?'} tokens
+                <span className="mono" style={{ fontSize: 'var(--text-sm)', color: 'var(--accent)' }}>
+                  Live · {generatedTokens || 0}/{maxNewTokens || '?'} tokens
                 </span>
               )}
             </div>
@@ -383,7 +375,7 @@ export default function RunDetail({ job }: { job: any }) {
 
             {m.single_node_reference_text && (
               <details style={{ marginTop: 16 }}>
-                <summary style={{ cursor: 'pointer', fontSize: 13 }}>
+                <summary style={{ cursor: 'pointer', fontSize: 'var(--text-base)' }}>
                   Single-node CPU baseline comparison ({m.baseline_token_match_pct ?? '—'}% token agreement)
                 </summary>
                 <div className="output" style={{ marginTop: 8 }}>{m.single_node_reference_text}</div>
@@ -414,7 +406,7 @@ export default function RunDetail({ job }: { job: any }) {
                     const rpc = rpcByNode[p.node_id]
                     return (
                       <div className="node-stage" key={p.node_id}>
-                        <small>PROVIDER {i + 1} · {p.device || 'Unknown device'}</small>
+                        <small>Provider {i + 1} · {p.device || 'Unknown device'}</small>
                         <h3>Layers {p.start}–{p.end - 1}</h3>
                         <p className="mono">{p.node_id}</p>
                         <div style={{ marginTop: 12 }}>
@@ -463,7 +455,7 @@ export default function RunDetail({ job }: { job: any }) {
                         )}
                         {st.error && <ErrorNotice error={st.error} />}
                         <Link className="text-link" href={`/nodes?id=${encodeURIComponent(p.node_id)}`}>
-                          Inspect provider →
+                          Inspect provider
                         </Link>
                       </div>
                     )
@@ -481,7 +473,7 @@ export default function RunDetail({ job }: { job: any }) {
             <div className="field">
               <div className="inline-actions" style={{ justifyContent: 'space-between', marginBottom: 6 }}>
                 <span>Submitted prompt</span>
-                <span className="mono" style={{ fontSize: 11, color: 'var(--muted)' }}>
+                <span className="mono" style={{ fontSize: 'var(--text-sm)', color: 'var(--muted)' }}>
                   Locked · Non-editable
                 </span>
               </div>
@@ -498,9 +490,9 @@ export default function RunDetail({ job }: { job: any }) {
             {displayOutput ? (
               <div>
                 <div className="inline-actions" style={{ justifyContent: 'space-between', marginBottom: 6 }}>
-                  <strong style={{ fontSize: 13 }}>{isStreaming ? 'Live streaming output' : 'Generated output'}</strong>
+                  <strong style={{ fontSize: 'var(--text-base)' }}>{isStreaming ? 'Live streaming output' : 'Generated output'}</strong>
                   {generatedTokens != null && (
-                    <span className="mono" style={{ fontSize: 12, color: 'var(--muted)' }}>
+                    <span className="mono" style={{ fontSize: 'var(--text-sm)', color: 'var(--muted)' }}>
                       {generatedTokens}{maxNewTokens ? ` / ${maxNewTokens}` : ''} tokens · {throughput}
                     </span>
                   )}
@@ -511,9 +503,9 @@ export default function RunDetail({ job }: { job: any }) {
               active && <p className="muted">Output tokens will stream here live as soon as distributed decoding starts.</p>
             )}
 
-            <div style={{ marginTop: 24, padding: '16px', background: 'var(--panel-subtle, rgba(255,255,255,0.03))', borderRadius: '8px', border: '1px solid var(--border)' }}>
-              <h3 style={{ fontSize: 16, marginBottom: 8 }}>Send another prompt</h3>
-              <p style={{ fontSize: 12, marginBottom: 12, color: 'var(--muted)' }}>
+            <div className="run-phase" style={{ marginTop: 24, marginBottom: 0 }}>
+              <h3 style={{ fontSize: 'var(--text-lg)', marginBottom: 8 }}>Send another prompt</h3>
+              <p style={{ fontSize: 'var(--text-sm)', marginBottom: 12, color: 'var(--muted)' }}>
                 Provide a prompt in simple text format to run with the same model configuration.
               </p>
               <label className="field" style={{ marginBottom: 12 }}>
@@ -533,7 +525,7 @@ export default function RunDetail({ job }: { job: any }) {
                   disabled={submittingPrompt || !interactivePrompt.trim()}
                   onClick={submitInteractivePrompt}
                 >
-                  {submittingPrompt ? 'Submitting run…' : 'Run prompt →'}
+                  {submittingPrompt ? 'Submitting run…' : 'Run prompt'}
                 </button>
                 <Link className="button secondary" href={`/inference?from=${encodeURIComponent(current.id)}`}>
                   Adjust model &amp; peers in Studio
@@ -545,7 +537,7 @@ export default function RunDetail({ job }: { job: any }) {
 
         {tab === 'Metrics' && (
           <>
-            <h3 style={{ fontSize: 14, marginBottom: 10 }}>Runtime &amp; Throughput</h3>
+            <h3 style={{ fontSize: 'var(--text-md)', marginBottom: 10 }}>Runtime &amp; Throughput</h3>
             <dl className="detail-grid">
               {[
                 ['Current phase', statusLabel(current.status)],
@@ -566,7 +558,7 @@ export default function RunDetail({ job }: { job: any }) {
               ))}
             </dl>
 
-            <h3 style={{ fontSize: 14, marginTop: 22, marginBottom: 10 }}>Accuracy &amp; Output Quality</h3>
+            <h3 style={{ fontSize: 'var(--text-md)', marginTop: 22, marginBottom: 10 }}>Accuracy &amp; Output Quality</h3>
             <dl className="detail-grid">
               {[
                 ['Mean token confidence', m.token_confidence_pct != null ? `${m.token_confidence_pct}%` : active ? 'Measuring during decode…' : 'Not recorded'],
@@ -626,7 +618,7 @@ export default function RunDetail({ job }: { job: any }) {
 
             {plan.length > 0 && (
               <>
-                <h3 style={{ fontSize: 14, marginTop: 22, marginBottom: 10 }}>Per-Provider Stage Timing Breakdown</h3>
+                <h3 style={{ fontSize: 'var(--text-md)', marginTop: 22, marginBottom: 10 }}>Per-Provider Stage Timing Breakdown</h3>
                 <dl className="detail-grid">
                   {plan.map((p, idx) => {
                     const rpc = rpcByNode[p.node_id]
@@ -649,7 +641,7 @@ export default function RunDetail({ job }: { job: any }) {
               </>
             )}
 
-            <h3 style={{ fontSize: 14, marginTop: 22, marginBottom: 10 }}>Optimizer Prediction vs. Measured Timing</h3>
+            <h3 style={{ fontSize: 'var(--text-md)', marginTop: 22, marginBottom: 10 }}>Optimizer Prediction vs. Measured Timing</h3>
             <dl className="detail-grid">
               {[
                 ['Planner algorithm', evalData.algorithm || opt.algorithm || 'Not recorded'],
@@ -710,10 +702,10 @@ export default function RunDetail({ job }: { job: any }) {
               ))}
             </dl>
 
-            <h3 style={{ fontSize: 14, marginTop: 22, marginBottom: 10 }}>
+            <h3 style={{ fontSize: 'var(--text-md)', marginTop: 22, marginBottom: 10 }}>
               Planned vs. Actual Petals DHT Route Proof{' '}
               {routeProof ? (
-                <span className="mono" style={{ fontSize: 12, fontWeight: 500, marginLeft: 8, color: routeProof.all_stages_matched ? '#22c55e' : '#ef4444' }}>
+                <span className="mono" style={{ fontSize: 'var(--text-sm)', fontWeight: 500, marginLeft: 8, color: routeProof.all_stages_matched ? 'var(--green)' : 'var(--red)' }}>
                   {routeProof.all_stages_matched
                     ? `✓ Verified (${routeProof.actual_stage_count}/${routeProof.planned_stage_count} stages matched)`
                     : `✗ Mismatch (${array(routeProof.mismatched_stages).length} stage(s))`}
@@ -735,7 +727,7 @@ export default function RunDetail({ job }: { job: any }) {
                       <dt>
                         Stage {idx + 1} · {st.node_id} (Planned {st.planned_start}–{st.planned_end - 1}, peer …{plannedPeerShort})
                       </dt>
-                      <dd className="mono" style={{ fontSize: 12 }}>
+                      <dd className="mono" style={{ fontSize: 'var(--text-sm)' }}>
                         {st.matches_plan ? '✓ Matched' : '✗ Mismatch'} · DHT {actualRange} · peer …{actualPeersShort}
                       </dd>
                     </div>
@@ -743,12 +735,12 @@ export default function RunDetail({ job }: { job: any }) {
                 })}
               </dl>
             ) : (
-              <p className="muted" style={{ fontSize: 12 }}>
+              <p className="muted" style={{ fontSize: 'var(--text-sm)' }}>
                 {active ? 'DHT route proof will be recorded once generation completes.' : 'No DHT route proof recorded for this run.'}
               </p>
             )}
 
-            <p style={{ marginTop: 22, fontSize: 12 }} className="muted">
+            <p style={{ marginTop: 22, fontSize: 'var(--text-sm)' }} className="muted">
               All throughput, latency, confidence, perplexity, prediction error, and DHT route proof metrics are measured directly from live execution.
             </p>
           </>
@@ -826,8 +818,8 @@ export default function RunDetail({ job }: { job: any }) {
             </dl>
             <div style={{ marginTop: 18 }}>
               <div className="inline-actions" style={{ justifyContent: 'space-between', marginBottom: 6 }}>
-                <strong style={{ fontSize: 13 }}>Submitted prompt</strong>
-                <span className="mono" style={{ fontSize: 11, color: 'var(--muted)' }}>Locked · Non-editable</span>
+                <strong style={{ fontSize: 'var(--text-base)' }}>Submitted prompt</strong>
+                <span className="mono" style={{ fontSize: 'var(--text-sm)', color: 'var(--muted)' }}>Locked · Non-editable</span>
               </div>
               <div className="output" role="textbox" aria-readonly="true" style={{ cursor: 'default', whiteSpace: 'pre-wrap' }}>
                 {current.spec?.prompt || '—'}

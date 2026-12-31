@@ -193,7 +193,7 @@ export function ConfirmDialog({
 }) {
   return (
     <Modal isOpen={isOpen} onClose={onCancel} title={title} maxWidth="480px">
-      <p style={{ marginBottom: 22, fontSize: 13 }}>{message}</p>
+      <p style={{ marginBottom: 22, fontSize: 'var(--text-base)' }}>{message}</p>
       <div className="inline-actions" style={{ justifyContent: 'flex-end' }}>
         <button type="button" className="button secondary" disabled={busy} onClick={onCancel}>
           Cancel

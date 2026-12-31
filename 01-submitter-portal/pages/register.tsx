@@ -74,12 +74,12 @@ export default function Register() {
               <Icon name="model" size={20} />
             </span>
             <span>
-              ComputeTorrent<small>PEER-TO-PEER AI NETWORK</small>
+              ComputeTorrent<small>Peer-to-peer AI network</small>
             </span>
           </Link>
           <div>
-            <p className="eyebrow" style={{ color: '#c0baff' }}>
-              ROLE-BASED ONBOARDING
+            <p className="eyebrow">
+              Role-based onboarding
             </p>
             <h1>
               Your workspace.
@@ -91,7 +91,7 @@ export default function Register() {
               Token, and run private AI workloads across the shared node fabric.
             </p>
           </div>
-          <small style={{ color: '#b9c0d4' }}>
+          <small>
             <Link href="/">← Back to public landing page</Link>
           </small>
         </section>
@@ -102,7 +102,7 @@ export default function Register() {
               <Link href="/login">Login</Link>
               <Link href="/register" className="active">Register</Link>
             </div>
-            <p className="eyebrow">CREATE ACCOUNT</p>
+            <p className="eyebrow">Create account</p>
             <h1>Register for ComputeTorrent</h1>
             <p>Choose your role to configure your Download Hub and workspace permissions.</p>
 
@@ -134,7 +134,7 @@ export default function Register() {
                 />
               </label>
 
-              <div className="form-grid" style={{ gap: 12 }}>
+              <div className="form-grid">
                 <label className="field" htmlFor="reg-password">
                   Password
                   <input
@@ -164,7 +164,7 @@ export default function Register() {
               </div>
 
               <fieldset style={{ border: 0, padding: 0, margin: '0 0 18px' }}>
-                <legend style={{ fontSize: 12, fontWeight: 600, marginBottom: 8 }}>Select account role</legend>
+                <legend style={{ fontSize: 'var(--text-sm)', fontWeight: 600, marginBottom: 8 }}>Select account role</legend>
                 {ROLES.map((item) => (
                   <label className="model-option" key={item.id} style={{ padding: 12, marginBottom: 8 }}>
                     <input
@@ -175,7 +175,7 @@ export default function Register() {
                       onChange={() => setRole(item.id)}
                     />
                     <span>
-                      <strong style={{ fontSize: 13 }}>{item.title}</strong>
+                      <strong style={{ fontSize: 'var(--text-base)' }}>{item.title}</strong>
                       <small>{item.description}</small>
                     </span>
                   </label>
@@ -189,14 +189,14 @@ export default function Register() {
               )}
 
               <button className="button" disabled={loading} type="submit">
-                {loading ? 'Creating isolated workspace…' : 'Create account & continue →'}
+                {loading ? 'Creating isolated workspace…' : 'Create account & continue'}
               </button>
             </form>
 
-            <p style={{ fontSize: 12, marginTop: 22 }}>
+            <p style={{ fontSize: 'var(--text-sm)', marginTop: 22 }}>
               Already have an account?{' '}
               <Link className="text-link" href="/login">
-                Sign in →
+                Sign in
               </Link>
             </p>
           </div>

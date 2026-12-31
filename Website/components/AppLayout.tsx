@@ -24,8 +24,8 @@ const navigation = [
       ['/hub', 'Download Hub', 'download'],
       ['/workspace', 'Overview', 'grid'],
       ['/models', 'Private Models', 'model'],
-      ['/inference', 'Model Studio', 'activity'],
-      ['/deployments', 'Deployments', 'model'],
+      ['/inference', 'Model Studio', 'prompt'],
+      ['/deployments', 'Deployments', 'run'],
     ],
   },
   {
@@ -95,7 +95,7 @@ export function JoinProvider() {
                 <code>{data.lan_address}</code>
                 <CopyButton value={data.lan_address} />
               </div>
-              <p className="muted" style={{ marginTop: 6, fontSize: 12, display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
+              <p className="muted" style={{ marginTop: 6, fontSize: 'var(--text-sm)', display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
                 <span>
                   Detected LAN IP: <strong>{data.lan_ip || 'configured'}</strong>
                   {data.lan_interface ? ` (${data.lan_interface})` : ''}
@@ -181,7 +181,7 @@ export default function AppLayout({
           <Icon name="model" size={22} />
         </span>
         <span>
-          ComputeTorrent<small>COMPUTE WORKSPACE</small>
+          ComputeTorrent<small>Compute workspace</small>
         </span>
       </Link>
       <Link href="/profile" className="workspace-switch" title="Open your profile">
@@ -346,7 +346,6 @@ export default function AppLayout({
         <main id="main-content" tabIndex={-1} className="page-content">
           <div className="page-heading">
             <div>
-              <p className="eyebrow">COMPUTETORRENT / ISOLATED WORKSPACE</p>
               <h1>{title}</h1>
               {subtitle && <p>{subtitle}</p>}
             </div>

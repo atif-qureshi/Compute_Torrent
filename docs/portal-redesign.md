@@ -29,3 +29,9 @@ Implementation and test evidence will be appended after actual checks. No partic
 At the operator's explicit request, rebuilt the `portal` image and recreated only that service with `docker compose -f docker-compose.local.yml up -d --no-deps portal`. Port 3000 now serves the redesigned source rather than the earlier image. The other four services retained their running uptime; no backend/provider/updater changes were made.
 
 Validation: Docker production build passed. HTTP 200 confirmed for login, overview, Model Studio, nodes, monitoring and help. The delivered Model Studio JavaScript bundle contains the new guided setup. Operator sign-in and authenticated health, seeders, catalog and jobs proxies passed; anonymous sessions remained unauthenticated. No jobs were submitted or cancelled. Browser rendering/responsive verification remains uncompleted following the prior Computer Use URL-identification block.
+
+## Professional theme — December 2026
+
+This replaces the violet palette above. The submitter portal, the admin dashboard and the Windows provider app now share a navy sidebar, cobalt actions, a teal secondary colour and cool grey surfaces. The light theme is the default; dark and system themes remain, and a saved choice is kept.
+
+Colours, type sizes, spacing and shared components are in `styles/theme.css`, which is the same file in `Website`, `01-submitter-portal` and `admin-dashboard` because each app builds on its own. Change all three together. The text face is IBM Plex Sans, served from `styles/fonts`. Body text is 14px, the smallest text is 12px, and gaps follow a 4px scale. The provider app's palette is at the top of `provider_views.py`.

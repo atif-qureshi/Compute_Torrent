@@ -50,12 +50,12 @@ export default function VerifyEmailPage() {
               <Icon name="model" size={20} />
             </span>
             <span>
-              ComputeTorrent<small>EMAIL VERIFICATION</small>
+              ComputeTorrent<small>Email verification</small>
             </span>
           </Link>
           <div>
-            <p className="eyebrow" style={{ color: '#c0baff' }}>
-              ACCOUNT TRUST
+            <p className="eyebrow">
+              Account trust
             </p>
             <h1>
               Verified identity.
@@ -66,14 +66,14 @@ export default function VerifyEmailPage() {
               Confirming your email secures password recovery and confirms ownership of your ComputeTorrent workspace.
             </p>
           </div>
-          <small style={{ color: '#b9c0d4' }}>
+          <small>
             <Link href="/">← Back to public landing page</Link>
           </small>
         </section>
 
         <section className="login-form">
           <div style={{ width: 390 }}>
-            <p className="eyebrow">EMAIL VERIFICATION</p>
+            <p className="eyebrow">Email verification</p>
             <h1>
               {status === 'loading'
                 ? 'Verifying your email…'
@@ -105,7 +105,7 @@ export default function VerifyEmailPage() {
 
             <div className="stack" style={{ marginTop: 18 }}>
               <Link href="/profile" className="button">
-                Open My Profile →
+                Open My Profile
               </Link>
               <Link href="/login" className="button secondary">
                 Go to Sign In

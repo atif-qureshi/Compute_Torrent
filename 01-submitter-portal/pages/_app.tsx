@@ -14,7 +14,7 @@ export default function App({ Component, pageProps }: AppProps) {
   const isPublic = PUBLIC_PATHS.has(router.pathname)
 
   useEffect(() => {
-    const theme = localStorage.getItem('ct-theme') || 'dark'
+    const theme = localStorage.getItem('ct-theme') || 'light'
     document.documentElement.dataset.theme = theme
   }, [])
 

@@ -88,7 +88,7 @@ export default function AdminLayout({
           <Icon name="shield" size={20} />
         </span>
         <span>
-          ComputeTorrent<small>ADMIN CONSOLE</small>
+          ComputeTorrent<small>Admin console</small>
         </span>
       </Link>
 
@@ -123,7 +123,7 @@ export default function AdminLayout({
 
       <div className="sidebar-bottom">
         {overview?.system?.scheduler_paused && (
-          <div className="notice warning" style={{ padding: 10, marginBottom: 12, fontSize: 11 }}>
+          <div className="notice warning" style={{ padding: 10, marginBottom: 12, fontSize: 'var(--text-sm)' }}>
             <Icon name="pause" size={14} />
             <div>
               <strong>Scheduler paused</strong>
@@ -215,7 +215,6 @@ export default function AdminLayout({
         <main id="main-content" className="page-content">
           <div className="page-heading">
             <div>
-              <p className="eyebrow">COMPUTETORRENT CLUSTER CONTROL</p>
               <h1>{title}</h1>
               {subtitle && <p>{subtitle}</p>}
             </div>

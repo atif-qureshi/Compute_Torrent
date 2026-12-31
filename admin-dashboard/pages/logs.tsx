@@ -63,7 +63,7 @@ export default function LiveLogsPage() {
               status={streamPaused ? 'paused' : wsState}
               label={streamPaused ? 'Stream Paused' : wsState === 'connected' ? 'Streaming Live' : 'Polling Fallback'}
             />
-            <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: 12 }}>
+            <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: 'var(--text-sm)' }}>
               <input
                 type="checkbox"
                 checked={autoScroll}

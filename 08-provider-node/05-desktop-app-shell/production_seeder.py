@@ -543,22 +543,22 @@ class ComputeTorrentSeeder(ctk.CTk):
             widget.destroy()
 
         # ── Top toolbar bar ──────────────────────────────────────────────────
-        toolbar = ctk.CTkFrame(self, fg_color=ui.SURFACE, height=52)
+        toolbar = ctk.CTkFrame(self, fg_color=ui.SURFACE, height=60)
         toolbar.pack(fill="x")
         toolbar.pack_propagate(False)
 
         brand_frame = ctk.CTkFrame(toolbar, fg_color="transparent")
         brand_frame.pack(side="left", padx=(16, 8))
         ctk.CTkLabel(brand_frame, text="ComputeTorrent", text_color=ui.INK,
-                     font=("Segoe UI", 13, "bold")).pack(side="left")
+                     font=("Segoe UI", 16, "bold")).pack(side="left")
         curr_ver = provider_identity().get("petals_provider_build", "dev")
         ctk.CTkLabel(brand_frame, text=f"v{curr_ver}", text_color=ui.MUTED,
-                     font=("Segoe UI", 11)).pack(side="left", padx=(6, 0))
+                     font=("Segoe UI", 12)).pack(side="left", padx=(6, 0))
 
         # Update button (right side)
-        self.update_button = ctk.CTkButton(toolbar, text="Check for updates", width=180,
-                                            fg_color="#5750d5", hover_color="#4942be",
-                                            font=("Segoe UI", 12, "bold"),
+        self.update_button = ui.UpdateButton(toolbar, text="Check for updates", width=180, height=36, corner_radius=6,
+                                            fg_color=ui.PRIMARY, hover_color=ui.PRIMARY_HOVER,
+                                            font=("Segoe UI", 13, "bold"),
                                             command=self.update_clicked)
         self.update_button.pack(side="right", padx=12, pady=8)
 
@@ -569,10 +569,14 @@ class ComputeTorrentSeeder(ctk.CTk):
             text="Auto-update",
             variable=self._auto_install_var,
             command=self._toggle_auto_install,
-            font=("Segoe UI", 11),
+            font=("Segoe UI", 12),
             text_color=ui.MUTED,
             checkbox_width=16,
             checkbox_height=16,
+            border_width=2,
+            border_color=ui.OUTLINE,
+            fg_color=ui.PRIMARY,
+            hover_color=ui.PRIMARY_HOVER,
             width=105,
         )
         self._auto_install_check.pack(side="right", padx=(4, 4), pady=8)
@@ -582,22 +586,22 @@ class ComputeTorrentSeeder(ctk.CTk):
         init_color = ui.MUTED
         if self._last_update_notice:
             if self._last_update_notice.get("status") == "ok":
-                init_text = f"✅ Updated to v{self._last_update_notice.get('version', curr_ver)}"
+                init_text = f"Updated to v{self._last_update_notice.get('version', curr_ver)}"
                 init_color = ui.GREEN
             else:
-                init_text = f"⚠️ Previous update rolled back: {str(self._last_update_notice.get('error', ''))[:60]}"
+                init_text = f"Previous update rolled back: {str(self._last_update_notice.get('error', ''))[:60]}"
                 init_color = ui.WARNING
         self.update_notice = NoticeLabel(toolbar, text=init_text, text_color=init_color,
-                                          font=("Segoe UI", 11), wraplength=340, height=42)
+                                          font=("Segoe UI", 12), wraplength=340, height=42)
         self.update_notice.pack(side="left", padx=16)
 
         # ── Prominent update alert banner (hidden until update detected) ────
-        self._update_alert_banner = ctk.CTkFrame(self, fg_color="#fff7ed", border_width=1, border_color="#fb923c")
+        self._update_alert_banner = ctk.CTkFrame(self, fg_color=("#fcf3de", "#382c14"), corner_radius=0)
         self._update_alert_label = ctk.CTkLabel(
             self._update_alert_banner,
             text="",
-            text_color="#9a3412",
-            font=("Segoe UI", 12, "bold"),
+            text_color=ui.WARNING,
+            font=("Segoe UI", 13, "bold"),
             anchor="w",
         )
         self._update_alert_label.pack(side="left", padx=(16, 12), pady=8, fill="x", expand=True)
@@ -606,9 +610,9 @@ class ComputeTorrentSeeder(ctk.CTk):
             text="Download & Install Now",
             width=185,
             height=30,
-            fg_color="#ea580c",
-            hover_color="#c2410c",
-            font=("Segoe UI", 12, "bold"),
+            fg_color="#a85a08",
+            hover_color="#8a4906",
+            font=("Segoe UI", 13, "bold"),
             command=self.update_clicked,
         )
         self._update_alert_action.pack(side="right", padx=(8, 16), pady=6)
@@ -622,7 +626,7 @@ class ComputeTorrentSeeder(ctk.CTk):
             width=460, height=16,
             corner_radius=8,
             fg_color=ui.BORDER,
-            progress_color="#6366f1",
+            progress_color=ui.PRIMARY,
             mode="determinate",
         )
         self._update_progress_bar.set(0)
@@ -630,7 +634,7 @@ class ComputeTorrentSeeder(ctk.CTk):
 
         self._update_progress_label = ctk.CTkLabel(
             self._update_banner, text="0%  —  0.0 / 0.0 MB",
-            font=("Courier New", 11), text_color="#5750d5"
+            font=("Consolas", 12), text_color=ui.ACCENT
         )
         self._update_progress_label.pack(side="left", padx=(0, 16), pady=10)
 
@@ -1539,10 +1543,10 @@ class ComputeTorrentSeeder(ctk.CTk):
                     start_layer = data.get('stage', {}).get('start', 0)
                     end_layer = data.get('stage', {}).get('end', 0)
                     self.current_task = f"Petals: {model_id} (Layers {start_layer}–{end_layer})"
-                    self.update_task_info(f"🚀 Task Received: Serving {model_id} (Layers {start_layer}–{end_layer})")
+                    self.update_task_info(f"Task Received: Serving {model_id} (Layers {start_layer}–{end_layer})")
                     self.update_status(f"Serving layers {start_layer}–{end_layer} of {model_id}")
                     if hasattr(self, 'layer_label'):
-                        self.after(0, lambda: self.layer_label.configure(text=f"🟢 Active Task: Layers {start_layer}–{end_layer} assigned", text_color="#00d4ff"))
+                        self.after(0, lambda: self.layer_label.configure(text=f"Active Task: Layers {start_layer}–{end_layer} assigned", text_color="#00d4ff"))
                     await asyncio.to_thread(self.petals.start, data,
                         getattr(self, "active_coordinator_url", self.orchestrator_url), self.cpu_limit, self.memory_limit_gb)
                     self.profile.update(await asyncio.to_thread(self.petals.capabilities))
@@ -1565,7 +1569,7 @@ class ComputeTorrentSeeder(ctk.CTk):
                 self.profile['petals'] = self.petals.status(renew=False)
                 if not getattr(self.petals, "container", None):
                     self.current_task = None
-                    self.update_task_info("✅ Layer serving completed · Ready for next task")
+                    self.update_task_info("Layer serving completed · Ready for next task")
                     self.update_status("Connected")
                     if hasattr(self, 'layer_label'):
                         self.after(0, lambda: self.layer_label.configure(text="Layer sharing enabled · waiting for assignment", text_color="#7ce4bc"))
@@ -1576,7 +1580,7 @@ class ComputeTorrentSeeder(ctk.CTk):
                     return
                 task_id = data.get("task_id")
                 self.current_task = task_id
-                self.update_task_info(f"📥 Task assigned: {task_id}")
+                self.update_task_info(f"Task assigned: {task_id}")
                 await self.execute_task(data)
             
             elif msg_type == "verdict_notice":
@@ -1604,26 +1608,26 @@ class ComputeTorrentSeeder(ctk.CTk):
             if task_data.get("require_cuda") and not rent_limits.whole_gpu(self.profile, self.gpu_limit_mib):
                 raise RuntimeError("This task needs a whole GPU, which this provider does not rent out")
             await self.send_status("queued", task_id, chunk_id=task_data.get("chunk_id"))
-            self.update_task_info(f"📥 Downloading: {task_id}")
+            self.update_task_info(f"Downloading: {task_id}")
             await self.send_status("downloading", task_id, chunk_id=task_data.get("chunk_id"))
             model_path = Path(os.environ["COMPUTETORRENT_MODELS_DIR"]) / task_data["model_name"] / task_data["model_file"]
             if not model_path.is_file():
                 await asyncio.to_thread(self.sync_client.download_from_swarm,
                     task_data.get("model_magnet_uri", ""), f"model-{task_data['model_name']}",
                     str(model_path.parent), task_data.get("model_sha256", ""), task_data["model_file"],
-                    lambda progress: self.update_task_info(f"📥 Model download: {progress}"))
+                    lambda progress: self.update_task_info(f"Model download: {progress}"))
             if task_data.get("adapter_file"):
                 adapter_path = model_path.parent / task_data["adapter_file"]
                 if not adapter_path.is_file():
                     await asyncio.to_thread(self.sync_client.download_from_swarm,
                         task_data.get("model_magnet_uri", ""), f"model-{task_data['model_name']}-adapter",
                         str(model_path.parent), task_data.get("model_sha256", ""), task_data["model_file"],
-                        lambda progress: self.update_task_info(f"📥 Model download: {progress}"))
+                        lambda progress: self.update_task_info(f"Model download: {progress}"))
             chunk_path = await asyncio.to_thread(self.sync_client.download_from_swarm,
                 task_data.get("swarm_id", ""), task_data.get("chunk_id", task_id),
                 str(self.sync_client.workspace / "workspace" / task_data.get("chunk_id", task_id)),
                 task_data.get("payload_sha256", ""),
-                progress_callback=lambda progress: self.update_task_info(f"📥 Task download: {progress}"))
+                progress_callback=lambda progress: self.update_task_info(f"Task download: {progress}"))
             payload = json.loads(chunk_path.read_text(encoding="utf-8"))
             task_data["prompt"] = payload["prompt"]
             task_data["cpu_limit"] = self.cpu_limit
@@ -1639,7 +1643,7 @@ class ComputeTorrentSeeder(ctk.CTk):
             await self.send_status("completed", task_id, chunk_id=task_data.get("chunk_id"))
             
             self.current_task = None
-            self.update_task_info("✅ Task completed! Waiting for next...")
+            self.update_task_info("Task completed! Waiting for next...")
             
         except Exception as e:
             self.update_task_info(f"❌ Task failed: {e}")

@@ -23,13 +23,13 @@ export function TrendChart({
   if (!data || !data.length) {
     return (
       <div className="chart-wrap">
-        <p style={{ fontSize: 12 }}>Collecting live telemetry samples…</p>
+        <p style={{ fontSize: 'var(--text-sm)' }}>Collecting live telemetry samples…</p>
       </div>
     )
   }
 
   const w = 640
-  const padL = 44
+  const padL = 60
   const padR = 16
   const padT = 14
   const padB = 28
@@ -79,7 +79,7 @@ export function TrendChart({
           return (
             <g key={frac}>
               <line x1={padL} y1={y} x2={w - padR} y2={y} stroke="var(--border)" strokeDasharray="3 3" />
-              <text x={padL - 6} y={y + 3} textAnchor="end" fontSize="9.5" fill="var(--muted)">
+              <text x={padL - 6} y={y + 3} textAnchor="end" fontSize="12" fill="var(--muted)">
                 {fmt(labelVal)}
               </text>
             </g>
@@ -106,10 +106,10 @@ export function TrendChart({
           )
         })}
 
-        <text x={padL} y={height - 6} fontSize="9.5" fill="var(--muted)">
+        <text x={padL} y={height - 6} fontSize="12" fill="var(--muted)">
           {firstTime}
         </text>
-        <text x={w - padR} y={height - 6} textAnchor="end" fontSize="9.5" fill="var(--muted)">
+        <text x={w - padR} y={height - 6} textAnchor="end" fontSize="12" fill="var(--muted)">
           {lastTime}
         </text>
       </svg>
@@ -129,7 +129,7 @@ export function DistributionBars({
         const pct = total > 0 ? Math.round((item.count / total) * 100) : 0
         return (
           <div key={item.label} style={{ marginBottom: 14 }}>
-            <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 12, marginBottom: 4 }}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 'var(--text-sm)', marginBottom: 4 }}>
               <span>{item.label}</span>
               <strong>
                 {item.count} <small>({pct}%)</small>

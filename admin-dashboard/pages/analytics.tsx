@@ -35,12 +35,12 @@ export default function AnalyticsPage() {
       <div className="metrics">
         <div className="metric">
           <div className="metric-label"><span>Aggregate Download</span></div>
-          <div className="metric-value" style={{ fontSize: 24 }}>{formatBps(overview?.bandwidth?.aggregate_download_bps)}</div>
+          <div className="metric-value compact">{formatBps(overview?.bandwidth?.aggregate_download_bps)}</div>
           <small>Active weight &amp; reported NIC download</small>
         </div>
         <div className="metric">
           <div className="metric-label"><span>Aggregate Upload</span></div>
-          <div className="metric-value" style={{ fontSize: 24 }}>{formatBps(overview?.bandwidth?.aggregate_upload_bps)}</div>
+          <div className="metric-value compact">{formatBps(overview?.bandwidth?.aggregate_upload_bps)}</div>
           <small>Reported provider upload rate</small>
         </div>
         <div className="metric">
@@ -61,8 +61,8 @@ export default function AnalyticsPage() {
             data={bwHistory}
             unit=" KB/s"
             series={[
-              { key: 'dl_kbps', label: 'Download (KB/s)', color: '#5750d5' },
-              { key: 'ul_kbps', label: 'Upload (KB/s)', color: '#13775e' },
+              { key: 'dl_kbps', label: 'Download (KB/s)', color: 'var(--chart-1)' },
+              { key: 'ul_kbps', label: 'Upload (KB/s)', color: 'var(--chart-2)' },
             ]}
           />
         </Section>
@@ -71,10 +71,10 @@ export default function AnalyticsPage() {
           <TrendChart
             data={history}
             series={[
-              { key: 'online_devices', label: 'Online Devices', color: '#5750d5' },
-              { key: 'active_tasks', label: 'Active Tasks', color: '#13775e' },
-              { key: 'queued_tasks', label: 'Queued Tasks', color: '#c79212' },
-              { key: 'failed_tasks', label: 'Failed Tasks', color: '#b13e42' },
+              { key: 'online_devices', label: 'Online Devices', color: 'var(--chart-1)' },
+              { key: 'active_tasks', label: 'Active Tasks', color: 'var(--chart-2)' },
+              { key: 'queued_tasks', label: 'Queued Tasks', color: 'var(--chart-3)' },
+              { key: 'failed_tasks', label: 'Failed Tasks', color: 'var(--chart-4)' },
             ]}
           />
         </Section>
@@ -119,11 +119,11 @@ export default function AnalyticsPage() {
         <Section title="Task Status Distribution" note="Breakdown across all GGUF and distributed Transformer jobs.">
           <DistributionBars
             items={[
-              { label: 'Queued', count: dist.queued ?? 0, color: '#c79212' },
-              { label: 'Processing', count: dist.processing ?? 0, color: '#5750d5' },
-              { label: 'Verifying', count: dist.verifying ?? 0, color: '#3b82f6' },
-              { label: 'Completed', count: dist.completed ?? 0, color: '#13775e' },
-              { label: 'Failed / Cancelled', count: (dist.failed ?? 0) + (dist.cancelled ?? 0), color: '#b13e42' },
+              { label: 'Queued', count: dist.queued ?? 0, color: 'var(--chart-3)' },
+              { label: 'Processing', count: dist.processing ?? 0, color: 'var(--chart-1)' },
+              { label: 'Verifying', count: dist.verifying ?? 0, color: 'var(--chart-5)' },
+              { label: 'Completed', count: dist.completed ?? 0, color: 'var(--chart-2)' },
+              { label: 'Failed / Cancelled', count: (dist.failed ?? 0) + (dist.cancelled ?? 0), color: 'var(--chart-4)' },
             ]}
           />
         </Section>

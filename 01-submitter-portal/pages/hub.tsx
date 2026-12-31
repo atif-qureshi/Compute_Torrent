@@ -44,13 +44,13 @@ export default function AccessHub() {
       subtitle="Role-tailored software downloads, pre-configured Docker worker setup, and direct portal entry."
       actions={
         <Link className="button" href={canUseInference ? '/inference' : '/nodes'}>
-          {canUseInference ? 'Open Model Studio →' : 'View Network Nodes →'}
+          {canUseInference ? 'Open Model Studio' : 'View Network Nodes'}
         </Link>
       }
     >
       <div className="hero-strip">
         <div>
-          <p className="eyebrow">AUTHENTICATED ACCOUNT · {(user?.role_label || role).toUpperCase()}</p>
+          <p className="eyebrow">Your account</p>
           <h2>Welcome, {user?.name || 'ComputeTorrent Member'}.</h2>
           <p>
             Signed in as <strong>{user?.email}</strong>.{' '}
@@ -96,7 +96,7 @@ export default function AccessHub() {
                 </div>
               )}
             </div>
-            <p style={{ fontSize: 11, marginTop: 10 }}>
+            <p style={{ fontSize: 'var(--text-sm)', marginTop: 10 }}>
               Coordinator WebSocket endpoint: <code className="mono">{dockerData?.coordinator_url || 'ws://127.0.0.1:8001/ws/seeder'}</code>
             </p>
           </div>
@@ -197,11 +197,11 @@ export default function AccessHub() {
 
           <div className="hub-card-actions">
             <Link href="/workspace" className="button">
-              Launch Web Portal →
+              Launch Web Portal
             </Link>
             {canUseInference && (
               <Link href="/models" className="text-link">
-                Upload &amp; configure private models →
+                Upload &amp; configure private models
               </Link>
             )}
           </div>

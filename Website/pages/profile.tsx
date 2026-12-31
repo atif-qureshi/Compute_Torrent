@@ -398,7 +398,7 @@ export default function ProfilePage() {
                   />
                   <div style={{ flex: 1, minWidth: 0 }}>
                     <strong>Profile photo</strong>
-                    <p style={{ fontSize: 11, marginTop: 2 }}>
+                    <p style={{ fontSize: 'var(--text-sm)', marginTop: 2 }}>
                       PNG, JPEG, WebP, or GIF up to 3 MB. Saved permanently on your workspace host.
                     </p>
                     <div className="inline-actions" style={{ marginTop: 10 }}>
@@ -508,7 +508,7 @@ export default function ProfilePage() {
                   </div>
 
                   <div className="form-actions">
-                    <span style={{ fontSize: 11, color: 'var(--muted)' }}>Changes apply immediately across all tabs.</span>
+                    <span style={{ fontSize: 'var(--text-sm)', color: 'var(--muted)' }}>Changes apply immediately across all tabs.</span>
                     <button type="submit" className="button" disabled={profileSaving}>
                       {profileSaving ? 'Saving…' : 'Save profile changes'}
                     </button>
@@ -605,7 +605,7 @@ export default function ProfilePage() {
                   </label>
 
                   <div className="form-actions">
-                    <Link href="/forgot-password" className="text-link" style={{ fontSize: 11 }}>
+                    <Link href="/forgot-password" className="text-link" style={{ fontSize: 'var(--text-sm)' }}>
                       Forgot current password?
                     </Link>
                     <button type="submit" className="button secondary" disabled={pwSaving}>
@@ -625,7 +625,7 @@ export default function ProfilePage() {
             <div className="panel-body">
               {canUseNodeToken ? (
                 <>
-                  <p style={{ fontSize: 12, marginBottom: 12 }}>
+                  <p style={{ fontSize: 'var(--text-sm)', marginBottom: 12 }}>
                     Keep this token private. Every provider enrolled with this token appears exclusively under your isolated workspace.
                   </p>
                   <div className="copy-line">
@@ -664,7 +664,7 @@ export default function ProfilePage() {
                     </div>
                   )}
                   {tokenNotice && (
-                    <p role="status" style={{ fontSize: 11, color: 'var(--green)', marginTop: 10 }}>
+                    <p role="status" style={{ fontSize: 'var(--text-sm)', color: 'var(--green)', marginTop: 10 }}>
                       {tokenNotice}
                     </p>
                   )}

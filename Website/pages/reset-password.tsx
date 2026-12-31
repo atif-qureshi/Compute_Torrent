@@ -59,12 +59,12 @@ export default function ResetPasswordPage() {
               <Icon name="model" size={20} />
             </span>
             <span>
-              ComputeTorrent<small>ACCOUNT RECOVERY</small>
+              ComputeTorrent<small>Account recovery</small>
             </span>
           </Link>
           <div>
-            <p className="eyebrow" style={{ color: '#c0baff' }}>
-              CHOOSE NEW PASSWORD
+            <p className="eyebrow">
+              Choose new password
             </p>
             <h1>
               Fresh credentials.
@@ -76,14 +76,14 @@ export default function ResetPasswordPage() {
               nodes, and workspace history.
             </p>
           </div>
-          <small style={{ color: '#b9c0d4' }}>
+          <small>
             <Link href="/login">← Back to sign in</Link>
           </small>
         </section>
 
         <section className="login-form">
           <div style={{ width: 390 }}>
-            <p className="eyebrow">RESET PASSWORD</p>
+            <p className="eyebrow">Reset password</p>
             <h1>Set a new password</h1>
             <p>Enter your new workspace password below.</p>
 
@@ -97,7 +97,7 @@ export default function ResetPasswordPage() {
                   </div>
                 </div>
                 <Link href="/login" className="button">
-                  Sign in with new password →
+                  Sign in with new password
                 </Link>
               </>
             ) : (
@@ -154,7 +154,7 @@ export default function ResetPasswordPage() {
                   </label>
 
                   <button className="button" disabled={loading || !token} type="submit">
-                    {loading ? 'Updating password…' : 'Reset password →'}
+                    {loading ? 'Updating password…' : 'Reset password'}
                   </button>
                 </form>
 
@@ -163,7 +163,7 @@ export default function ResetPasswordPage() {
                     Request new link
                   </Link>
                   <Link className="text-link" href="/login">
-                    Back to login →
+                    Back to login
                   </Link>
                 </div>
               </>

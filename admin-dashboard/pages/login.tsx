@@ -51,11 +51,11 @@ export default function AdminLogin() {
               <Icon name="shield" size={20} />
             </span>
             <span>
-              ComputeTorrent<small>ADMIN CONSOLE</small>
+              ComputeTorrent<small>Admin console</small>
             </span>
           </div>
           <div>
-            <p className="eyebrow" style={{ color: '#c0baff' }}>
+            <p className="eyebrow">
               CLUSTER OPERATIONS &amp; TELEMETRY
             </p>
             <h1>
@@ -68,14 +68,14 @@ export default function AdminLogin() {
               verification verdicts, network health, and execution logs.
             </p>
           </div>
-          <small style={{ color: '#b9c0d4' }}>
+          <small>
             Protected session · Backend-verified credentials · Dedicated Admin Console
           </small>
         </section>
 
         <section className="login-form">
           <div>
-            <p className="eyebrow">ADMINISTRATOR ACCESS</p>
+            <p className="eyebrow">Administrator access</p>
             <h1>Sign in to Admin</h1>
             <p>Authenticate with the administrator credentials configured on the coordinator host.</p>
 
@@ -117,7 +117,7 @@ export default function AdminLogin() {
               )}
 
               <button type="submit" className="button" disabled={loading}>
-                {loading ? 'Signing in…' : 'Sign in to Admin Console →'}
+                {loading ? 'Signing in…' : 'Sign in to Admin Console'}
               </button>
             </form>
           </div>

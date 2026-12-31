@@ -57,7 +57,7 @@ export default function Monitoring() {
                     </div>
                     <div className="grid-equal" style={{ marginTop: 15 }}>
                       <div>
-                        <small>CPU LOAD · {typeof p.cpu_load_pct === 'number' ? number(p.cpu_load_pct, 1) + '%' : 'NOT REPORTED'}</small>
+                        <small>CPU load · {typeof p.cpu_load_pct === 'number' ? number(p.cpu_load_pct, 1) + '%' : 'not reported'}</small>
                         {typeof p.cpu_load_pct === 'number' && (
                           <div className="resource-bar" role="meter" aria-label="CPU load" aria-valuemin={0} aria-valuemax={100} aria-valuenow={p.cpu_load_pct}>
                             <span style={{ width: `${Math.max(0, Math.min(100, p.cpu_load_pct))}%` }} />
@@ -65,7 +65,7 @@ export default function Monitoring() {
                         )}
                       </div>
                       <div>
-                        <small>RAM IN USE · {ram === null ? 'NOT REPORTED' : number(ram, 1) + '%'}</small>
+                        <small>RAM in use · {ram === null ? 'not reported' : number(ram, 1) + '%'}</small>
                         {ram !== null && (
                           <div className="resource-bar" role="meter" aria-label="RAM used" aria-valuemin={0} aria-valuemax={100} aria-valuenow={ram}>
                             <span style={{ width: `${ram}%` }} />
@@ -95,11 +95,11 @@ export default function Monitoring() {
               </div>
             ))}
             <div className="panel-body">
-              <p style={{ fontSize: 12 }}>
+              <p style={{ fontSize: 'var(--text-sm)' }}>
                 Control connectivity and model data routes are separate. Latency, bandwidth, and packet loss are not reported by this portal API.
               </p>
               <Link className="text-link" href="/settings">
-                Inspect network configuration →
+                Inspect network configuration
               </Link>
             </div>
           </Section>

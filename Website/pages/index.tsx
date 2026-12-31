@@ -15,11 +15,11 @@ type PublicStats = {
 
 export default function LandingPage({ sessionUser }: { sessionUser?: SessionUser | null }) {
   const [stats, setStats] = useState<PublicStats | null>(null)
-  const [theme, setTheme] = useState<'dark' | 'light'>('dark')
+  const [theme, setTheme] = useState<'dark' | 'light'>('light')
 
   useEffect(() => {
-    const current = (document.documentElement.dataset.theme || localStorage.getItem('ct-theme') || 'dark') as 'dark' | 'light'
-    setTheme(current === 'light' ? 'light' : 'dark')
+    const current = (document.documentElement.dataset.theme || localStorage.getItem('ct-theme') || 'light') as 'dark' | 'light'
+    setTheme(current === 'dark' ? 'dark' : 'light')
     fetch('/api/public-stats')
       .then((r) => (r.ok ? r.json() : null))
       .then((d) => d && setStats(d))
@@ -51,7 +51,7 @@ export default function LandingPage({ sessionUser }: { sessionUser?: SessionUser
             <Icon name="model" size={20} />
           </span>
           <span>
-            ComputeTorrent<small>PEER-TO-PEER AI NETWORK</small>
+            ComputeTorrent<small>Peer-to-peer AI network</small>
           </span>
         </Link>
 
@@ -80,7 +80,7 @@ export default function LandingPage({ sessionUser }: { sessionUser?: SessionUser
                 Download Hub
               </Link>
               <Link href="/workspace" className="button">
-                Launch Portal →
+                Launch Portal
               </Link>
             </>
           ) : (
@@ -89,7 +89,7 @@ export default function LandingPage({ sessionUser }: { sessionUser?: SessionUser
                 Login
               </Link>
               <Link href="/register" className="button">
-                Register →
+                Register
               </Link>
             </>
           )}
@@ -99,13 +99,6 @@ export default function LandingPage({ sessionUser }: { sessionUser?: SessionUser
       <main className="public-main">
         <section className="landing-hero">
           <div className="landing-hero-copy">
-            <div className="inline-actions" style={{ marginBottom: 12 }}>
-              <span className="badge attention">
-                <span className="badge-dot" />
-                {sessionUser ? 'Authenticated Session Active' : 'Portal & Downloads Locked · Registration Required'}
-              </span>
-            </div>
-            <p className="eyebrow">DECENTRALIZED PEER-TO-PEER AI INFERENCE</p>
             <h1>Distributed model inference across shared compute nodes.</h1>
             <p>
               ComputeTorrent connects volunteer desktops and Docker worker nodes into a unified peer-to-peer inference fabric.
@@ -116,7 +109,7 @@ export default function LandingPage({ sessionUser }: { sessionUser?: SessionUser
               {sessionUser ? (
                 <>
                   <Link href="/hub" className="button">
-                    Open Access &amp; Download Hub →
+                    Open Access &amp; Download Hub
                   </Link>
                   <Link href="/workspace" className="button secondary">
                     Enter Web Portal
@@ -125,7 +118,7 @@ export default function LandingPage({ sessionUser }: { sessionUser?: SessionUser
               ) : (
                 <>
                   <Link href="/register" className="button">
-                    Register Account &amp; Choose Role →
+                    Register Account &amp; Choose Role
                   </Link>
                   <Link href="/login" className="button secondary">
                     Login to Workspace
@@ -133,58 +126,45 @@ export default function LandingPage({ sessionUser }: { sessionUser?: SessionUser
                 </>
               )}
             </div>
-            <p style={{ fontSize: 12, marginTop: 14, color: 'var(--muted)' }}>
+            <p className="landing-note">
               Users must register and log in before downloading the Desktop Application, generating Docker worker configs, or entering the Web Portal.
             </p>
           </div>
 
-          <div className="panel" style={{ marginBottom: 0 }}>
-            <div className="section-head">
+          <div className="network-now">
+            <h2>The network right now</h2>
+            <dl>
               <div>
-                <h2>Live Network Telemetry</h2>
-                <p>Aggregate hardware capacity across online compute nodes</p>
+                <dt>Nodes online</dt>
+                <dd>{stats ? stats.online_nodes : '—'}</dd>
               </div>
-              <span className={`badge ${stats && stats.online_nodes > 0 ? 'positive' : 'neutral'}`}>
-                <span className="badge-dot" />
-                {stats ? `${stats.online_nodes} online` : 'Network ready'}
-              </span>
+              <div>
+                <dt>Nodes registered</dt>
+                <dd>{stats ? stats.total_nodes : '—'}</dd>
+              </div>
+              <div>
+                <dt>Shared RAM</dt>
+                <dd>{stats ? `${stats.total_ram_gb} GB` : '—'}</dd>
+              </div>
+              <div>
+                <dt>Shared GPU memory</dt>
+                <dd>{stats ? `${stats.total_vram_gb} GB` : '—'}</dd>
+              </div>
+            </dl>
+            <p>How one model is split across two nodes</p>
+            <div className="layer-bar" aria-label="Example: a 24-layer model split across two nodes">
+              <span style={{ flex: 1 }}>Embed</span>
+              <span style={{ flex: 2.4 }}>Node A, 0–11</span>
+              <span style={{ flex: 2.4 }}>Node B, 12–23</span>
+              <span style={{ flex: 1 }}>Output</span>
             </div>
-            <div className="panel-body">
-              <div className="grid-equal" style={{ gap: 12, marginBottom: 18 }}>
-                <div className="metric" style={{ padding: 14 }}>
-                  <div className="metric-label">Active Nodes</div>
-                  <div className="metric-value" style={{ fontSize: 24 }}>
-                    {stats ? stats.online_nodes : '—'}
-                  </div>
-                  <small>{stats ? `${stats.total_nodes} registered peers` : 'Checking coordinator'}</small>
-                </div>
-                <div className="metric" style={{ padding: 14 }}>
-                  <div className="metric-label">Shared Pool</div>
-                  <div className="metric-value" style={{ fontSize: 24 }}>
-                    {stats ? `${stats.total_ram_gb} GB` : '—'}
-                  </div>
-                  <small>{stats ? `${stats.total_vram_gb} GB GPU VRAM online` : 'RAM & VRAM pool'}</small>
-                </div>
-              </div>
-
-              <div className="layer-bar" aria-label="Pipeline topology">
-                <span style={{ flex: 1 }}>Embed</span>
-                <span style={{ flex: 2 }}>Node A · L0–11</span>
-                <span style={{ flex: 2 }}>Node B · L12–23</span>
-                <span style={{ flex: 1 }}>LM Head</span>
-              </div>
-
-              <div className="selection-note" style={{ marginBottom: 0 }}>
-                Shared telemetry exposes only hardware capacity, latency, and online state. Private models, weights, and prompts never appear in network views.
-              </div>
-            </div>
+            <p>Only hardware and online status are public. Models and prompts never appear here.</p>
           </div>
         </section>
 
         <section id="features" className="landing-section">
           <div className="landing-section-head">
             <div>
-              <p className="eyebrow">CORE CAPABILITIES</p>
               <h2>Unified desktop, Docker, and portal architecture</h2>
             </div>
             <span className="badge neutral">Petals + WebTorrent + FastAPI</span>
@@ -240,14 +220,12 @@ export default function LandingPage({ sessionUser }: { sessionUser?: SessionUser
         <section id="roles" className="landing-section">
           <div className="landing-section-head">
             <div>
-              <p className="eyebrow">ROLE-BASED ACCESS CONTROL</p>
               <h2>Choose your role during registration</h2>
             </div>
           </div>
 
           <div className="role-grid">
             <article className="role-card">
-              <span className="badge positive">Role 01</span>
               <h3>Model Requester</h3>
               <p>Designed for AI builders and researchers running private models across the shared compute pool.</p>
               <ul className="check-list">
@@ -258,7 +236,6 @@ export default function LandingPage({ sessionUser }: { sessionUser?: SessionUser
             </article>
 
             <article className="role-card">
-              <span className="badge attention">Role 02</span>
               <h3>Worker Node</h3>
               <p>Designed for contributors dedicating desktop or server GPU/CPU capacity to the peer network.</p>
               <ul className="check-list">
@@ -269,7 +246,6 @@ export default function LandingPage({ sessionUser }: { sessionUser?: SessionUser
             </article>
 
             <article className="role-card">
-              <span className="badge neutral">Role 03</span>
               <h3>Full Node</h3>
               <p>Complete platform access combining private model inference with worker node contribution.</p>
               <ul className="check-list">
@@ -281,44 +257,34 @@ export default function LandingPage({ sessionUser }: { sessionUser?: SessionUser
           </div>
         </section>
 
-        <section id="workflow" className="panel">
-          <div className="section-head">
+        <section id="workflow" className="landing-section">
+          <div className="landing-section-head">
             <div>
-              <h2>Authenticated Access Flow</h2>
-              <p>Portal &amp; downloads remain locked until you register and sign in</p>
+              <h2>How access works</h2>
+              <p>The portal and downloads stay locked until you register and sign in.</p>
             </div>
-            <div className="inline-actions">
-              {sessionUser ? (
-                <Link href="/hub" className="button">
-                  Open Hub →
-                </Link>
-              ) : (
-                <Link href="/register" className="button">
-                  Register to Unlock →
-                </Link>
-              )}
-            </div>
+            <Link href={sessionUser ? '/hub' : '/register'} className="button">
+              {sessionUser ? 'Open Download Hub' : 'Create an account'}
+            </Link>
           </div>
-          <div className="panel-body">
-            <ol className="steps" style={{ borderBottom: 0, padding: 0 }}>
-              <li className="current">
-                <span>1</span>
-                Register &amp; choose a role
-              </li>
-              <li>
-                <span>2</span>
-                Access Download Hub &amp; Node Token
-              </li>
-              <li>
-                <span>3</span>
-                Launch Isolated Web Portal
-              </li>
-            </ol>
-          </div>
+          <ol className="steps">
+            <li>
+              <span>1</span>
+              Register and choose a role
+            </li>
+            <li>
+              <span>2</span>
+              Get your downloads and node token
+            </li>
+            <li>
+              <span>3</span>
+              Open your private workspace
+            </li>
+          </ol>
         </section>
       </main>
 
-      <footer className="page-footer" style={{ maxWidth: 1280, width: '100%', margin: '0 auto', padding: '22px 36px 36px' }}>
+      <footer className="page-footer">
         <span>ComputeTorrent · Peer-to-peer AI inference network</span>
         <span>{sessionUser ? `Signed in as ${sessionUser.email}` : 'Authentication required for portal & downloads'}</span>
       </footer>
