@@ -93,7 +93,6 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
         with patch.object(control, "manager", manager), patch.object(control, "DB_AVAILABLE", False), \
                 patch.dict(control.MOCK_SEEDER_CREDENTIALS,
                            node=hashlib.sha256(b"fixture").hexdigest()), \
-                patch.object(control, "allocate_pending_tasks", new=AsyncMock()), \
                 patch.object(control, "handle_seeder_message", new=AsyncMock()) as handler:
             await control.websocket_seeder(old)
             handler.assert_not_called()
@@ -121,8 +120,7 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
                     message["network_mode"] = reported
                 ws.receive_text.side_effect = [json.dumps(message), control.WebSocketDisconnect()]
                 with patch.object(control, "manager", manager), patch.object(control, "DB_AVAILABLE", False), \
-                     patch.dict(control.MOCK_SEEDER_CREDENTIALS, node=hashlib.sha256(b"fixture").hexdigest()), \
-                     patch.object(control, "allocate_pending_tasks", new=AsyncMock()):
+                     patch.dict(control.MOCK_SEEDER_CREDENTIALS, node=hashlib.sha256(b"fixture").hexdigest()):
                     await control.websocket_seeder(ws)
                 ack = json.loads(ws.send_text.call_args_list[0].args[0])
                 self.assertEqual(ack["type"], "register_ack")

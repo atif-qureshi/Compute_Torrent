@@ -21,7 +21,7 @@ import time
 ROOT = Path(__file__).resolve().parents[1]
 TESTS = ROOT / "12-testing-validation"
 WEB_APPS = ("Website", "01-submitter-portal", "admin-dashboard")
-NODE_PACKAGES = (*WEB_APPS, "07-network-layer", "08-provider-node/04-webtorrent-sync")
+NODE_PACKAGES = (*WEB_APPS,)
 PETALS_IMAGE = os.getenv("COMPUTETORRENT_TEST_PETALS_IMAGE", "computetorrent-petals-gateway:local")
 # Entirely, or for this one test, in the Petals image: they import hivemind.
 IN_PETALS = {"test_stage_recovery.py": None, "test_transfer_compression.py": None, "test_live_telemetry_and_network.py":

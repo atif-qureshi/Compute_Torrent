@@ -73,7 +73,7 @@ export default function TasksPage() {
   return (
     <AdminLayout
       title="Task & Execution Monitoring"
-      subtitle="Track GGUF prompt chunks and distributed Petals Transformer layer jobs, verification verdicts, and queue health."
+      subtitle="Track distributed Petals Transformer layer jobs, route proofs, and queue health."
       actions={
         <button className="button secondary" onClick={() => void refreshAll()}>
           Refresh Tasks
@@ -117,7 +117,7 @@ export default function TasksPage() {
         </div>
       </div>
 
-      <Section title="Execution Queue &amp; History" note="Unified stream of GGUF inference tasks and distributed Transformer layer pipelines.">
+      <Section title="Execution Queue &amp; History" note="Live stream of distributed Transformer layer pipelines.">
         <Toolbar
           query={query}
           setQuery={(v) => {
@@ -170,7 +170,7 @@ export default function TasksPage() {
                         <strong>{t.model_name || 'Unnamed model'}</strong>
                         <small className="mono">{t.task_id}</small>
                       </td>
-                      <td>{t.task_type === 'distributed_layers' ? 'Distributed Layers' : 'GGUF Chunk'}</td>
+                      <td>Distributed Layers</td>
                       <td>
                         {t.plan?.length ? (
                           <span>
@@ -238,7 +238,7 @@ export default function TasksPage() {
             </div>
 
             <dl className="detail-grid" style={{ marginBottom: 20 }}>
-              <div><dt>Task Type</dt><dd>{selected.task_type === 'distributed_layers' ? 'Distributed Transformer Layers' : 'GGUF Chunk Inference'}</dd></div>
+              <div><dt>Task Type</dt><dd>Distributed Transformer Layers</dd></div>
               <div><dt>Raw Backend Status</dt><dd>{selected.status}</dd></div>
               <div><dt>Duration</dt><dd>{selected.duration_seconds != null ? `${selected.duration_seconds}s` : 'N/A'}</dd></div>
               <div><dt>Verification</dt><dd>{selected.verification || 'N/A'}</dd></div>

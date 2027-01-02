@@ -38,8 +38,6 @@ if (-not $SkipTests) {
     & (Join-Path $PSScriptRoot 'run_all_checks.ps1') -Only secrets, syntax, tests
     if ($LASTEXITCODE -ne 0) { throw 'Checks failed; nothing was built.' }
 }
-Push-Location (Join-Path $Root '08-provider-node\04-webtorrent-sync')
-try { & npm ci --omit=dev --no-audit --no-fund; if ($LASTEXITCODE -ne 0) { throw 'npm ci failed' } } finally { Pop-Location }
 
 if ($BuildOnly) {
     & powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $Shell 'build_installer.ps1') -SkipDependencies -Clean

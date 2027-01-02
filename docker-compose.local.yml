@@ -31,8 +31,6 @@ services:
     depends_on:
       postgres:
         condition: service_healthy
-      swarm:
-        condition: service_started
     environment:
       DATABASE_URL: postgresql://postgres:${POSTGRES_PASSWORD}@postgres:5432/computetorrent
       COMPUTETORRENT_API_TOKEN: ${COMPUTETORRENT_API_TOKEN}
@@ -50,10 +48,6 @@ services:
       COMPUTETORRENT_RESUME_WAIT_SECONDS: ${COMPUTETORRENT_RESUME_WAIT_SECONDS:-180}
       COMPUTETORRENT_ENABLE_DOCS: ${COMPUTETORRENT_ENABLE_DOCS:-false}
       COMPUTETORRENT_GEOIP_LOOKUP: ${COMPUTETORRENT_GEOIP_LOOKUP:-false}
-      COMPUTETORRENT_LLAMA_IMAGE: ${COMPUTETORRENT_LLAMA_IMAGE:-ghcr.io/ggml-org/llama.cpp:light@sha256:69337ffb6868489ecb2dcd1f4f72e39c08b156c9bce1ea591bce516031251d64}
-      COMPUTETORRENT_LLAMA_CUDA_IMAGE: ${COMPUTETORRENT_LLAMA_CUDA_IMAGE:-ghcr.io/ggml-org/llama.cpp:full-cuda@sha256:0b128dd215ced0b1ba7e1dd5d8c92ed969c5c5098462faf33b62eca46b6a2881}
-      COMPUTETORRENT_SWARM_URL: http://swarm:4001
-      COMPUTETORRENT_SWARM_DATA: /data
       COMPUTETORRENT_PETALS_URL: http://petals:8002
       COMPUTETORRENT_JOB_DATA: /data/distributed
       COMPUTETORRENT_PLANNER: ${COMPUTETORRENT_PLANNER:-auto}
@@ -87,33 +81,8 @@ services:
     volumes:
       - ./runtime/swarm:/data
       - ./runtime/provider-updates:/data/provider-updates:ro
-      - ./orchestrator/app/models.json:/app/app/models.json
     ports:
       - "${COMPUTETORRENT_BIND_IP:-127.0.0.1}:8001:8001"
-    networks:
-      - computetorrent
-    restart: unless-stopped
-
-  swarm:
-    security_opt: [no-new-privileges:true]
-    cap_drop: [ALL]
-    cap_add: [DAC_OVERRIDE]
-    build:
-      context: ./07-network-layer
-      dockerfile: Dockerfile
-    container_name: computetorrent-swarm
-    environment:
-      SWARM_DATA_DIR: /data
-      WEBTORRENT_TRACKERS: ${WEBTORRENT_TRACKERS:-wss://tracker.openwebtorrent.com,wss://tracker.webtorrent.dev}
-      LIBP2P_PORT: 9100
-      LIBP2P_ADVERTISE_HOST: ${COMPUTETORRENT_LIBP2P_ADVERTISE_HOST:-127.0.0.1}
-    volumes:
-      - ./runtime/swarm:/data
-    ports:
-      - "127.0.0.1:4001:4001"
-      - "${COMPUTETORRENT_LIBP2P_BIND_IP:-127.0.0.1}:9100:9100/tcp"
-    expose:
-      - "4001"
     networks:
       - computetorrent
     restart: unless-stopped

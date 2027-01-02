@@ -117,7 +117,7 @@ export default function AccessHub() {
             <h3>Desktop Application</h3>
             <p>
               Download the current signed Windows provider app (<code className="mono">ComputeTorrent_Seeder.exe</code>). It is the same build that installed apps update to.
-              Includes hardware profiler, Docker sandbox, and WebTorrent/Petals runtime shell.
+              Includes hardware profiler, Docker sandbox, and distributed Petals layer-serving runtime.
             </p>
           </div>
 

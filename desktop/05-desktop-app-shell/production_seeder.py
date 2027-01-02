@@ -34,7 +34,6 @@ import urllib.request
 import urllib.error
 from urllib.parse import urlsplit, urlunsplit
 from pathlib import Path
-from inference_runtime import run_inference
 from petals_control import PetalsControl, provider_identity
 from provider_update import (
     check_update,
@@ -45,18 +44,6 @@ from provider_update import (
     stage_update,
 )
 from hardware_details import details as hardware_details, gpu_telemetry
-
-_SYNC_SRC = Path(__file__).resolve().parents[1] / "04-webtorrent-sync" / "src"
-sys.path.insert(0, str(_SYNC_SRC))
-from webtorrent_client import WebTorrentClient
-
-if getattr(sys, "frozen", False):
-    bundle_root = Path(sys._MEIPASS)
-    os.environ.setdefault("COMPUTETORRENT_WEBTORRENT_HELPER", str(bundle_root / "webtorrent" / "webtorrent_helper.mjs"))
-    os.environ.setdefault("COMPUTETORRENT_LIBP2P_HELPER", str(bundle_root / "webtorrent" / "libp2p_peer.mjs"))
-    node_binary = bundle_root / "node.exe"
-    if node_binary.is_file():
-        os.environ.setdefault("COMPUTETORRENT_NODE", str(node_binary))
 
 def _detect_active_lan_ip():
     virtual_tokens = (
@@ -270,12 +257,6 @@ class ComputeTorrentSeeder(ctk.CTk):
         self.settings.pop("enrollment_token", None)
         recent_work = self.settings.get("recent_work", [])
         self.recent_work = [item for item in recent_work if isinstance(item, dict)][-20:] if isinstance(recent_work, list) else []
-        os.environ.setdefault("COMPUTETORRENT_MODELS_DIR", str(self.app_data / "models"))
-        self.sync_client = WebTorrentClient(str(self.app_data))
-        self.libp2p_process = None
-        self.libp2p_log = None
-        self.libp2p_helper = Path(os.getenv("COMPUTETORRENT_LIBP2P_HELPER", str(_SYNC_SRC / "libp2p_peer.mjs"))).resolve()
-        self.node_binary = os.getenv("COMPUTETORRENT_NODE", "node")
         self.node_id = self.settings.get("node_id")
         self.access_token = self.settings.get("access_token")
         self.orchestrator_url = self.settings.get("orchestrator_url")
@@ -1133,22 +1114,7 @@ class ComputeTorrentSeeder(ctk.CTk):
                 self.after(0, self.connection_finished)
 
     def stop_connection_resources(self):
-        try:
-            self.petals.stop()
-        finally:
-            process, self.libp2p_process = self.libp2p_process, None
-            try:
-                if process and process.poll() is None:
-                    process.terminate()
-                    try:
-                        process.wait(timeout=5)
-                    except subprocess.TimeoutExpired:
-                        process.kill()
-                        process.wait(timeout=5)
-            finally:
-                if self.libp2p_log:
-                    self.libp2p_log.close()
-                    self.libp2p_log = None
+        self.petals.stop()
 
     def connection_finished(self):
         self.connection_thread = None
@@ -1183,59 +1149,6 @@ class ComputeTorrentSeeder(ctk.CTk):
         else:
             cancel_if_idle()
 
-    def start_libp2p_peer(self):
-        """Join the optional LAN discovery/relay overlay (not the file data plane)."""
-        if self.libp2p_process and self.libp2p_process.poll() is None:
-            return
-        try:
-            parsed = urlsplit(self.orchestrator_url)
-            hostname = parsed.hostname
-            if not hostname:
-                raise ValueError("Coordinator URL has no host")
-            host_part = f"[{hostname}]" if ":" in hostname else hostname
-            scheme = "https" if parsed.scheme == "wss" else "http"
-            coordinator_port = f":{parsed.port}" if parsed.port else (":443" if scheme == "https" else ":80")
-            peer_info_url = f"{scheme}://{host_part}{coordinator_port}/api/network/bootstrap"
-            req = urllib.request.Request(peer_info_url, headers={
-                                "User-Agent": "ComputeTorrent-Provider/1.0"
-            })
-            with urllib.request.urlopen(req, timeout=10) as response:
-                peer_info = json.loads(response.read().decode("utf-8"))
-            bootstrap_address = peer_info.get("multiaddr")
-            if not isinstance(bootstrap_address, str) or "/p2p/" not in bootstrap_address:
-                raise RuntimeError("Coordinator did not provide a valid libp2p relay address")
-            if not self.libp2p_helper.is_file():
-                raise FileNotFoundError(f"libp2p helper is missing: {self.libp2p_helper}")
-            log_path = self.app_data / "libp2p.log"
-            if self.libp2p_log:
-                self.libp2p_log.close()
-            self.libp2p_log = log_path.open("a", encoding="utf-8")
-            offset = log_path.stat().st_size
-            self.libp2p_process = subprocess.Popen(
-                [self.node_binary, str(self.libp2p_helper), "join", bootstrap_address],
-                cwd=str(self.libp2p_helper.parent), stdin=subprocess.DEVNULL,
-                stdout=self.libp2p_log, stderr=self.libp2p_log,
-                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-            self.update_status("Joining libp2p LAN discovery and relay overlay…")
-            deadline = time.monotonic() + 8
-            with log_path.open("rb") as output:
-                output.seek(offset)
-                while time.monotonic() < deadline and not self.shutting_down:
-                    if self.libp2p_process.poll() is not None:
-                        raise RuntimeError("libp2p helper exited; see libp2p.log")
-                    line = output.readline()
-                    if line and b'"type":"libp2p_joined"' in line:
-                        mode_str = f" ({self.network_mode})" if hasattr(self, 'network_mode') and self.network_mode else ""
-                        self.update_status(f"Connected{mode_str}")
-                        return
-                    time.sleep(0.1)
-            if self.libp2p_process.poll() is None:
-                self.libp2p_process.terminate()
-            raise RuntimeError("libp2p helper did not confirm bootstrap")
-        except Exception as error:
-            if not self.is_connected:
-                self.update_status(f"Discovery overlay unavailable ({error})")
-
     def close_application(self, for_update=False):
         if self.shutting_down:
             return
@@ -1249,11 +1162,6 @@ class ComputeTorrentSeeder(ctk.CTk):
             except Exception:
                 pass
             self._update_check_timer = None
-        if self.libp2p_process and self.libp2p_process.poll() is None:
-            try:
-                self.libp2p_process.terminate()
-            except Exception:
-                pass
         if self.connection_thread is not None:
             self.connection_state = "Disconnecting"
             self.connection_note = "Closing for update…" if for_update else "Closing the connection and releasing local resources."
@@ -1373,8 +1281,6 @@ class ComputeTorrentSeeder(ctk.CTk):
                     retry_count = 0
                     self.set_connection_state("Registered", "The coordinator confirmed this provider.")
                     await self.handle_message(first)
-                    if overlay_task is None or overlay_task.done():
-                        overlay_task = asyncio.create_task(asyncio.to_thread(self.start_libp2p_peer))
                     
                     # Start heartbeat
                     heartbeat_task = asyncio.create_task(self.send_heartbeats(websocket))
@@ -1587,111 +1493,9 @@ class ComputeTorrentSeeder(ctk.CTk):
                     if hasattr(self, 'layer_label'):
                         self.after(0, lambda: self.layer_label.configure(text="Layer sharing enabled · waiting for assignment", text_color="#7ce4bc"))
                     self.after(1000, self._maybe_auto_install_update)
-            elif msg_type == "task_assign":
-                if self.paused:
-                    await self.send_status("failed", data.get("task_id"), "Provider is paused", data.get("chunk_id"))
-                    return
-                task_id = data.get("task_id")
-                self.current_task = task_id
-                self.update_task_info(f"Task assigned: {task_id}")
-                await self.execute_task(data)
-            
-            elif msg_type == "verdict_notice":
-                credits = data.get("credits_earned", 0)
-                self.credits_earned += credits
-                self.update_credits(self.credits_earned)
-                if data.get("verdict") == "verified":
-                    self.tasks_completed += 1
-                    self.update_tasks_count(self.tasks_completed)
-                item = {"task_id": data.get("task_id"), "chunk_id": data.get("chunk_id"),
-                        "verdict": data.get("verdict"), "credits": credits, "at": datetime.utcnow().isoformat()}
-                self.recent_work = [item, *self.recent_work][:20]
-                self.save_settings()
-                self.update_work_history()
-                self.update_task_info(f"{data.get('verdict', 'updated').title()} · {credits} credits")
                 
         except Exception as e:
             print(f"Message error: {e}")
-    
-    async def execute_task(self, task_data):
-        """Execute assigned task"""
-        task_id = task_data.get("task_id")
-        
-        try:
-            if task_data.get("require_cuda") and not rent_limits.whole_gpu(self.profile, self.gpu_limit_mib):
-                raise RuntimeError("This task needs a whole GPU, which this provider does not rent out")
-            await self.send_status("queued", task_id, chunk_id=task_data.get("chunk_id"))
-            self.update_task_info(f"Downloading: {task_id}")
-            await self.send_status("downloading", task_id, chunk_id=task_data.get("chunk_id"))
-            model_path = Path(os.environ["COMPUTETORRENT_MODELS_DIR"]) / task_data["model_name"] / task_data["model_file"]
-            if not model_path.is_file():
-                await asyncio.to_thread(self.sync_client.download_from_swarm,
-                    task_data.get("model_magnet_uri", ""), f"model-{task_data['model_name']}",
-                    str(model_path.parent), task_data.get("model_sha256", ""), task_data["model_file"],
-                    lambda progress: self.update_task_info(f"Model download: {progress}"))
-            if task_data.get("adapter_file"):
-                adapter_path = model_path.parent / task_data["adapter_file"]
-                if not adapter_path.is_file():
-                    await asyncio.to_thread(self.sync_client.download_from_swarm,
-                        task_data.get("model_magnet_uri", ""), f"model-{task_data['model_name']}-adapter",
-                        str(model_path.parent), task_data.get("model_sha256", ""), task_data["model_file"],
-                        lambda progress: self.update_task_info(f"Model download: {progress}"))
-            chunk_path = await asyncio.to_thread(self.sync_client.download_from_swarm,
-                task_data.get("swarm_id", ""), task_data.get("chunk_id", task_id),
-                str(self.sync_client.workspace / "workspace" / task_data.get("chunk_id", task_id)),
-                task_data.get("payload_sha256", ""),
-                progress_callback=lambda progress: self.update_task_info(f"Task download: {progress}"))
-            payload = json.loads(chunk_path.read_text(encoding="utf-8"))
-            task_data["prompt"] = payload["prompt"]
-            task_data["cpu_limit"] = self.cpu_limit
-            task_data["memory_limit_gb"] = self.memory_limit_gb
-            self.update_task_info(f"⚙️ Running: {task_id}")
-            await self.send_status("running", task_id, chunk_id=task_data.get("chunk_id"))
-            execution = await asyncio.to_thread(
-                run_inference,
-                task_data,
-                workspace_dir=str(self.app_data / "workspace" / "inference"),
-            )
-            await self.send_result(task_data, execution)
-            await self.send_status("completed", task_id, chunk_id=task_data.get("chunk_id"))
-            
-            self.current_task = None
-            self.update_task_info("Task completed! Waiting for next...")
-            
-        except Exception as e:
-            self.update_task_info(f"❌ Task failed: {e}")
-            await self.send_status("failed", task_id, str(e), task_data.get("chunk_id"))
-        finally:
-            if task_data.get("chunk_id"):
-                await asyncio.to_thread(self.sync_client.leave_swarm, task_data["chunk_id"])
-            self.current_task = None
-
-    async def send_status(self, state, task_id, reason=None, chunk_id=None):
-        """Send status update"""
-        if self.websocket:
-            message = {
-                "type": "status_update",
-                "task_id": task_id,
-                "state": state,
-                "chunk_id": chunk_id or f"{task_id}-chunk-0"
-            }
-            if reason:
-                message["reason"] = reason[:500]
-            await self.websocket.send(json.dumps(message))
-    
-    async def send_result(self, task_data, execution):
-        """Send result"""
-        if self.websocket:
-            task_id = task_data.get("task_id")
-            await self.websocket.send(json.dumps({
-                "type": "result_submit",
-                "task_id": task_id,
-                "chunk_id": task_data.get("chunk_id"),
-                "output_ref": "inline",
-                "output_hash": execution["output_hash"],
-                "output": execution["output"],
-                "metrics": {"run_seconds": execution["run_seconds"], "runtime_image": execution["runtime_image"], "model_sha256": execution["model_sha256"]}
-            }))
     
     def show_dashboard(self):
         render_dashboard(self)

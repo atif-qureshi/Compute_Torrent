@@ -10,7 +10,7 @@ import { dateText, request } from '../lib/portal'
 export default function PrivateModels() {
   const { models, user, refresh } = useData()
   const [name, setName] = useState('')
-  const [modelType, setModelType] = useState<'petals_hf' | 'gguf' | 'custom'>('petals_hf')
+  const [modelType, setModelType] = useState<'petals_hf' | 'custom'>('petals_hf')
   const [sourceId, setSourceId] = useState('')
   const [layers, setLayers] = useState(24)
   const [hiddenSize, setHiddenSize] = useState(1024)
@@ -45,7 +45,7 @@ export default function PrivateModels() {
         const notes = pick('description', 'notes')
         if (typeof displayName === 'string') setName(displayName)
         if (typeof identifier === 'string') setSourceId(identifier)
-        if (typeof type === 'string' && ['gguf', 'petals_hf', 'custom'].includes(type.toLowerCase())) setModelType(type.toLowerCase() as any)
+        if (typeof type === 'string' && ['petals_hf', 'custom'].includes(type.toLowerCase())) setModelType(type.toLowerCase() as any)
         if (layerCount !== undefined && Number.isFinite(Number(layerCount))) setLayers(Number(layerCount))
         if (width !== undefined && Number.isFinite(Number(width))) setHiddenSize(Number(width))
         if (typeof quant === 'string') setQuantization(quant)
@@ -60,55 +60,9 @@ export default function PrivateModels() {
     const base = file.name.replace(/\.[^.]+$/, '')
     if (!name.trim()) setName(base.replace(/[_-]+/g, ' '))
     if (!sourceId.trim()) setSourceId(file.name)
-    if (/\.gguf$/i.test(file.name)) {
-      setModelType('gguf')
-      try {
-        const bytes = new Uint8Array(await file.slice(0, Math.min(file.size, 1024 * 1024)).arrayBuffer())
-        const view = new DataView(bytes.buffer)
-        if (new TextDecoder().decode(bytes.slice(0, 4)) !== 'GGUF') throw new Error('Invalid GGUF header')
-        const version = view.getUint32(4, true)
-        let offset = 8
-        const tensors = view.getBigUint64(offset, true); offset += 8
-        const metadataCount = Number(view.getBigUint64(offset, true)); offset += 8
-        const readString = () => {
-          const length = Number(view.getBigUint64(offset, true)); offset += 8
-          const value = new TextDecoder().decode(bytes.slice(offset, offset + length)); offset += length
-          return value
-        }
-        const values: Record<string, any> = {}
-        for (let i = 0; i < metadataCount; i++) {
-          const key = readString(), type = view.getUint32(offset, true); offset += 4
-          const readValue = (t: number): any => {
-            if (t === 8) return readString()
-            if (t === 9) { const n = Number(view.getBigUint64(offset, true)); offset += 8; const itemType = view.getUint32(offset, true); offset += 4; return Array.from({length: Math.min(n, 128)}, () => readValue(itemType)) }
-            if (t === 0) { const v = view.getUint8(offset); offset += 1; return v }
-            if (t === 1) { const v = view.getInt8(offset); offset += 1; return v }
-            if (t === 2) { const v = view.getUint16(offset, true); offset += 2; return v }
-            if (t === 3) { const v = view.getInt16(offset, true); offset += 2; return v }
-            if (t === 4) { const v = view.getUint32(offset, true); offset += 4; return v }
-            if (t === 5) { const v = view.getInt32(offset, true); offset += 4; return v }
-            if (t === 6) { const v = view.getFloat32(offset, true); offset += 4; return v }
-            if (t === 7) { const v = view.getUint8(offset) !== 0; offset += 1; return v }
-            if (t === 10) { const v = Number(view.getBigUint64(offset, true)); offset += 8; return v }
-            if (t === 11) { const v = Number(view.getBigInt64(offset, true)); offset += 8; return v }
-            if (t === 12) { const v = view.getFloat64(offset, true); offset += 8; return v }
-            throw new Error('Unknown GGUF metadata type')
-          }
-          values[key] = readValue(type)
-        }
-        const arch = values['general.architecture']
-        const count = arch && values[`${arch}.block_count`]
-        const width = arch && values[`${arch}.embedding_length`]
-        if (count) setLayers(Number(count))
-        if (width) setHiddenSize(Number(width))
-        if (values['general.quantization_version']) setQuantization(`GGUF Q${values['general.quantization_version']}`)
-        setFileInfo(`Read GGUF v${version}: ${count || 'unknown'} layers, ${width || 'unknown'} hidden size, ${tensors} tensors. File size: ${(file.size / 1073741824).toFixed(2)} GB.`)
-      } catch {
-        setFileInfo('GGUF selected. Its metadata could not be fully read from the header; please review the model fields.')
-      }
-    } else if (/\.bin$/i.test(file.name)) {
+    if (/\.(bin|safetensors)$/i.test(file.name)) {
       setModelType('petals_hf')
-      setFileInfo('Binary weights selected. Choose the matching config.json below to fill the model fields automatically.')
+      setFileInfo('Weights selected. Choose the matching config.json below to fill the model fields automatically.')
     }
   }
 
@@ -231,7 +185,7 @@ export default function PrivateModels() {
         >
           {!models.length ? (
             <Empty title="No private models uploaded yet">
-              Upload a GGUF artifact or register a Hugging Face / custom model configuration on the right.
+              Register a Hugging Face or custom Transformer model configuration on the right.
             </Empty>
           ) : (
             <div className="table-wrap">
@@ -318,7 +272,6 @@ export default function PrivateModels() {
                   onChange={(e) => setModelType(e.target.value as any)}
                 >
                   <option value="petals_hf">Distributed Petals / Hugging Face</option>
-                  <option value="gguf">GGUF Artifact Upload</option>
                   <option value="custom">Custom Private Model Config</option>
                 </select>
               </label>
@@ -328,21 +281,21 @@ export default function PrivateModels() {
                 <input
                   disabled={!canManage || busy}
                   required={!file}
-                  placeholder="org/private-model or model-name.gguf"
+                  placeholder="org/private-model"
                   value={sourceId}
                   onChange={(e) => setSourceId(e.target.value)}
                 />
               </label>
 
               <label className="field">
-                Model artifact (.gguf / .bin)
+                Model artifact (.safetensors / .bin)
                 <input
                   type="file"
-                  accept=".gguf,.bin,.safetensors"
+                  accept=".safetensors,.bin"
                   disabled={!canManage || busy}
                   onChange={(e) => void handleFile(e.target.files?.[0] || null)}
                 />
-                <small>Choose a GGUF or weight file. GGUF metadata and the filename fill available fields automatically.</small>
+                <small>Optional weight artifact upload; choose config.json below to fill model architecture fields automatically.</small>
               </label>
               <label className="field">
                 Model config (JSON)

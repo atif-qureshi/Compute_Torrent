@@ -167,7 +167,7 @@ export default function LandingPage({ sessionUser }: { sessionUser?: SessionUser
             <div>
               <h2>Unified desktop, Docker, and portal architecture</h2>
             </div>
-            <span className="badge neutral">Petals + WebTorrent + FastAPI</span>
+            <span className="badge neutral">Petals + Sun et al. + FastAPI</span>
           </div>
 
           <div className="feature-grid">
@@ -178,7 +178,7 @@ export default function LandingPage({ sessionUser }: { sessionUser?: SessionUser
               <h3>Peer-to-Peer Model Layer Sharing</h3>
               <p>
                 Contiguous transformer layer ranges are dynamically balanced across connected nodes based on measured capacity,
-                supported by WebTorrent SHA-256 verified weight distribution and libp2p overlay routing.
+                using .safetensors HTTP Range slicing, Petals recovery, and Sun et al. CG-BP / WS-RR optimization.
               </p>
             </article>
 

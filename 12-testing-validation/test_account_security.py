@@ -160,8 +160,8 @@ class AccountTests(unittest.TestCase):
     def test_uploads_are_limited_and_leave_nothing_behind(self):
         _, headers = self.user()
         def upload(size, **fields):
-            return self.client.post("/api/models", headers=headers, data={"name": "m", "model_type": "gguf", **fields},
-                                    files={"file": ("m.gguf", b"x" * size)}).status_code
+            return self.client.post("/api/models", headers=headers, data={"name": "m", "model_type": "petals_hf", **fields},
+                                    files={"file": ("m.safetensors", b"x" * size)}).status_code
         def stored():
             return [p for p in self.main.USER_MODELS_DIR.rglob("*")
                     if p.is_file() or p.name.startswith("mdl-")]

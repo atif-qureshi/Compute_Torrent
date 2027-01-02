@@ -1,6 +1,6 @@
 # ComputeTorrent
 
-ComputeTorrent is a distributed peer-to-peer LLM inference platform that pools volunteer and cloud CPU/GPU hardware into a unified compute network. It combines a FastAPI coordinator, a Dockerized Petals + Sun et al. layer-splitting runtime, sandboxed GGUF inference, Next.js user and operator web apps, and a signed desktop/headless provider agent.
+ComputeTorrent is a distributed peer-to-peer LLM inference platform that pools volunteer and cloud CPU/GPU hardware into a unified compute network. It combines a FastAPI coordinator, a Dockerized Petals + Sun et al. layer-splitting runtime, Next.js user and operator web apps, and a signed desktop/headless provider agent.
 
 ## Key Capabilities & Implementations
 
@@ -12,21 +12,16 @@ ComputeTorrent is a distributed peer-to-peer LLM inference platform that pools v
 - **Fault Tolerance & Recovery:** `StageRunner` replays buffered stage inputs to replacement nodes (Petals Algorithm 1), the coordinator builds single-node or multi-node replacement chains (`fault_tolerance.py`, Algorithm 3), and interrupted jobs resume from saved checkpoints after coordinator restarts.
 - **Automatic Capacity Sizing & Live Telemetry:** Automatically computes official model hardware requirements (RAM, VRAM, CPU, GPU, min/max providers) alongside live network provider sizing, streams granular execution sub-statuses (`stage_detail`), and records `route_proof` verification receipts.
 
-### 2. Sandboxed GGUF Inference & P2P File Transfer
-- **Isolated Execution:** Runs `llama.cpp` (CPU & CUDA, digest-pinned images) inside network-disabled, resource-limited Docker containers with SHA-256 weight verification.
-- **P2P Distribution:** Transfers prompts and model artifacts via private WebTorrent with a libp2p discovery and relay overlay (`07-network-layer`).
-- **Verification Engine:** Independent prompt slicing, multi-owner replica agreement (requiring ≥2 distinct provider owners for verified status), private known-answer canary jobs, and challenged Merkle-proof output receipts.
-
-### 3. Web Platform & Operator Console
+### 2. Web Platform & Operator Console
 - **User Website (`:3001`) & Submitter Portal (`:3000`):** Full account lifecycle (registration, SMTP email verification & password reset, RBAC, profile avatars, sealed node API tokens), Download Hub, Private Models, Model Studio wizard with Capacity Check & Layer Pipeline Visualizer, Deployments, Compute Nodes, Monitoring, Task History, and Credits.
 - **Admin Dashboard (`:3002`):** Real-time WebSocket fleet telemetry, Device Management, AWS EC2 Fleet operations, Tasks & Execution inspection, Analytics, Live Logs, and System Health/Controls.
 
-### 4. Provider Node & Cloud/GPU Fleet
+### 3. Provider Node & Cloud/GPU Fleet
 - **Desktop Provider App:** Cross-platform CustomTkinter application (`08-provider-node/05-desktop-app-shell/`) with Windows PyInstaller + Inno Setup packaging (`build_installer.ps1`) and Ed25519 cryptographically signed auto-updates (`sign_provider_release.py`, `publish_update.ps1`).
 - **Verified Rent Limits:** Providers explicitly review and confirm rented CPU cores, RAM, and GPU VRAM via a confirmation modal; `rent_limits.py` verifies live Docker cgroups (`NanoCpus`, `Memory`, `--memory-swap`) and caps process VRAM before serving.
 - **Cloud & Headless Providers:** Supports automated Linux/AWS EC2 systemd provider nodes (`docs/AWS-PROVIDER-DEVICES-GUIDE.md`) and headless Kaggle T4×2 GPU notebooks (`tools/kaggle/`).
 
-### 5. Security, Performance & Automated Verification
+### 4. Security, Performance & Automated Verification
 - **Hardened Auth & Containers:** Separate User and Admin JWT signing secrets, `request.scope["path"]` auth enforcement, atomic token consumption, PBKDF2-HMAC-SHA256 (600k iterations), per-IP/per-user rate limits and quotas, `no-new-privileges`, `cap_drop: [ALL]`, non-root containers, and digest-pinned base images.
 - **Testing & CI:** Automated pre-push gate (`tools/run_all_checks.ps1` / `tools/run_all_checks.py`), GitHub Actions CI (`.github/workflows/ci.yml`), 36+ unit and integration test suites (`12-testing-validation/`), Next.js web contract tests (`web_contract.mjs`), mirror parity checks (`tools/sync_mirrors.py`), and benchmarking/simulation runners (`11-evaluation-benchmark/`).
 
@@ -45,7 +40,7 @@ Copy `.env.example` to `.env` and set private values for all secrets (`POSTGRES_
 Copy-Item .env.example .env
 ```
 
-### 2. Start the 7-Container Stack
+### 2. Start the 6-Container Stack
 Run the Windows helper script (or `docker compose -f docker-compose.local.yml up -d --build`):
 
 ```powershell
@@ -69,12 +64,7 @@ Default local endpoints:
   ```
 - **Cloud / Kaggle GPU T4×2:** See [tools/kaggle/README.md](tools/kaggle/README.md) and [docs/AWS-PROVIDER-DEVICES-GUIDE.md](docs/AWS-PROVIDER-DEVICES-GUIDE.md).
 
-### 4. Register a GGUF Model (Optional)
-```powershell
-python orchestrator/app/register_model.py qwen-small D:\models\model.gguf --label "Qwen small"
-```
-
-### 5. Run Verification Checks
+### 4. Run Verification Checks
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File tools\run_all_checks.ps1
 ```
@@ -85,7 +75,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File tools\run_all_checks.ps1
 
 ```text
 Compute_Torrent/
-├── docker-compose.local.yml          # 7-container stack (postgres, orchestrator, petals, swarm, website, portal, admin)
+├── docker-compose.local.yml          # 6-container stack (postgres, orchestrator, petals, website, portal, admin)
 ├── .env.example                      # Safe environment variable template
 │
 ├── orchestrator/                     # Core Coordinator Backend (FastAPI + PostgreSQL + WebSocket, :8001)
@@ -96,7 +86,6 @@ Compute_Torrent/
 │   ├── 01-hardware-profiling/        # Host CPU/RAM/GPU telemetry
 │   ├── 02-networking-client/         # Coordinator connectivity helpers
 │   ├── 03-docker-sandbox/            # Container isolation helpers
-│   ├── 04-webtorrent-sync/           # P2P shard sync helper (Node.js)
 │   ├── 05-desktop-app-shell/         # CustomTkinter Provider App, rent limits, signed auto-updater & installer scripts
 │   └── 06-petals-runtime/            # Dockerized Petals Gateway, generate_job, layer_server, relay & CUDA runtime
 │
@@ -104,10 +93,7 @@ Compute_Torrent/
 ├── 01-submitter-portal/              # Mirrored Submitter Portal (Next.js, :3000 — synced via tools/sync_mirrors.py)
 ├── admin-dashboard/                  # Operator Admin Console (Next.js, :3002)
 │
-├── 04-task-slicer-scheduler/         # Prompt chunking & scheduling metadata
 ├── 05-allocator-churn/               # Standalone Petals block-interval & rebalance helpers (layer_planner.py)
-├── 06-verification-engine/           # Hash, replica agreement, canary & Merkle transcript receipt verification
-├── 07-network-layer/                 # WebTorrent transfer + libp2p discovery/relay service (swarm)
 │
 ├── 11-evaluation-benchmark/          # Paper experiments, planner simulators, CSV exporters & E2E smoke tests
 ├── 12-testing-validation/            # 36+ automated Python unit/integration tests & web contract tests

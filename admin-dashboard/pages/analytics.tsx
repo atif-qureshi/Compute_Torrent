@@ -116,7 +116,7 @@ export default function AnalyticsPage() {
           )}
         </Section>
 
-        <Section title="Task Status Distribution" note="Breakdown across all GGUF and distributed Transformer jobs.">
+        <Section title="Task Status Distribution" note="Breakdown across all distributed Transformer jobs.">
           <DistributionBars
             items={[
               { label: 'Queued', count: dist.queued ?? 0, color: 'var(--chart-3)' },

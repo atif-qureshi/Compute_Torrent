@@ -84,31 +84,8 @@ class ContainerTests(unittest.TestCase):
             self.assertEqual(source.count('"--memory", f"{memory_gb}g", "--memory-swap", f"{memory_gb}g"'), 2)
             self.assertEqual(source.count('"--memory",'), 2)
 
-    def test_gguf_container_arguments(self):
-        for shell in SHELLS:
-            runtime, calls = load("gguf_args", shell / "inference_runtime.py"), []
-            with tempfile.TemporaryDirectory() as folder:
-                model = Path(folder) / "models/m/m.gguf"
-                model.parent.mkdir(parents=True)
-                model.write_bytes(b"model")
-
-                def run(args, **_):
-                    calls.append(args)
-                    if args[1] == "run":
-                        mount = next(a for a in args if a.endswith(":/task:rw"))
-                        (Path(mount[:-len(":/task:rw")]) / "result.txt").write_text("answer")
-                    return SimpleNamespace(returncode=0, stdout="", stderr="")
-                with patch.object(runtime.subprocess, "run", side_effect=run):
-                    runtime.run_inference(dict(model_name="m", model_file="m.gguf", model_sha256=runtime.sha256_file(model),
-                                               prompt="hi", memory_limit_gb=4), models_dir=str(Path(folder) / "models"), workspace_dir=folder)
-            args = next(a for a in calls if a[1] == "run")
-            value = lambda flag: args[args.index(flag) + 1]
-            self.assertEqual((value("--memory"), value("--memory-swap"), value("--network"), value("--cap-drop"), value("--user")),
-                             ("4g", "4g", "none", "ALL", "65534:65534"))
-            self.assertRegex(next(a for a in args if "llama.cpp" in a), r"@sha256:[0-9a-f]{64}$")
-
     def test_images_are_pinned_and_web_apps_do_not_run_as_root(self):
-        for file in ("Website", "01-submitter-portal", "admin-dashboard", "07-network-layer", "orchestrator"):
+        for file in ("Website", "01-submitter-portal", "admin-dashboard", "orchestrator"):
             text = (ROOT / file / "Dockerfile").read_text(encoding="utf-8-sig")
             for base in re.findall(r"^FROM (\S+)", text, re.M):
                 self.assertRegex(base, r"@sha256:[0-9a-f]{64}$", file)
@@ -116,7 +93,7 @@ class ContainerTests(unittest.TestCase):
                 self.assertRegex(text, r"\nUSER node\n")
                 self.assertLess(text.index("\nUSER node"), text.index("\nCMD"))
         compose = (ROOT / "docker-compose.local.yml").read_text(encoding="utf-8")
-        for image in re.findall(r"llama\.cpp:[^\s}]+|image: postgres\S+", compose):
+        for image in re.findall(r"image: postgres\S+", compose):
             self.assertRegex(image, r"@sha256:[0-9a-f]{64}$")
 
     def test_web_portals_get_neither_the_admin_key_nor_the_data_folder(self):
@@ -128,31 +105,11 @@ class ContainerTests(unittest.TestCase):
 
 
 class RepeatedWorkTests(unittest.IsolatedAsyncioTestCase):
-    async def test_ordinary_heartbeats_do_not_scan_the_open_tasks(self):
-        import test_account_security as accounts
-        accounts.AccountTests.setUpClass()
-        self.addCleanup(accounts.AccountTests.doClassCleanups)
-        main, scans = accounts.AccountTests.main, []
-
-        async def scan():
-            scans.append(1)
-            main._allocated_at = time.monotonic()
-        main.manager.seeder_info["hb"] = {"state": "busy"}
-        self.addCleanup(main.manager.seeder_info.pop, "hb")
-        with patch.object(main, "allocate_pending_tasks", scan):
-            main._allocated_at = time.monotonic()
-            for state in ("busy", "busy", "idle", "idle", "idle", "paused", "idle"):
-                await main.handle_seeder_message("hb", dict(type="heartbeat", state=state))
-            self.assertEqual(len(scans), 2, "only when it became free")
-            main._allocated_at -= 31
-            await main.handle_seeder_message("hb", dict(type="heartbeat", state="idle"))
-            self.assertEqual(len(scans), 3, "the slow repeat")
-
     async def test_admin_tick_looks_at_the_providers_once(self):
         sys.path.insert(0, str(ROOT / "orchestrator/app"))
         from admin_routes import AdminTelemetryHub
         hub = AdminTelemetryHub(dict(manager=SimpleNamespace(active_seeders={}, seeder_info={}), db_available=False, get_db=None,
-                                     Seeder=None, Task=None, mock_seeders={}, mock_tasks={}, sanitize_shared=dict, sanitize_profile=dict,
+                                     Seeder=None, mock_seeders={}, sanitize_shared=dict, sanitize_profile=dict,
                                      get_distributed_controls=lambda: None))
         sent, looks, real = [], [], hub.build_nodes
 

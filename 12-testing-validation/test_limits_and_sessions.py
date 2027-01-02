@@ -1,4 +1,4 @@
-"""Quotas, body sizes, signing keys, logout, replica verification and credits."""
+"""Quotas, body sizes, signing keys, logout, and distributed job list caching."""
 import base64
 import hashlib
 import json
@@ -14,9 +14,6 @@ import test_account_security as accounts
 from test_api_authorization import OPERATOR
 import auth
 from rate_limit import Quota
-
-sys.path.insert(0, str(accounts.ROOT / "06-verification-engine/src"))
-from verification import verify_replicas
 
 
 class Case(accounts.AccountTests):
@@ -175,95 +172,6 @@ class SessionTests(Case):
         threads = [threading.Thread(target=use) for _ in range(8)]
         [t.start() for t in threads], [t.join() for t in threads]
         self.assertEqual([r for r in results if r], [user])
-
-
-class CreditTests(Case):
-    def setUp(self):
-        super().setUp()
-        self.model = patch.object(self.main, "load_model_registry", lambda: {
-            "fixture": {"file": "m.gguf", "sha256": "a" * 64, "magnet_uri": "magnet:?x"}})
-        self.model.start()
-        self.addCleanup(self.model.stop)
-
-        async def nothing():
-            pass
-        self.idle = patch.object(self.main, "allocate_pending_tasks", nothing)
-        self.idle.start()
-        self.addCleanup(self.idle.stop)
-
-    def balance(self, user):
-        with self.main.SessionLocal() as db:
-            return self.main._balance(db, user)
-
-    def test_simultaneous_tasks_cannot_overspend(self):
-        user, headers = self.owned_user()
-        with self.main.SessionLocal() as db:
-            db.add(self.main.CreditLedger(account_id=user, entry_type="fixture", amount=3 - self.balance(user), description="leave 3"))
-            db.commit()
-        start, codes = threading.Barrier(8), []
-
-        def spend():
-            start.wait()
-            codes.append(self.client.post("/api/tasks", headers=headers, json=dict(model_name="fixture", prompt="hi")).status_code)
-        threads = [threading.Thread(target=spend) for _ in range(8)]
-        [t.start() for t in threads], [t.join() for t in threads]
-        self.assertEqual((sorted(codes), self.balance(user)), ([200] * 3 + [402] * 5, 0))
-
-    def finish(self, owners):
-        """Run one task on providers with these owners; returns (task, credits each earned)."""
-        main, nodes = self.main, []
-        user, headers = self.owned_user()
-        live = {}
-        with main.SessionLocal() as db:
-            for owner in owners:
-                node = "node-" + uuid.uuid4().hex[:8]
-                db.add(main.Seeder(node_id=node, owner_user_id=owner, tier=1, profile={}, status="online"))
-                live[node] = dict(owner_user_id=owner, profile={"RAM": 8})
-                nodes.append(node)
-            db.commit()
-        import asyncio
-        with patch.object(main.manager, "active_seeders", dict.fromkeys(nodes)), \
-                patch.object(main.manager, "seeder_info", live), patch.object(main, "teardown_chunk_swarm", lambda _: None):
-            task = self.client.post("/api/tasks", headers=headers, json=dict(model_name="fixture", prompt="hi")).json()["task_id"]
-            for node in nodes:
-                with main.SessionLocal() as db:
-                    row = db.query(main.Task).filter(main.Task.task_id == task).first()
-                    if row.chunks[0]["status"] != "pending":
-                        break
-                    chunks = json.loads(json.dumps(row.chunks))
-                    chunks[0].update(status="assigned", assigned_to=node)
-                    row.chunks = chunks
-                    db.commit()
-                asyncio.run(main.handle_seeder_message(node, dict(
-                    type="result_submit", task_id=task, chunk_id=chunks[0]["chunk_id"], output="answer",
-                    output_hash=hashlib.sha256(b"answer").hexdigest())))
-        with main.SessionLocal() as db:
-            earned = [db.query(main.Seeder).filter(main.Seeder.node_id == n).first().credits_earned for n in nodes]
-        return self.client.get(f"/api/tasks/{task}", headers=headers).json(), earned
-
-    def test_one_provider_gives_an_unverified_answer_without_credits(self):
-        task, earned = self.finish(["u1"])
-        self.assertEqual((task["status"], task["chunks"][0]["status"], earned), ("completed", "unverified", [0]))
-        self.assertTrue(task["result"]["verification"].startswith("unverified"))
-        self.assertEqual((task["result"]["text"], task["progress"]), ("answer", dict(completed=1, total=1)))
-
-    def test_two_providers_of_one_owner_are_not_independent(self):
-        task, earned = self.finish(["u1", "u1"])
-        self.assertEqual((task["chunks"][0]["status"], earned), ("unverified", [0, 0]))
-
-    def test_two_independent_providers_verify_and_earn(self):
-        task, earned = self.finish(["u1", "u2"])
-        self.assertEqual((task["status"], task["chunks"][0]["status"], earned), ("completed", "verified", [1, 1]))
-        self.assertEqual(task["result"]["verification"], "SERENE-lite replica agreement")
-
-    def test_verdict_counts_owners_not_providers(self):
-        def row(node, owner=None, output="a"):
-            return dict(seeder_id=node, owner_user_id=owner, output=output, output_sha256=hashlib.sha256(output.encode()).hexdigest())
-        self.assertEqual(verify_replicas([row("1")], 1)["status"], "unverified")
-        self.assertEqual(verify_replicas([row("1", "o"), row("2", "o")], 2)["status"], "disputed")
-        self.assertEqual(verify_replicas([row("1", "o"), row("2", "p")], 2)["status"], "verified")
-        self.assertEqual(verify_replicas([row("1"), row("2")], 2)["status"], "verified")
-        self.assertEqual(verify_replicas([row("1"), row("2", output="b")], 2)["status"], "disputed")
 
 
 class JobListTests(Case):

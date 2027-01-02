@@ -85,33 +85,6 @@ def _require_admin(request: Request) -> Principal:
     return principal
 
 
-def _reset_failed_task(get_db, Task, task_id: str) -> bool:
-    """Put a failed GGUF task back in the queue. False when there is no such task."""
-    db = get_db()
-    try:
-        t = db.query(Task).filter(Task.task_id == task_id).with_for_update().first()
-        if not t:
-            return False
-        if t.status != "failed":
-            raise HTTPException(status_code=409, detail=f"Only failed tasks can be retried (current state: {t.status})")
-        for c in t.chunks or []:
-            if c.get("status") not in _DONE:
-                c["status"] = "pending"
-                c["assigned_to"] = None
-                c["attempts"] = 0
-                c["providers"] = []
-                c.pop("failure_reason", None)
-                c.pop("replica_results", None)
-        flag_modified(t, "chunks")
-        t.status = "pending"
-        t.result = None
-        t.completed_at = None
-        db.commit()
-        return True
-    finally:
-        db.close()
-
-
 class AdminTelemetryHub:
     """In-memory structured event buffer, rolling analytics history, and /ws/admin fan-out."""
 
@@ -384,86 +357,10 @@ class AdminTelemetryHub:
         return items
 
     def build_tasks(self) -> dict:
-        db_available = self.deps["db_available"]
-        get_db = self.deps["get_db"]
-        Task = self.deps["Task"]
-        mock_tasks = self.deps["mock_tasks"]
         dist_ctrl = self.deps["get_distributed_controls"]()
 
         unified = []
-        # 1. Classic GGUF chunk tasks
-        if db_available:
-            db = get_db()
-            try:
-                rows = (
-                    db.query(Task)
-                    .filter(Task.submitter_id != "__system_canary__")
-                    .order_by(Task.created_at.desc())
-                    .limit(150)
-                    .all()
-                )
-                for t in rows:
-                    chunks = t.chunks or []
-                    assigned = sorted({c.get("assigned_to") for c in chunks if c.get("assigned_to")})
-                    verified = sum(1 for c in chunks if c.get("status") in _DONE)
-                    progress = round((verified / len(chunks)) * 100) if chunks else (100 if t.status == "completed" else 0)
-                    dur = None
-                    if t.created_at and t.completed_at:
-                        dur = round(max(0.0, (t.completed_at - t.created_at).total_seconds()), 2)
-                    norm_state = (
-                        "queued" if t.status == "pending"
-                        else "processing" if t.status in {"allocated", "running"}
-                        else "verifying" if any(c.get("replica_results") for c in chunks) and t.status == "running"
-                        else t.status
-                    )
-                    unified.append({
-                        "task_id": t.task_id,
-                        "task_type": "gguf_chunk",
-                        "model_name": t.model_name,
-                        "status": t.status,
-                        "normalized_state": norm_state,
-                        "assigned_nodes": assigned,
-                        "progress_pct": progress,
-                        "duration_seconds": dur,
-                        "created_at": t.created_at.isoformat() + "Z" if t.created_at else None,
-                        "completed_at": t.completed_at.isoformat() + "Z" if t.completed_at else None,
-                        "chunks": [{key: c.get(key) for key in _CHUNK_FIELDS} for c in chunks],
-                        "plan": [],
-                        "error": (t.result or {}).get("error") if isinstance(t.result, dict) else None,
-                        "verification": (t.result or {}).get("verification") if isinstance(t.result, dict) else None,
-                        "submitter_id": t.submitter_id,
-                        "can_retry": t.status == "failed",
-                    })
-            finally:
-                db.close()
-        else:
-            for t in mock_tasks.values():
-                if t.get("submitter_id") == "__system_canary__":
-                    continue
-                chunks = t.get("chunks") or []
-                assigned = sorted({c.get("assigned_to") for c in chunks if c.get("assigned_to")})
-                verified = sum(1 for c in chunks if c.get("status") in _DONE)
-                progress = round((verified / len(chunks)) * 100) if chunks else 0
-                unified.append({
-                    "task_id": t["task_id"],
-                    "task_type": "gguf_chunk",
-                    "model_name": t.get("model_name"),
-                    "status": t.get("status", "pending"),
-                    "normalized_state": "queued" if t.get("status") == "pending" else "processing" if t.get("status") in {"allocated", "running"} else t.get("status"),
-                    "assigned_nodes": assigned,
-                    "progress_pct": progress,
-                    "duration_seconds": None,
-                    "created_at": t.get("created_at"),
-                    "completed_at": t.get("completed_at"),
-                    "chunks": [{key: c.get(key) for key in _CHUNK_FIELDS} for c in chunks],
-                    "plan": [],
-                    "error": (t.get("result") or {}).get("error") if isinstance(t.get("result"), dict) else None,
-                    "verification": (t.get("result") or {}).get("verification") if isinstance(t.get("result"), dict) else None,
-                    "submitter_id": t.get("submitter_id"),
-                    "can_retry": t.get("status") == "failed",
-                })
-
-        # 2. Distributed Petals Transformer layer jobs
+        # Distributed Petals Transformer layer jobs
         if dist_ctrl and dist_ctrl.get("store"):
             for j in dist_ctrl["store"].summaries():
                 st = j.get("status") or "queued"
@@ -567,21 +464,9 @@ class AdminTelemetryHub:
         except Exception:
             petals_status = "unavailable"
 
-        swarm_url = os.getenv("COMPUTETORRENT_SWARM_URL", "http://127.0.0.1:4001").rstrip("/") + "/network-status"
-        swarm_status = "unavailable"
-        swarm_peers = 0
-        try:
-            with urllib.request.urlopen(swarm_url, timeout=2.0) as resp:
-                data = json.load(resp)
-                swarm_status = data.get("status", "healthy")
-                swarm_peers = int(data.get("connected_peer_count") or 0)
-        except Exception:
-            swarm_status = "unavailable"
-
         return {
             "database": {"connected": db_ok, "mode": "postgresql" if db_available else "mock", "latency_ms": db_latency_ms},
             "petals_gateway": {"status": petals_status},
-            "swarm_overlay": {"status": swarm_status, "connected_peers": swarm_peers},
         }
 
     def build_overview(self, include_deep_checks: bool = True, nodes: Optional[list] = None) -> dict:
@@ -884,7 +769,6 @@ def install_admin(app, deps: Dict[str, Any]) -> AdminTelemetryHub:
         if node_id in manager.active_seeders:
             info["state"] = "busy" if info.get("busy") else "idle"
         delivered = await manager.send_to_seeder({"type": "admin_control", "action": "resume"}, node_id)
-        await deps["allocate_pending_tasks"]()
         hub.emit("INFO", "admin", f"Resumed task assignment for provider {node_id}", node_id=node_id, details={"delivered": delivered})
         return {"ok": True, "node_id": node_id, "paused": False, "delivered_to_socket": delivered}
 
@@ -952,45 +836,12 @@ def install_admin(app, deps: Dict[str, Any]) -> AdminTelemetryHub:
     async def resume_scheduler(request: Request):
         _require_admin(request)
         deps["manager"].global_assignment_paused = False
-        await deps["allocate_pending_tasks"]()
         hub.emit("INFO", "admin", "Global task assignment resumed by administrator")
         return {"ok": True, "scheduler_paused": False}
 
     @router.post("/tasks/{task_id}/retry")
     async def retry_task(task_id: str, request: Request):
         _require_admin(request)
-        db_available = deps["db_available"]
-        get_db = deps["get_db"]
-        Task = deps["Task"]
-        mock_tasks = deps["mock_tasks"]
-
-        # 1. Check GGUF tasks first
-        found_gguf = False
-        if db_available:
-            found_gguf = await asyncio.to_thread(_reset_failed_task, get_db, Task, task_id)
-        elif task_id in mock_tasks:
-            found_gguf = True
-            t = mock_tasks[task_id]
-            if t.get("status") != "failed":
-                raise HTTPException(status_code=409, detail=f"Only failed tasks can be retried (current state: {t.get('status')})")
-            for c in t.get("chunks") or []:
-                if c.get("status") not in _DONE:
-                    c["status"] = "pending"
-                    c["assigned_to"] = None
-                    c["attempts"] = 0
-                    c["providers"] = []
-                    c.pop("failure_reason", None)
-                    c.pop("replica_results", None)
-            t["status"] = "pending"
-            t["result"] = None
-            t["completed_at"] = None
-
-        if found_gguf:
-            await deps["allocate_pending_tasks"]()
-            hub.emit("INFO", "admin", f"Retried failed task {task_id}", task_id=task_id)
-            return {"ok": True, "task_id": task_id, "task_type": "gguf_chunk", "status": "pending"}
-
-        # 2. Check distributed Petals jobs
         dist_ctrl = deps["get_distributed_controls"]()
         if dist_ctrl and callable(dist_ctrl.get("retry_job")):
             new_job = await dist_ctrl["retry_job"](task_id)

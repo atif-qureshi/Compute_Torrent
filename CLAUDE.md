@@ -44,18 +44,15 @@ docker run --rm --init --entrypoint python -v D:/ComputeTorrent/Compute_Torrent:
 
 Deployment, the provider fleet, releases, benchmarks and mirror sync have skills in `.claude/skills/` and scripts in `tools/`. Use those instead of ad-hoc commands.
 
-## Two separate inference paths
+## Distributed Inference Architecture
 
-They share providers and accounts but no code, storage or scheduling:
-
-| | GGUF tasks | Petals jobs ("Model Studio") |
-|---|---|---|
-| Unit of work | whole prompts, one provider each | consecutive Transformer layers of one model |
-| API | `POST /api/tasks` in `main_production.py` | `POST /api/distributed/jobs` in `distributed.py` |
-| State | PostgreSQL (`tasks.chunks` JSON) | SQLite (`jobs.sqlite3`, one JSON document per job) |
-| Provider runs | llama.cpp container without network (`inference_runtime.py`) | Petals server container (`petals_control.py` → `06-petals-runtime/`) |
-| Data path | prompts and weights over WebTorrent (`07-network-layer`) | hidden states over libp2p; weights from Hugging Face |
-| Correctness | replica agreement: `verified` needs two providers of different owners, otherwise `unverified` and no credits | `route_proof`: the peers that ran match the plan |
+All inference runs through the distributed Petals / Sun et al. layer-splitting pipeline ("Model Studio"):
+- **Unit of work:** consecutive Transformer layers of one model across heterogeneous CPU/GPU providers.
+- **API:** `POST /api/distributed/jobs` in `distributed.py`.
+- **State:** SQLite (`jobs.sqlite3`, one JSON document per job) + PostgreSQL for accounts, private models, provider registry, and credentials.
+- **Provider runs:** Petals server container (`petals_control.py` → `06-petals-runtime/`).
+- **Data path:** hidden states over libp2p / WSS relay; `.safetensors` weights from Hugging Face via HTTP Range slicing.
+- **Correctness:** `route_proof` (the peers that ran match the plan).
 
 ## Life of a Petals job
 
@@ -80,7 +77,6 @@ They share providers and accounts but no code, storage or scheduling:
 - **Changing anything in `06-petals-runtime/` changes the runtime digest**, and every provider must rebuild its image (several GB). A provider container gets `layer_server.py`, `relay_transport.py` and `worker.py` mounted from the app but everything else from its image, so both must be updated together.
 - **Pinned runtime.** The Petals image has old, fixed versions of torch, transformers and Petals. They have known vulnerabilities, which is why only `.safetensors` models are accepted (`model_adapter.py` blocks `torch.load`).
 - **Provider limits are promises.** The owner confirms CPU, RAM and GPU limits; `rent_limits.py` checks the running container against them and stops the job on a mismatch. GPU memory is capped inside the process, since Docker cannot do it.
-- **WebTorrent needs `secure: false`.** Version 3 otherwise opens with a handshake that version 2 peers in the field never answer.
 - **Migrations.** There is no Alembic setup in use. New tables appear through `create_all`; new columns need an `ALTER TABLE ... IF NOT EXISTS` beside the existing ones in `main_production.py`. Tests use SQLite, production PostgreSQL.
 
 ## Tests

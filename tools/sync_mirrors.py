@@ -26,7 +26,6 @@ PAIRS = [
     ("08-provider-node/01-hardware-profiling", "desktop/01-hardware-profiling", ("README.md",)),
     ("08-provider-node/02-networking-client", "desktop/02-networking-client", ()),
     ("08-provider-node/03-docker-sandbox", "desktop/03-docker-sandbox", ()),
-    ("08-provider-node/04-webtorrent-sync", "desktop/04-webtorrent-sync", ()),
     ("08-provider-node/05-desktop-app-shell", "desktop/05-desktop-app-shell", DESKTOP_ONLY_RELEASE_FILES),
     ("Website/lib/safeNext.ts", "admin-dashboard/lib/safeNext.ts", ()),
     ("Website/next.config.js", "admin-dashboard/next.config.js", ()),

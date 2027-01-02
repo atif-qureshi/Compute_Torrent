@@ -6,21 +6,10 @@ from PyInstaller.utils.hooks import collect_all
 
 block_cipher = None
 ctk_datas, ctk_binaries, ctk_hiddenimports = collect_all('customtkinter')
-node_binary = shutil.which('node.exe') or shutil.which('node')
-if not node_binary:
-    raise RuntimeError('Node.js is required to bundle WebTorrent support')
-sync_module = os.path.abspath(os.path.join(SPECPATH, '..', '04-webtorrent-sync'))
-sync_src = os.path.join(sync_module, 'src')
 bundle_datas = []
 assets_dir = os.path.join(SPECPATH, 'assets')
 if os.path.isdir(assets_dir):
     bundle_datas.append((assets_dir, 'assets'))
-bundle_datas.extend([
-    (os.path.join(sync_src, 'webtorrent_helper.mjs'), 'webtorrent'),
-    (os.path.join(sync_src, 'libp2p_peer.mjs'), 'webtorrent'),
-    (os.path.join(sync_src, 'libp2p_network.mjs'), 'webtorrent'),
-    (os.path.join(sync_module, 'node_modules'), 'webtorrent/node_modules'),
-])
 petals_runtime = os.path.abspath(os.path.join(SPECPATH, '..', '06-petals-runtime'))
 if not os.path.isfile(os.path.join(petals_runtime, 'Dockerfile')):
     raise RuntimeError('Petals runtime recipe is missing')
@@ -35,11 +24,10 @@ bundle_datas.extend(ctk_datas)
 
 a = Analysis(
     ['production_seeder.py'],
-    pathex=['.', sync_src],
-    binaries=[(node_binary, '.')] + ctk_binaries,
+    pathex=['.'],
+    binaries=ctk_binaries,
     datas=bundle_datas,
     hiddenimports=[
-        'inference_runtime',
         'petals_control',
         'rent_limits',
         'hardware_details',
@@ -47,7 +35,6 @@ a = Analysis(
         'provider_update',
         'release_key',
         'cryptography.hazmat.primitives.asymmetric.ed25519',
-        'webtorrent_client',
         'customtkinter',
         'psutil',
         'websockets',

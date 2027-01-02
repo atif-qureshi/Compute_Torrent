@@ -92,17 +92,6 @@ export default function SystemHealthPage() {
             <span>Petals Model Gateway</span>
             <StatusBadge status={sys.petals_gateway?.status || 'unavailable'} />
           </div>
-          <div className="list-row">
-            <span>Swarm Overlay (WebTorrent / libp2p)</span>
-            <StatusBadge
-              status={sys.swarm_overlay?.status || 'unavailable'}
-              label={
-                sys.swarm_overlay?.status && sys.swarm_overlay.status !== 'unavailable'
-                  ? `${sys.swarm_overlay.status} (${sys.swarm_overlay.connected_peers ?? 0} peers)`
-                  : 'Unavailable'
-              }
-            />
-          </div>
         </Section>
 
         <Section title="Global Controls &amp; Queue Health" note="Administrative actions require explicit confirmation and write directly to the coordinator.">
@@ -118,8 +107,8 @@ export default function SystemHealthPage() {
                 setConfirmState({
                   title: schedulerPaused ? 'Resume Global Task Assignment?' : 'Pause Global Task Assignment?',
                   message: schedulerPaused
-                    ? 'Resume assigning queued GGUF chunks and distributed model jobs across idle providers?'
-                    : 'Halt all new GGUF chunk dispatches and distributed model job submissions until resumed?',
+                    ? 'Resume assigning queued distributed model jobs across idle providers?'
+                    : 'Halt all new distributed model job submissions until resumed?',
                   confirmLabel: schedulerPaused ? 'Resume Scheduler' : 'Pause Scheduler',
                   danger: !schedulerPaused,
                   run: () => runAction(() => apiRequest(`/api/admin/scheduler/${schedulerPaused ? 'resume' : 'pause'}`, { method: 'POST' })),
@@ -275,7 +264,7 @@ export default function SystemHealthPage() {
       <Section title="Retry Failed Tasks" note="Failed or cancelled jobs eligible for backend retry.">
         {!failedTasks.length ? (
           <Empty title="No failed tasks to retry" icon="check">
-            All recorded GGUF tasks and distributed jobs completed cleanly or remain active.
+            All recorded distributed jobs completed cleanly or remain active.
           </Empty>
         ) : (
           <div className="table-wrap">

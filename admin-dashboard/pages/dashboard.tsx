@@ -147,17 +147,6 @@ export default function DashboardOverview() {
             <StatusBadge status={sys.petals_gateway?.status || 'unavailable'} />
           </div>
           <div className="list-row">
-            <span>Swarm Overlay (libp2p)</span>
-            <StatusBadge
-              status={sys.swarm_overlay?.status || 'unavailable'}
-              label={
-                sys.swarm_overlay?.status && sys.swarm_overlay.status !== 'unavailable'
-                  ? `${sys.swarm_overlay.status} (${sys.swarm_overlay.connected_peers ?? 0} peers)`
-                  : 'Unavailable'
-              }
-            />
-          </div>
-          <div className="list-row">
             <span>Admin WebSocket Stream</span>
             <StatusBadge status={wsState} />
           </div>
@@ -167,7 +156,7 @@ export default function DashboardOverview() {
       <div className="grid-equal">
         <Section
           title="Recent Tasks &amp; Jobs"
-          note="Latest GGUF chunk tasks and distributed layer runs."
+          note="Latest distributed Transformer layer inference runs."
           action={
             <Link href="/tasks" className="text-link">
               View all tasks
@@ -196,7 +185,7 @@ export default function DashboardOverview() {
                         <strong>{t.model_name || t.task_id}</strong>
                         <small className="mono">{String(t.task_id).slice(0, 12)}</small>
                       </td>
-                      <td>{t.task_type === 'distributed_layers' ? 'Distributed Layers' : 'GGUF Chunks'}</td>
+                      <td>Distributed Layers</td>
                       <td>
                         <StatusBadge status={t.status} />
                       </td>

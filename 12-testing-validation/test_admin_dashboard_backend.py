@@ -126,17 +126,6 @@ class AdminDashboardBackendTests(unittest.TestCase):
                 self.assertEqual(resume_node.status_code, 200)
                 self.assertFalse(coordinator.manager.seeder_info["node-test-1"]["admin_paused"])
 
-                coordinator.MOCK_TASKS["task-fail-1"] = {
-                    "task_id": "task-fail-1",
-                    "model_name": "qwen-small",
-                    "status": "failed",
-                    "chunks": [{"chunk_id": "c1", "status": "failed", "attempts": 3, "providers": ["node-test-1"]}],
-                    "result": {"error": "fixture failure"},
-                }
-                retry_res = client.post("/api/admin/tasks/task-fail-1/retry", headers=hdrs)
-                self.assertEqual(retry_res.status_code, 200)
-                self.assertEqual(coordinator.MOCK_TASKS["task-fail-1"]["status"], "pending")
-
                 # 9. Logout revokes active admin JWT
                 out = client.post("/api/admin/logout", headers=hdrs)
                 self.assertEqual(out.status_code, 200)

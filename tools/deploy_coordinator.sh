@@ -43,10 +43,9 @@ check() {
 changed_services() {
     local files; files=$(git diff --name-only "$1" "$2")
     if grep -q '^docker-compose.local.yml$' <<<"$files"; then
-        echo orchestrator swarm petals portal website admin-dashboard; return
+        echo orchestrator petals portal website admin-dashboard; return
     fi
-    grep -qE '^(orchestrator|04-task-slicer-scheduler|05-allocator-churn|06-verification-engine)/' <<<"$files" && echo orchestrator
-    grep -q '^07-network-layer/' <<<"$files" && echo swarm
+    grep -qE '^(orchestrator|05-allocator-churn)/' <<<"$files" && echo orchestrator
     grep -q '^08-provider-node/06-petals-runtime/' <<<"$files" && echo petals
     grep -q '^01-submitter-portal/' <<<"$files" && echo portal
     grep -q '^Website/' <<<"$files" && echo website
