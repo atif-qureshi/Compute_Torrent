@@ -39,15 +39,15 @@ async def test_integration():
     
     def on_task_assign(data):
         print(f'\n[TASK RECEIVED]')
-        print(f'  Task ID: {data.get(\"task_id\")}')
-        print(f'  Chunks: {data.get(\"chunk_ids\")}')
-        print(f'  Model: {data.get(\"model_ref\")}')
+        print(f'  Task ID: {data.get("task_id")}')
+        print(f'  Chunks: {data.get("chunk_ids")}')
+        print(f'  Model: {data.get("model_ref")}')
         task_received.set()
     
     def on_verdict(data):
         print(f'\n[VERDICT]')
-        print(f'  Outcome: {data.get(\"outcome\")}')
-        print(f'  Credits: {data.get(\"credits_earned\")}')
+        print(f'  Outcome: {data.get("outcome")}')
+        print(f'  Credits: {data.get("credits_earned")}')
     
     def on_state_change(state):
         print(f'  State: {state.value}')

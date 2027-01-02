@@ -89,5 +89,7 @@ export async function middleware(req: NextRequest) {
 }
 
 export const config = {
-  matcher: ['/((?!_next/static|_next/image|favicon.ico).*)'],
+  // Without api/: those routes check the session themselves, and Next.js keeps a copy
+  // of every request body that passes through here, even of a 512 MB model upload.
+  matcher: ['/((?!api/|_next/static|_next/image|favicon.ico).*)'],
 }

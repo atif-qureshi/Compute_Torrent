@@ -11,15 +11,18 @@ from unittest.mock import patch
 
 from fastapi import FastAPI
 
+from app_routes import all_routes
+
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "orchestrator/app"))
 import distributed
+import load_estimator
 from model_pool_manager import ModelPoolManager, pool_hash
 from sun_optimizer import Server
 from sun_runtime import calibration_key, pool_route
 
 MB = 10 ** 6
-REQUEST = SimpleNamespace(state=SimpleNamespace())
+REQUEST = SimpleNamespace(state=SimpleNamespace(principal=SimpleNamespace(user_id="web-portal", role="operator", is_operator=True)))
 SPEC = dict(model_id="bigscience/bloom-560m", revision="a" * 40, layers=4, hidden_size=1024,
             min_peers=1, max_peers=4, max_new_tokens=8)
 
@@ -120,14 +123,14 @@ class MultiRouteTests(unittest.IsolatedAsyncioTestCase):
                 app = FastAPI()
                 distributed.install(app, cluster.manager)
                 def endpoint(path, method):
-                    return next(r.endpoint for r in app.routes if r.path == path and method in r.methods)
-                submit, listing = endpoint("/api/distributed/jobs", "POST"), endpoint("/api/distributed/jobs", "GET")
+                    return next(r.endpoint for r in all_routes(app) if r.path == path and method in r.methods)
+                submit, detail = endpoint("/api/distributed/jobs", "POST"), endpoint("/api/distributed/jobs/{id}", "GET")
                 cluster.controls = app.state.distributed_controls
                 async def send_request():
                     job = await submit(distributed.Upload(content={**SPEC, "prompt": "fixture"}), REQUEST)
                     return job["id"]
                 async def job(jid):
-                    return next(j for j in await listing(REQUEST) if j["id"] == jid)
+                    return await detail(jid, REQUEST)
                 async def running(jid):
                     async def check():
                         found = await job(jid)
@@ -245,7 +248,7 @@ class MultiRouteTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(cluster.replacements, [dict(id=first["id"], failed_peer_id="peer-fast", stage=dict(
                 node_id="slow", peer_id="peer-slow", device="cpu", transport="direct"))])
             self.assertEqual(found["recovery_events"][-1]["recovery_mode"], mode)
-            self.assertEqual(len(cluster.gateway_jobs[first["id"]]), calls)
+            await until(lambda: self.is_true(len(cluster.gateway_jobs[first["id"]]) == calls))
             self.assertEqual(len(cluster.cancels), calls - 1)
             self.assertEqual(self.route(found), [("fast" if mode.startswith("finished") else "slow", 0, 4)])
             self.assertEqual((await done(first["id"]))["status"], "completed")
@@ -453,7 +456,16 @@ class MultiRouteTests(unittest.IsolatedAsyncioTestCase):
             # Room for five sessions leaves memory for three layers a host, not
             # four, so Sun splits the model and overlaps the middle layers.
             self.assertEqual([(p["start"], p["end"]) for p in decision["reference_placement"]], [(0, 3), (1, 4)])
-        await self.run_cluster(scenario, dict(fast=20, slow=15), sessions=4)
+
+        # Writing 120 jobs can take seconds. The estimate must not depend on that, so
+        # it sees the new request arrive at a fixed time after the history.
+        estimate, clock = load_estimator.estimate_arrivals, {}
+
+        def at_fixed_time(jobs, model_id, revision, now):
+            fixed = clock.setdefault("now", max(j["created_at"] for j in jobs if str(j["status"]) == "completed") + 1.1)
+            return estimate([{**j, "created_at": min(j["created_at"], fixed)} for j in jobs], model_id, revision, fixed)
+        with patch.object(load_estimator, "estimate_arrivals", at_fixed_time):
+            await self.run_cluster(scenario, dict(fast=20, slow=15), sessions=4)
 
 
 class JoinRuleTests(unittest.TestCase):

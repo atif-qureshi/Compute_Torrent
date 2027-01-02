@@ -1,4 +1,4 @@
-﻿FROM node:22-alpine
+﻿FROM node:22-alpine@sha256:83d923b3c7447fd998cbada9d918d67f64efc7375a104f4ce681f0e8cd496400
 
 WORKDIR /app
 
@@ -8,7 +8,11 @@ RUN npm ci --omit=dev --fetch-retries=5 --fetch-timeout=120000 --no-audit --no-f
 COPY . .
 COPY package.json ./
 RUN test -s package.json && npm run build
-RUN node -e "require('node:fs').writeFileSync('package.json', JSON.stringify({name:'computetorrent-website',version:'1.0.0',private:true}))"
+RUN node -e "require('node:fs').writeFileSync('package.json', JSON.stringify({name:'computetorrent-web',version:'1.0.0',private:true}))"
+
+# Next.js writes only its own cache.
+RUN mkdir -p .next/cache && chown -R node:node .next/cache
+USER node
 
 EXPOSE 3000
 

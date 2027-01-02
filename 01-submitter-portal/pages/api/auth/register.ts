@@ -12,6 +12,7 @@ export default async function register(req: NextApiRequest, res: NextApiResponse
       headers: {
         'Content-Type': 'application/json',
         'X-Public-Origin': requestPublicOrigin(req),
+        'X-CT-Client-Address': req.socket.remoteAddress || '',
       },
       body: JSON.stringify(req.body ?? {}),
     })

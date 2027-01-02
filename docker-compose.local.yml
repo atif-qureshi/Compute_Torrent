@@ -1,7 +1,8 @@
 services:
   # PostgreSQL Database
   postgres:
-    image: postgres:18-alpine
+    security_opt: [no-new-privileges:true]
+    image: postgres:18-alpine@sha256:8b91ad9fee480dd9c050dd82285299bd6922db2a7cf19afb00fdb936ec561ce5
     container_name: computetorrent-postgres
     environment:
       POSTGRES_USER: postgres
@@ -20,6 +21,9 @@ services:
 
   # Orchestrator API
   orchestrator:
+    security_opt: [no-new-privileges:true]
+    cap_drop: [ALL]
+    cap_add: [DAC_OVERRIDE]  # Its data folder can belong to any user of the host.
     build:
       context: .
       dockerfile: orchestrator/Dockerfile
@@ -33,9 +37,21 @@ services:
       DATABASE_URL: postgresql://postgres:${POSTGRES_PASSWORD}@postgres:5432/computetorrent
       COMPUTETORRENT_API_TOKEN: ${COMPUTETORRENT_API_TOKEN}
       COMPUTETORRENT_JWT_SECRET: ${COMPUTETORRENT_JWT_SECRET:-${COMPUTETORRENT_SESSION_SECRET}}
+      # Signs admin sessions. Empty: the coordinator makes one and keeps it in PostgreSQL.
+      # Never give it to the web portals below.
+      COMPUTETORRENT_ADMIN_JWT_SECRET: ${COMPUTETORRENT_ADMIN_JWT_SECRET:-}
       COMPUTETORRENT_SEEDER_ENROLLMENT_TOKEN: ${COMPUTETORRENT_SEEDER_ENROLLMENT_TOKEN}
-      COMPUTETORRENT_LLAMA_IMAGE: ${COMPUTETORRENT_LLAMA_IMAGE:-ghcr.io/ggml-org/llama.cpp:light}
-      COMPUTETORRENT_LLAMA_CUDA_IMAGE: ${COMPUTETORRENT_LLAMA_CUDA_IMAGE:-ghcr.io/ggml-org/llama.cpp:full-cuda}
+      # Limits; 0 turns one off.
+      COMPUTETORRENT_REGISTRATIONS_PER_HOUR: ${COMPUTETORRENT_REGISTRATIONS_PER_HOUR:-10}
+      COMPUTETORRENT_ENROLLMENTS_PER_HOUR: ${COMPUTETORRENT_ENROLLMENTS_PER_HOUR:-30}
+      COMPUTETORRENT_MAX_NODES_PER_USER: ${COMPUTETORRENT_MAX_NODES_PER_USER:-20}
+      COMPUTETORRENT_JOBS_PER_HOUR: ${COMPUTETORRENT_JOBS_PER_HOUR:-60}
+      COMPUTETORRENT_OPEN_JOBS_PER_USER: ${COMPUTETORRENT_OPEN_JOBS_PER_USER:-5}
+      COMPUTETORRENT_RESUME_WAIT_SECONDS: ${COMPUTETORRENT_RESUME_WAIT_SECONDS:-180}
+      COMPUTETORRENT_ENABLE_DOCS: ${COMPUTETORRENT_ENABLE_DOCS:-false}
+      COMPUTETORRENT_GEOIP_LOOKUP: ${COMPUTETORRENT_GEOIP_LOOKUP:-false}
+      COMPUTETORRENT_LLAMA_IMAGE: ${COMPUTETORRENT_LLAMA_IMAGE:-ghcr.io/ggml-org/llama.cpp:light@sha256:69337ffb6868489ecb2dcd1f4f72e39c08b156c9bce1ea591bce516031251d64}
+      COMPUTETORRENT_LLAMA_CUDA_IMAGE: ${COMPUTETORRENT_LLAMA_CUDA_IMAGE:-ghcr.io/ggml-org/llama.cpp:full-cuda@sha256:0b128dd215ced0b1ba7e1dd5d8c92ed969c5c5098462faf33b62eca46b6a2881}
       COMPUTETORRENT_SWARM_URL: http://swarm:4001
       COMPUTETORRENT_SWARM_DATA: /data
       COMPUTETORRENT_PETALS_URL: http://petals:8002
@@ -79,6 +95,9 @@ services:
     restart: unless-stopped
 
   swarm:
+    security_opt: [no-new-privileges:true]
+    cap_drop: [ALL]
+    cap_add: [DAC_OVERRIDE]
     build:
       context: ./07-network-layer
       dockerfile: Dockerfile
@@ -100,6 +119,9 @@ services:
     restart: unless-stopped
 
   petals:
+    security_opt: [no-new-privileges:true]
+    cap_drop: [ALL]
+    cap_add: [DAC_OVERRIDE]
     build: ./08-provider-node/06-petals-runtime
     # Keep gateway experiments separate from provider-owned runtime image tags.
     image: computetorrent-petals-gateway:local
@@ -111,9 +133,9 @@ services:
       PETALS_RELAY_PUBLIC_URL: ${PETALS_RELAY_PUBLIC_URL:-}
     volumes:
       - ./runtime/petals-cache:/cache
+      # No source files here: the gateway and the job program it starts must come
+      # from the same image. Rebuild the image after changing either.
       - ./runtime/petals-jobs:/jobs
-      - ./08-provider-node/06-petals-runtime/gateway.py:/app/gateway.py:ro
-      - ./08-provider-node/06-petals-runtime/relay_transport.py:/app/relay_transport.py:ro
     ports:
       - "127.0.0.1:8002:8002"
       # Only a TLS ingress on this host may forward the relay listener.
@@ -127,6 +149,8 @@ services:
 
   # Submitter Portal (Next.js)
   portal:
+    security_opt: [no-new-privileges:true]
+    cap_drop: [ALL]
     build:
       context: ./01-submitter-portal
       dockerfile: Dockerfile
@@ -144,14 +168,14 @@ services:
       COMPUTETORRENT_COORDINATOR_WS_URL: ${COMPUTETORRENT_COORDINATOR_WS_URL:-}
     ports:
       - "${COMPUTETORRENT_PORTAL_BIND_IP:-0.0.0.0}:3000:3000"
-    volumes:
-      - ./runtime:/app/runtime:ro
     networks:
       - computetorrent
     restart: unless-stopped
 
   # ComputeTorrent Website (Landing Page, Auth, Download Hub & Portal)
   website:
+    security_opt: [no-new-privileges:true]
+    cap_drop: [ALL]
     build:
       context: ./Website
       dockerfile: Dockerfile
@@ -169,14 +193,14 @@ services:
       COMPUTETORRENT_COORDINATOR_WS_URL: ${COMPUTETORRENT_COORDINATOR_WS_URL:-}
     ports:
       - "${COMPUTETORRENT_WEBSITE_BIND_IP:-0.0.0.0}:3001:3000"
-    volumes:
-      - ./runtime:/app/runtime:ro
     networks:
       - computetorrent
     restart: unless-stopped
 
   # Admin Dashboard (Next.js)
   admin-dashboard:
+    security_opt: [no-new-privileges:true]
+    cap_drop: [ALL]
     image: admin-dashboard
     build:
       context: ./admin-dashboard

@@ -146,7 +146,8 @@ def users(coordinator, args):
             thread.start()
         for thread in threads:
             thread.join()
-        wall = time.monotonic() - started
+        # Windows clocks tick every 16 ms; a faster run would divide by zero below.
+        wall = max(time.monotonic() - started, 1e-3)
         runs = [timings(job) for job, _, _ in jobs]
         runs = [r for r in runs if r]
         tokens = sum(job["metrics"]["generated_tokens"] for job, _, _ in jobs if job["status"] == "completed")

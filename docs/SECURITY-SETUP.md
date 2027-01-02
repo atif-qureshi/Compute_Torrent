@@ -21,6 +21,13 @@ docker exec -it computetorrent-postgres psql -U postgres -c "\password postgres"
 
 Connected providers keep working after a new join code; only new ones need it.
 
+Admin sessions have their own signing key. Leave `COMPUTETORRENT_ADMIN_JWT_SECRET` empty to let the
+coordinator make one and keep it in PostgreSQL. If you set it, do not reuse another value from `.env`,
+and do not give it to the web portals.
+
+Set `COMPUTETORRENT_COOKIE_SECURE=true` as soon as users open the websites over https, and not before:
+browsers do not send such cookies over http.
+
 ## 2. Website address and email
 
 Set `PUBLIC_WEB_URL` to the address that users open. Otherwise reset links point to `localhost`.

@@ -34,3 +34,6 @@ Website/ComputeTorrent-Provider-Installer/
 
 # Local AWS provider device inventory (contains live EC2 public IPs)
 tools/aws_fleet_devices.json
+
+# TypeScript cache
+**/*.tsbuildinfo

@@ -2,6 +2,7 @@ import React, { useState } from 'react'
 import Head from 'next/head'
 import { useRouter } from 'next/router'
 import Icon from '../components/Icon'
+import { safeNext } from '../lib/safeNext'
 
 export default function AdminLogin() {
   const router = useRouter()
@@ -24,14 +25,7 @@ export default function AdminLogin() {
       if (!response.ok) {
         throw new Error(body.detail || 'Invalid administrator credentials')
       }
-      const next =
-        typeof router.query.next === 'string' &&
-        router.query.next.startsWith('/') &&
-        !router.query.next.startsWith('//') &&
-        router.query.next !== '/'
-          ? router.query.next
-          : '/dashboard'
-      window.location.href = next
+      window.location.href = safeNext(router.query.next, '/dashboard')
     } catch (err: any) {
       setError(err?.message || 'Sign-in failed')
     } finally {

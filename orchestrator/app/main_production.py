@@ -2,7 +2,8 @@ from control_routes import candidates as route_candidates, proof as route_proof,
 from auth import (
     VALID_ROLES, REQUESTER_ROLES, WORKER_ROLES, ROLE_LABELS,
     hash_password, verify_password, create_access_token, decode_access_token,
-    decode_admin_token, verify_login, password_version,
+    decode_admin_token, verify_login, password_version, needs_rehash,
+    revoke_token, set_admin_secret, use_revocation_store,
     generate_node_api_token, hash_token, seal_node_token, unseal_node_token,
     Principal, extract_bearer_token,
 )
@@ -11,15 +12,17 @@ from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect, Uplo
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi import Request
 from fastapi.responses import JSONResponse, FileResponse
-from sqlalchemy import create_engine, Column, Integer, String, Float, Boolean, DateTime, JSON, text
+from sqlalchemy import create_engine, func, Column, Integer, String, Float, Boolean, DateTime, JSON, text
 from sqlalchemy.ext.declarative import declarative_base
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.orm.attributes import flag_modified
 from pydantic import BaseModel
 from typing import Optional, List, Dict, Literal
 from datetime import datetime, timedelta
-from rate_limit import LoginGuard, client_address
+from rate_limit import BodyLimit, LoginGuard, Quota, client_address
 from mailer import is_smtp_configured, send_verification_email, send_password_reset_email
+from contextlib import contextmanager
+import threading
 import json
 import math
 import shutil
@@ -156,6 +159,18 @@ if DB_AVAILABLE:
         description = Column(String, nullable=False)
         created_at = Column(DateTime, default=datetime.utcnow)
 
+    class RevokedToken(Base):
+        """A signed-out session token, kept until the token would have expired anyway."""
+        __tablename__ = "revoked_tokens"
+        jti = Column(String, primary_key=True)
+        expires_at = Column(Integer, index=True, nullable=False)
+
+    class ServerSecret(Base):
+        """Keys the coordinator made for itself. Nothing else can read this table."""
+        __tablename__ = "server_secrets"
+        name = Column(String, primary_key=True)
+        value = Column(String, nullable=False)
+
     # Create tables and apply additive multi-tenant migrations on existing volumes
     try:
         Base.metadata.create_all(bind=engine)
@@ -171,6 +186,35 @@ if DB_AVAILABLE:
         print("✅ Database tables created and migrated")
     except Exception as e:
         print(f"[WARN] Table creation warning: {e}")
+
+    class DatabaseRevocations:
+        """Signed-out tokens, so that they stay signed out after a restart."""
+
+        def add(self, jti: str, expires: int) -> None:
+            with SessionLocal() as db:
+                db.query(RevokedToken).filter(RevokedToken.expires_at < int(time.time())).delete()
+                db.merge(RevokedToken(jti=jti, expires_at=expires))
+                db.commit()
+
+        def __contains__(self, jti: str) -> bool:
+            with SessionLocal() as db:
+                return db.query(RevokedToken.jti).filter(RevokedToken.jti == jti).first() is not None
+
+    def _own_admin_secret() -> str:
+        """The admin signing key for installations that did not set COMPUTETORRENT_ADMIN_JWT_SECRET."""
+        with SessionLocal() as db:
+            row = db.get(ServerSecret, "admin-jwt")
+            if row is None:
+                row = ServerSecret(name="admin-jwt", value=secrets.token_hex(32))
+                db.add(row)
+                db.commit()
+            return row.value
+
+    use_revocation_store(DatabaseRevocations())
+    try:
+        set_admin_secret(_own_admin_secret())
+    except Exception as e:
+        print(f"[WARN] Admin sessions will end at every restart, no stored signing key: {type(e).__name__}")
 # Mock storage is also initialized in database mode so request handlers can
 # use one shared code path for status and connected provider bookkeeping.
 MOCK_TASKS = {}
@@ -184,6 +228,23 @@ MOCK_USER_MODELS = {}
 MOCK_AUTH_TOKENS = {}
 _EMAIL_RATE_LIMITS: Dict[str, float] = {}
 login_guard = LoginGuard()
+
+
+def _limit(name: str, default: int) -> int:
+    return max(0, int(os.getenv(name, str(default))))
+
+
+# 0 turns a limit off. The "everybody" ones also hold when all visitors share one address,
+# as they do behind Docker's own network.
+register_quota = Quota(_limit("COMPUTETORRENT_REGISTRATIONS_PER_HOUR", 10), 3600)
+register_total = Quota(20 * register_quota.limit, 3600)
+enroll_quota = Quota(_limit("COMPUTETORRENT_ENROLLMENTS_PER_HOUR", 30), 3600)
+MAX_NODES_PER_USER = _limit("COMPUTETORRENT_MAX_NODES_PER_USER", 20)
+
+
+def _too_many(wait_s: int, what: str) -> HTTPException:
+    return HTTPException(status_code=429, detail=f"Too many {what}. Try again in {math.ceil(wait_s / 60)} minute(s).",
+                         headers={"Retry-After": str(wait_s)})
 
 # Pydantic models
 class TaskCreate(BaseModel):
@@ -301,7 +362,10 @@ def teardown_chunk_swarm(chunk_id: str) -> None:
 app = FastAPI(
     title="ComputeTorrent Orchestrator",
     version="1.0.0",
-    description="Decentralized P2P LLM Inference Coordination"
+    description="Decentralized P2P LLM Inference Coordination",
+    # The API description lists every admin route, so it is public only on request.
+    **({} if os.getenv("COMPUTETORRENT_ENABLE_DOCS", "false").strip().lower() in {"1", "true", "yes"}
+       else dict(docs_url=None, redoc_url=None, openapi_url=None)),
 )
 
 # CORS - allow web portal
@@ -344,8 +408,16 @@ def is_valid_lan_ipv4(value: Optional[str]) -> bool:
     return isinstance(addr, ipaddress.IPv4Address) and not addr.is_loopback and not addr.is_link_local and not addr.is_unspecified
 
 
+_LAN_NETWORKS = tuple(ipaddress.ip_network(n) for n in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"))
+
+
+def is_private_lan_ipv4(value: Optional[str]) -> bool:
+    """An address inside somebody's own network, never one on the Internet."""
+    return is_valid_lan_ipv4(value) and any(ipaddress.ip_address(value.strip()) in n for n in _LAN_NETWORKS)
+
+
 def record_host_lan_state(lan_ip: str, interface: Optional[str] = None, source: str = "provider-heartbeat") -> Optional[dict]:
-    if not is_valid_lan_ipv4(lan_ip):
+    if not is_private_lan_ipv4(lan_ip):
         return None
     lan_ip = lan_ip.strip()
     payload = {
@@ -369,7 +441,7 @@ def current_host_lan_state() -> dict:
     if HOST_NETWORK_FILE.is_file():
         try:
             disk = json.loads(HOST_NETWORK_FILE.read_text(encoding="utf-8-sig"))
-            if isinstance(disk, dict) and is_valid_lan_ipv4(disk.get("lan_ip")):
+            if isinstance(disk, dict) and is_private_lan_ipv4(disk.get("lan_ip")):
                 best = {
                     "lan_ip": str(disk["lan_ip"]).strip(),
                     "interface": disk.get("interface"),
@@ -698,14 +770,19 @@ _PUBLIC_API_PATHS = {
 
 @app.middleware("http")
 async def protect_api(request: Request, call_next):
-    path = request.url.path
+    # The path the router uses. request.url is built from the Host header, which the
+    # caller controls: "Host: x/api/health?" once made every path look public.
+    path = request.scope["path"]
     is_public_avatar = request.method == "GET" and path.startswith("/api/avatars/")
     if path.startswith("/api/") and path not in _PUBLIC_API_PATHS and not is_public_avatar:
-        principal = _resolve_principal(request)
+        principal = await asyncio.to_thread(_resolve_principal, request)
         if not principal:
             return JSONResponse({"detail": "A valid bearer token or user session is required"}, status_code=401)
         request.state.principal = principal
     return await call_next(request)
+
+# What a database step in a worker thread returns when its request handler should go on.
+CONTINUE = object()
 
 # WebSocket connection manager
 PROVIDER_HEARTBEAT_TIMEOUT = 45
@@ -908,14 +985,14 @@ def _consume_auth_token(raw_token: str, purpose: str) -> Optional[str]:
     if DB_AVAILABLE:
         db = get_db()
         try:
-            row = db.query(AuthToken).filter(
-                AuthToken.token_hash == token_digest,
-                AuthToken.purpose == purpose,
-            ).first()
-            if not row or row.used_at is not None or row.expires_at < now:
+            # One statement, so that of two requests at the same moment only one succeeds.
+            used = db.query(AuthToken).filter(
+                AuthToken.token_hash == token_digest, AuthToken.purpose == purpose,
+                AuthToken.used_at.is_(None), AuthToken.expires_at >= now,
+            ).update({"used_at": now}, synchronize_session=False)
+            if used != 1:
                 return None
-            row.used_at = now
-            user_id = row.user_id
+            user_id = db.query(AuthToken.user_id).filter(AuthToken.token_hash == token_digest).scalar()
             db.commit()
             return user_id
         finally:
@@ -959,6 +1036,19 @@ def _list_user_models_for_owner(owner_user_id: str) -> list:
     items = [m for m in MOCK_USER_MODELS.values() if m["owner_user_id"] == owner_user_id]
     items.sort(key=lambda m: m.get("created_at", ""), reverse=True)
     return items
+
+
+def _is_operator_node(node_id: str) -> bool:
+    """A provider that joined with the operator's own code, not with a user's node token."""
+    if DB_AVAILABLE:
+        db = get_db()
+        try:
+            row = db.query(Seeder.owner_user_id).filter(Seeder.node_id == node_id).first()
+            return row is not None and row[0] is None
+        finally:
+            db.close()
+    row = MOCK_SEEDERS.get(node_id)
+    return row is not None and row.get("owner_user_id") is None
 
 
 def _get_node_owner(node_id: str) -> Optional[str]:
@@ -1065,7 +1155,7 @@ async def network_status():
     }
 
 @app.get("/api/public/stats")
-async def public_network_stats():
+def public_network_stats():
     """Public aggregate network telemetry. Never exposes private user models, weights, or prompts."""
     online_ids = list(manager.active_seeders.keys())
     total_vram_mib = 0.0
@@ -1102,7 +1192,10 @@ async def register_user(payload: RegisterRequest, request: Request):
         raise HTTPException(status_code=422, detail="Password must be between 8 and 128 characters")
     if payload.role not in VALID_ROLES:
         raise HTTPException(status_code=422, detail="Invalid role selection")
-    if _lookup_user_by_email(email):
+    wait_s = register_quota.take(client_address(request)) or register_total.take("everybody")
+    if wait_s:
+        raise _too_many(wait_s, "new accounts from this address")
+    if await asyncio.to_thread(_lookup_user_by_email, email):
         raise HTTPException(status_code=409, detail="An account with this email already exists")
 
     user_id = f"usr-{uuid.uuid4().hex[:16]}"
@@ -1113,33 +1206,35 @@ async def register_user(payload: RegisterRequest, request: Request):
     created_at = datetime.utcnow()
 
     if DB_AVAILABLE:
-        db = get_db()
-        try:
-            db.add(User(
-                id=user_id,
-                email=email,
-                name=name,
-                password_hash=pw_hash,
-                role=payload.role,
-                avatar_url=None,
-                auth_provider="email",
-                email_verified=False,
-                node_api_token_hash=node_token_hash,
-                node_api_token_sealed=node_token_sealed,
-                created_at=created_at,
-            ))
-            db.add(CreditLedger(
-                account_id=user_id,
-                entry_type="grant",
-                amount=100,
-                description="Initial workspace credit grant",
-            ))
-            db.commit()
-        except Exception:
-            db.rollback()
-            raise HTTPException(status_code=503, detail="Could not create account")
-        finally:
-            db.close()
+        def in_database():
+            db = get_db()
+            try:
+                db.add(User(
+                    id=user_id,
+                    email=email,
+                    name=name,
+                    password_hash=pw_hash,
+                    role=payload.role,
+                    avatar_url=None,
+                    auth_provider="email",
+                    email_verified=False,
+                    node_api_token_hash=node_token_hash,
+                    node_api_token_sealed=node_token_sealed,
+                    created_at=created_at,
+                ))
+                db.add(CreditLedger(
+                    account_id=user_id,
+                    entry_type="grant",
+                    amount=100,
+                    description="Initial workspace credit grant",
+                ))
+                db.commit()
+            except Exception:
+                db.rollback()
+                raise HTTPException(status_code=503, detail="Could not create account")
+            finally:
+                db.close()
+        await asyncio.to_thread(in_database)
     else:
         MOCK_USERS[user_id] = {
             "id": user_id,
@@ -1165,7 +1260,7 @@ async def register_user(payload: RegisterRequest, request: Request):
 
     verification_sent = False
     try:
-        verify_token = _create_auth_token(user_id, "verify_email", ttl_minutes=60 * 24)
+        verify_token = await asyncio.to_thread(_create_auth_token, user_id, "verify_email", ttl_minutes=60 * 24)
         verify_url = f"{_public_web_url(request)}/verify-email?token={verify_token}"
         delivery = await asyncio.to_thread(send_verification_email, email, name, verify_url)
         verification_sent = bool(delivery.get("sent"))
@@ -1192,6 +1287,27 @@ async def register_user(payload: RegisterRequest, request: Request):
     }
 
 
+def _store_stronger_hash(user_id: str, password: str) -> str:
+    """Hash the password again with today's work factor, now that we have seen it."""
+    stronger = hash_password(password)
+    if DB_AVAILABLE:
+        with SessionLocal() as db:
+            db.query(User).filter(User.id == user_id).update({"password_hash": stronger})
+            db.commit()
+    elif user_id in MOCK_USERS:
+        MOCK_USERS[user_id]["password_hash"] = stronger
+    return stronger
+
+
+@app.post("/api/auth/logout")
+def logout_user(request: Request):
+    """End this session at the coordinator too. Other devices stay signed in."""
+    _current_principal(request)
+    token = extract_bearer_token(request.headers.get("authorization"))
+    revoke_token(decode_access_token(token) or decode_admin_token(token))
+    return {"status": "ok"}
+
+
 @app.post("/api/auth/login")
 async def login_user(payload: LoginRequest, request: Request):
     email = payload.email.strip().lower()[:160]
@@ -1200,11 +1316,13 @@ async def login_user(payload: LoginRequest, request: Request):
     if wait_s:
         raise HTTPException(status_code=429, detail=f"Too many failed sign-in attempts. Try again in {math.ceil(wait_s / 60)} minute(s).",
                             headers={"Retry-After": str(wait_s)})
-    user = _lookup_user_by_email(email)
+    user = await asyncio.to_thread(_lookup_user_by_email, email)
     if not await asyncio.to_thread(verify_login, payload.password[:1024], user.get("password_hash") if user else None):
         login_guard.fail(email, address)
         raise HTTPException(status_code=401, detail="Invalid email or password")
     login_guard.succeed(email, address)
+    if needs_rehash(user["password_hash"]):
+        user = {**user, "password_hash": await asyncio.to_thread(_store_stronger_hash, user["id"], payload.password[:1024])}
     jwt_token = create_access_token(user["id"], user["email"], user["name"], user["role"], user["password_hash"])
     node_token = unseal_node_token(user.get("node_api_token_sealed", "")) if user["role"] in WORKER_ROLES else None
     return {
@@ -1245,7 +1363,7 @@ class SendVerificationRequest(BaseModel):
 
 
 @app.get("/api/auth/me")
-async def auth_me(request: Request):
+def auth_me(request: Request):
     principal = _current_principal(request)
     if principal.is_operator:
         return {
@@ -1278,7 +1396,7 @@ async def send_verification(request: Request, payload: Optional[SendVerification
     principal = _current_principal(request)
     if principal.is_operator:
         return {"status": "ok", "message": "Operator account is already verified.", "sent": False}
-    user = _lookup_user_by_id(principal.user_id)
+    user = await asyncio.to_thread(_lookup_user_by_id, principal.user_id)
     if not user:
         raise HTTPException(status_code=404, detail="Account not found")
     if user.get("email_verified"):
@@ -1292,7 +1410,7 @@ async def send_verification(request: Request, payload: Optional[SendVerification
         raise HTTPException(status_code=429, detail=f"Please wait {wait_s}s before requesting another verification email.")
     _EMAIL_RATE_LIMITS[rl_key] = now_ts
 
-    token = _create_auth_token(user["id"], "verify_email", ttl_minutes=60 * 24)
+    token = await asyncio.to_thread(_create_auth_token, user["id"], "verify_email", ttl_minutes=60 * 24)
     origin = payload.origin if payload else None
     verify_url = f"{_public_web_url(request, origin)}/verify-email?token={token}"
     delivery = await asyncio.to_thread(send_verification_email, user["email"], user["name"], verify_url)
@@ -1315,7 +1433,7 @@ async def send_verification(request: Request, payload: Optional[SendVerification
 
 
 @app.post("/api/auth/verify-email")
-async def verify_email(payload: VerifyEmailRequest):
+def verify_email(payload: VerifyEmailRequest):
     user_id = _consume_auth_token(payload.token, "verify_email")
     if not user_id:
         raise HTTPException(status_code=400, detail="Verification link is invalid or has expired. Request a new one from your Profile page.")
@@ -1335,7 +1453,7 @@ async def verify_email(payload: VerifyEmailRequest):
 
 
 @app.post("/api/auth/forgot-password")
-async def forgot_password(payload: ForgotPasswordRequest, request: Request, background: BackgroundTasks):
+def forgot_password(payload: ForgotPasswordRequest, request: Request, background: BackgroundTasks):
     email = payload.email.strip().lower()
     if not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", email) or len(email) > 160:
         raise HTTPException(status_code=422, detail="Enter a valid email address")
@@ -1374,21 +1492,23 @@ async def forgot_password(payload: ForgotPasswordRequest, request: Request, back
 async def reset_password(payload: ResetPasswordRequest):
     if len(payload.new_password) < 8 or len(payload.new_password) > 128:
         raise HTTPException(status_code=422, detail="New password must be between 8 and 128 characters")
-    user_id = _consume_auth_token(payload.token, "reset_password")
+    user_id = await asyncio.to_thread(_consume_auth_token, payload.token, "reset_password")
     if not user_id:
         raise HTTPException(status_code=400, detail="Password reset link is invalid or has expired. Please request a new reset link.")
     new_hash = await asyncio.to_thread(hash_password, payload.new_password)
     if DB_AVAILABLE:
-        db = get_db()
-        try:
-            row = db.query(User).filter(User.id == user_id).first()
-            if not row:
-                raise HTTPException(status_code=404, detail="Account not found")
-            row.password_hash = new_hash
-            row.email_verified = True
-            db.commit()
-        finally:
-            db.close()
+        def in_database():
+            db = get_db()
+            try:
+                row = db.query(User).filter(User.id == user_id).first()
+                if not row:
+                    raise HTTPException(status_code=404, detail="Account not found")
+                row.password_hash = new_hash
+                row.email_verified = True
+                db.commit()
+            finally:
+                db.close()
+        await asyncio.to_thread(in_database)
     elif user_id in MOCK_USERS:
         MOCK_USERS[user_id]["password_hash"] = new_hash
         MOCK_USERS[user_id]["email_verified"] = True
@@ -1400,7 +1520,7 @@ async def upload_avatar(request: Request, file: UploadFile = File(...)):
     principal = _current_principal(request)
     if principal.is_operator:
         raise HTTPException(status_code=403, detail="Operator avatar cannot be changed here")
-    user = _lookup_user_by_id(principal.user_id)
+    user = await asyncio.to_thread(_lookup_user_by_id, principal.user_id)
     if not user:
         raise HTTPException(status_code=404, detail="Account not found")
 
@@ -1431,22 +1551,24 @@ async def upload_avatar(request: Request, file: UploadFile = File(...)):
     new_avatar_url = f"/api/avatars/{filename}"
 
     if DB_AVAILABLE:
-        db = get_db()
-        try:
-            row = db.query(User).filter(User.id == principal.user_id).first()
-            if not row:
+        def in_database():
+            db = get_db()
+            try:
+                row = db.query(User).filter(User.id == principal.user_id).first()
+                if not row:
+                    dest.unlink(missing_ok=True)
+                    raise HTTPException(status_code=404, detail="Account not found")
+                row.avatar_url = new_avatar_url
+                db.commit()
+            except HTTPException:
+                raise
+            except Exception:
+                db.rollback()
                 dest.unlink(missing_ok=True)
-                raise HTTPException(status_code=404, detail="Account not found")
-            row.avatar_url = new_avatar_url
-            db.commit()
-        except HTTPException:
-            raise
-        except Exception:
-            db.rollback()
-            dest.unlink(missing_ok=True)
-            raise HTTPException(status_code=503, detail="Could not save avatar")
-        finally:
-            db.close()
+                raise HTTPException(status_code=503, detail="Could not save avatar")
+            finally:
+                db.close()
+        await asyncio.to_thread(in_database)
     elif principal.user_id in MOCK_USERS:
         MOCK_USERS[principal.user_id]["avatar_url"] = new_avatar_url
 
@@ -1466,7 +1588,7 @@ async def upload_avatar(request: Request, file: UploadFile = File(...)):
 
 
 @app.delete("/api/auth/avatar")
-async def delete_avatar(request: Request):
+def delete_avatar(request: Request):
     principal = _current_principal(request)
     if principal.is_operator:
         raise HTTPException(status_code=403, detail="Operator avatar cannot be changed here")
@@ -1500,7 +1622,7 @@ async def delete_avatar(request: Request):
 
 
 @app.get("/api/avatars/{filename}")
-async def serve_avatar(filename: str):
+def serve_avatar(filename: str):
     if not _SAFE_AVATAR_FILE_RE.fullmatch(filename):
         raise HTTPException(status_code=404, detail="Avatar not found")
     target = (USER_AVATARS_DIR / filename).resolve()
@@ -1518,7 +1640,7 @@ async def serve_avatar(filename: str):
 
 
 @app.patch("/api/auth/profile")
-async def update_profile(payload: UpdateProfileRequest, request: Request):
+def update_profile(payload: UpdateProfileRequest, request: Request):
     principal = _current_principal(request)
     if principal.is_operator:
         raise HTTPException(status_code=403, detail="Operator profile cannot be edited here")
@@ -1602,7 +1724,7 @@ async def change_password(payload: ChangePasswordRequest, request: Request):
         raise HTTPException(status_code=403, detail="Operator password is managed via environment variables")
     if len(payload.new_password) < 8 or len(payload.new_password) > 128:
         raise HTTPException(status_code=422, detail="New password must be between 8 and 128 characters")
-    user = _lookup_user_by_id(principal.user_id)
+    user = await asyncio.to_thread(_lookup_user_by_id, principal.user_id)
     if not user:
         raise HTTPException(status_code=404, detail="Account not found")
 
@@ -1624,20 +1746,22 @@ async def change_password(payload: ChangePasswordRequest, request: Request):
 
     new_hash = await asyncio.to_thread(hash_password, payload.new_password)
     if DB_AVAILABLE:
-        db = get_db()
-        try:
-            row = db.query(User).filter(User.id == principal.user_id).first()
-            if not row:
-                raise HTTPException(status_code=404, detail="Account not found")
-            row.password_hash = new_hash
-            db.commit()
-        except HTTPException:
-            raise
-        except Exception:
-            db.rollback()
-            raise HTTPException(status_code=503, detail="Could not update password")
-        finally:
-            db.close()
+        def in_database():
+            db = get_db()
+            try:
+                row = db.query(User).filter(User.id == principal.user_id).first()
+                if not row:
+                    raise HTTPException(status_code=404, detail="Account not found")
+                row.password_hash = new_hash
+                db.commit()
+            except HTTPException:
+                raise
+            except Exception:
+                db.rollback()
+                raise HTTPException(status_code=503, detail="Could not update password")
+            finally:
+                db.close()
+        await asyncio.to_thread(in_database)
     elif principal.user_id in MOCK_USERS:
         MOCK_USERS[principal.user_id]["password_hash"] = new_hash
 
@@ -1652,7 +1776,7 @@ async def change_password(payload: ChangePasswordRequest, request: Request):
 
 
 @app.post("/api/auth/rotate-node-token")
-async def rotate_node_token(request: Request):
+def rotate_node_token(request: Request):
     principal = _current_principal(request)
     if principal.is_operator or principal.role not in WORKER_ROLES:
         raise HTTPException(status_code=403, detail="Worker Node or Full Node role required")
@@ -1703,7 +1827,7 @@ def _serialize_user_model(m: dict) -> dict:
 
 
 @app.get("/api/models")
-async def list_models(request: Request):
+def list_models(request: Request):
     principal = _current_principal(request)
     if principal.is_operator:
         MODEL_REGISTRY.clear()
@@ -1715,6 +1839,8 @@ async def list_models(request: Request):
 
 MAX_MODEL_BYTES = 512 * 1024 * 1024
 MAX_USER_MODELS_BYTES = int(float(os.getenv("COMPUTETORRENT_USER_MODEL_QUOTA_GB", "2")) * 1024 ** 3)
+app.add_middleware(BodyLimit, default=1024 ** 2, paths={
+    "/api/models": MAX_MODEL_BYTES + 1024 ** 2, "/api/auth/avatar": _AVATAR_MAX_BYTES + 64 * 1024})
 
 
 def _model_number(source, field: str, default: int) -> int:
@@ -1767,7 +1893,7 @@ async def _create_user_model(request: Request, model_id: str):
 
     if "multipart/form-data" in content_type:
         user_folder = USER_MODELS_DIR / principal.user_id
-        _check_model_upload_size(request, user_folder)
+        await asyncio.to_thread(_check_model_upload_size, request, user_folder)
         form = await request.form()
         name = str(form.get("name") or "").strip()
         model_type = str(form.get("model_type") or "gguf").strip()
@@ -1809,7 +1935,7 @@ async def _create_user_model(request: Request, model_id: str):
                             raise HTTPException(status_code=413, detail="Uploaded model artifact exceeds 512 MB limit")
                         hasher.update(chunk)
                         handle.write(chunk)
-                if _folder_bytes(user_folder) > MAX_USER_MODELS_BYTES:  # Counts parallel uploads too.
+                if (await asyncio.to_thread(_folder_bytes, user_folder)) > MAX_USER_MODELS_BYTES:  # Counts parallel uploads too.
                     raise HTTPException(status_code=413, detail="Your model storage is full. Delete a model first.")
                 file_name = safe_name
                 file_path_str = str(dest_file)
@@ -1863,28 +1989,30 @@ async def _create_user_model(request: Request, model_id: str):
     }
 
     if DB_AVAILABLE:
-        db = get_db()
-        try:
-            db.add(UserModel(
-                id=model_id,
-                owner_user_id=principal.user_id,
-                name=name,
-                model_type=model_type,
-                source_identifier=source_identifier,
-                file_name=file_name,
-                file_path=file_path_str,
-                file_size_bytes=file_size,
-                sha256=sha256_hex,
-                config=config,
-                created_at=now,
-                updated_at=now,
-            ))
-            db.commit()
-        except Exception:
-            db.rollback()
-            raise HTTPException(status_code=503, detail="Could not save private model")
-        finally:
-            db.close()
+        def in_database():
+            db = get_db()
+            try:
+                db.add(UserModel(
+                    id=model_id,
+                    owner_user_id=principal.user_id,
+                    name=name,
+                    model_type=model_type,
+                    source_identifier=source_identifier,
+                    file_name=file_name,
+                    file_path=file_path_str,
+                    file_size_bytes=file_size,
+                    sha256=sha256_hex,
+                    config=config,
+                    created_at=now,
+                    updated_at=now,
+                ))
+                db.commit()
+            except Exception:
+                db.rollback()
+                raise HTTPException(status_code=503, detail="Could not save private model")
+            finally:
+                db.close()
+        await asyncio.to_thread(in_database)
     else:
         MOCK_USER_MODELS[model_id] = record
 
@@ -1892,7 +2020,7 @@ async def _create_user_model(request: Request, model_id: str):
 
 
 @app.get("/api/models/{model_id}")
-async def get_user_model(model_id: str, request: Request):
+def get_user_model(model_id: str, request: Request):
     principal = _current_principal(request)
     if DB_AVAILABLE:
         db = get_db()
@@ -1927,32 +2055,37 @@ async def update_user_model(model_id: str, request: Request):
     now = datetime.utcnow()
 
     if DB_AVAILABLE:
-        db = get_db()
-        try:
-            row = db.query(UserModel).filter(UserModel.id == model_id, UserModel.owner_user_id == principal.user_id).first()
-            if not row:
-                raise HTTPException(status_code=404, detail="Model not found")
-            if isinstance(body.get("name"), str) and body["name"].strip():
-                row.name = body["name"].strip()[:100]
-            if isinstance(body.get("source_identifier"), str) and body["source_identifier"].strip():
-                row.source_identifier = body["source_identifier"].strip()[:200]
-            if isinstance(body.get("config"), dict):
-                merged = dict(row.config or {})
-                merged.update(body["config"])
-                row.config = merged
-            row.updated_at = now
-            db.commit()
-            db.refresh(row)
-            return _serialize_user_model({
-                "id": row.id, "owner_user_id": row.owner_user_id, "name": row.name,
-                "model_type": row.model_type, "source_identifier": row.source_identifier,
-                "file_name": row.file_name, "file_size_bytes": row.file_size_bytes,
-                "sha256": row.sha256, "config": row.config or {},
-                "created_at": row.created_at.isoformat() if row.created_at else None,
-                "updated_at": row.updated_at.isoformat() if row.updated_at else None,
-            })
-        finally:
-            db.close()
+        def in_database():
+            db = get_db()
+            try:
+                row = db.query(UserModel).filter(UserModel.id == model_id, UserModel.owner_user_id == principal.user_id).first()
+                if not row:
+                    raise HTTPException(status_code=404, detail="Model not found")
+                if isinstance(body.get("name"), str) and body["name"].strip():
+                    row.name = body["name"].strip()[:100]
+                if isinstance(body.get("source_identifier"), str) and body["source_identifier"].strip():
+                    row.source_identifier = body["source_identifier"].strip()[:200]
+                if isinstance(body.get("config"), dict):
+                    merged = dict(row.config or {})
+                    merged.update(body["config"])
+                    row.config = merged
+                row.updated_at = now
+                db.commit()
+                db.refresh(row)
+                return _serialize_user_model({
+                    "id": row.id, "owner_user_id": row.owner_user_id, "name": row.name,
+                    "model_type": row.model_type, "source_identifier": row.source_identifier,
+                    "file_name": row.file_name, "file_size_bytes": row.file_size_bytes,
+                    "sha256": row.sha256, "config": row.config or {},
+                    "created_at": row.created_at.isoformat() if row.created_at else None,
+                    "updated_at": row.updated_at.isoformat() if row.updated_at else None,
+                })
+            finally:
+                db.close()
+            return CONTINUE
+        outcome = await asyncio.to_thread(in_database)
+        if outcome is not CONTINUE:
+            return outcome
 
     row = MOCK_USER_MODELS.get(model_id)
     if not row or row["owner_user_id"] != principal.user_id:
@@ -1968,7 +2101,7 @@ async def update_user_model(model_id: str, request: Request):
 
 
 @app.delete("/api/models/{model_id}")
-async def delete_user_model(model_id: str, request: Request):
+def delete_user_model(model_id: str, request: Request):
     principal = _current_principal(request)
     if principal.role not in REQUESTER_ROLES:
         raise HTTPException(status_code=403, detail="Model Requester or Full Node role required")
@@ -2003,13 +2136,20 @@ async def delete_user_model(model_id: str, request: Request):
     return {"id": model_id, "deleted": True}
 
 @app.get("/api/coordinator/enrollment-code")
-async def get_enrollment_code(request: Request):
+def get_enrollment_code(request: Request):
     if not valid_api_token(request.headers.get("authorization")):
         raise HTTPException(status_code=401, detail="Unauthorized")
     return {"enrollment_token": SEEDER_ENROLLMENT_TOKEN}
 
+def _count_nodes(owner_user_id: str) -> int:
+    if DB_AVAILABLE:
+        with SessionLocal() as db:
+            return db.query(Seeder).filter(Seeder.owner_user_id == owner_user_id, Seeder.status != "revoked").count()
+    return sum(s.get("owner_user_id") == owner_user_id and s.get("status") != "revoked" for s in MOCK_SEEDERS.values())
+
+
 @app.post("/api/seeders/enroll")
-async def enroll_seeder(enrollment: SeederEnrollment, request: Request):
+def enroll_seeder(enrollment: SeederEnrollment, request: Request):
     supplied = request.headers.get("x-enrollment-token", "").strip()
     if not supplied:
         supplied = extract_bearer_token(request.headers.get("authorization"))
@@ -2025,6 +2165,12 @@ async def enroll_seeder(enrollment: SeederEnrollment, request: Request):
 
     if not is_valid:
         raise HTTPException(status_code=401, detail="Invalid or disabled provider enrollment code")
+    if owner_user_id:
+        wait_s = enroll_quota.take(client_address(request), owner_user_id)
+        if wait_s:
+            raise _too_many(wait_s, "new providers")
+        if MAX_NODES_PER_USER and _count_nodes(owner_user_id) >= MAX_NODES_PER_USER:
+            raise HTTPException(status_code=409, detail=f"An account can have {MAX_NODES_PER_USER} providers. Revoke one first.")
     node_id = f"seeder-{secrets.token_hex(12)}"
     node_token = secrets.token_urlsafe(36)
     token_hash = hashlib.sha256(node_token.encode("utf-8")).hexdigest()
@@ -2046,6 +2192,31 @@ async def enroll_seeder(enrollment: SeederEnrollment, request: Request):
         MOCK_SEEDER_CREDENTIALS[node_id] = token_hash
     return {"node_id": node_id, "access_token": node_token, "owner_user_id": owner_user_id}
 
+_credit_lock = threading.Lock()
+
+
+@contextmanager
+def _locked_credits(db, account_id: str):
+    """Nobody else may read or change this balance until the transaction ends.
+
+    The lock in PostgreSQL covers several coordinators; the other one SQLite and threads.
+    """
+    with _credit_lock:
+        if db.get_bind().dialect.name == "postgresql":
+            db.execute(text("SELECT pg_advisory_xact_lock(hashtext(:account))"), {"account": "credits:" + account_id})
+        yield
+
+
+def _balance(db, account_id: str) -> Optional[float]:
+    """None for an account without any entry."""
+    return db.query(func.sum(CreditLedger.amount)).filter(CreditLedger.account_id == account_id).scalar()
+
+
+def _owner_group(node_id: str) -> str:
+    """Providers of one owner are not independent of each other."""
+    return manager.seeder_info.get(node_id, {}).get("owner_user_id") or node_id
+
+
 @app.post("/api/tasks", response_model=TaskResponse)
 async def create_task(task: TaskCreate, request: Request):
     '''Submit a new inference task'''
@@ -2061,14 +2232,14 @@ async def create_task(task: TaskCreate, request: Request):
         raise HTTPException(status_code=422, detail="Use either prompt or prompts, not both")
     model = MODEL_REGISTRY.get(task.model_name)
     if not model and not principal.is_operator:
-        owned_models = {m["id"]: m for m in _list_user_models_for_owner(principal.user_id)}
+        owned_models = {m["id"]: m for m in (await asyncio.to_thread(_list_user_models_for_owner, principal.user_id))}
         um = owned_models.get(task.model_name)
         if um and um.get("file_name") and um.get("sha256"):
             model = {"file": um["file_name"], "sha256": um["sha256"]}
     if not model:
         raise HTTPException(status_code=422, detail="Model is not registered or provisioned")
     eligible_seeders = []
-    for node_id in manager.active_seeders:
+    for node_id in list(manager.active_seeders):
         profile = manager.seeder_info.get(node_id, {}).get("profile", {})
         if profile.get("docker_ok") is False:
             continue
@@ -2082,7 +2253,9 @@ async def create_task(task: TaskCreate, request: Request):
     task_id = f"task-{uuid.uuid4().hex[:8]}"
     try:
         manifest = TaskSlicer().slice_task(task_id, prompts, task.model_name,
-                                           model["file"], model["sha256"], replicas=max(1, min(3, len(eligible_seeders))),
+                                           model["file"], model["sha256"],
+                                           # With one independent provider the result stays "unverified".
+                                           replicas=max(1, min(3, len({_owner_group(n) for n in eligible_seeders}))),
                                            max_tokens=task.max_tokens, mode=task.mode,
                                            min_ram_gb=task.min_ram_gb, require_cuda=task.require_cuda,
                                            adapter_file=model.get("adapter_file"),
@@ -2091,37 +2264,36 @@ async def create_task(task: TaskCreate, request: Request):
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     
     if DB_AVAILABLE:
-        db = get_db()
-        try:
-            entries = db.query(CreditLedger).filter(CreditLedger.account_id == effective_submitter).all()
-            balance = sum(entry.amount for entry in entries)
-            if not entries:
-                db.add(CreditLedger(account_id=effective_submitter, entry_type="grant", amount=100,
-                                    description="Initial demo credit grant"))
-                balance = 100
-            if balance < 1:
-                raise HTTPException(status_code=402, detail="Insufficient credits to submit a task")
-            chunks = manifest["chunks"]
-            
-            db_task = Task(
-                task_id=task_id,
-                owner_user_id=effective_submitter,
-                submitter_id=effective_submitter,
-                model_name=task.model_name,
-                prompt=json.dumps(prompts, ensure_ascii=False),
-                status="pending",
-                chunks=chunks
-            )
-            
-            db.add(db_task)
-            db.add(CreditLedger(account_id=effective_submitter, entry_type="task_cost", amount=-1,
-                                task_id=task_id, description="Inference task submission"))
-            db.commit()
-            db.refresh(db_task)
-            
-            created_at = db_task.created_at.isoformat()
-        finally:
-            db.close()
+        def in_database():
+            nonlocal created_at
+            db = get_db()
+            try:
+                with _locked_credits(db, effective_submitter):
+                    balance = _balance(db, effective_submitter)
+                    if balance is None:
+                        db.add(CreditLedger(account_id=effective_submitter, entry_type="grant", amount=100,
+                                            description="Initial demo credit grant"))
+                        balance = 100
+                    if balance < 1:
+                        raise HTTPException(status_code=402, detail="Insufficient credits to submit a task")
+                    db_task = Task(
+                        task_id=task_id,
+                        owner_user_id=effective_submitter,
+                        submitter_id=effective_submitter,
+                        model_name=task.model_name,
+                        prompt=json.dumps(prompts, ensure_ascii=False),
+                        status="pending",
+                        chunks=manifest["chunks"],
+                        created_at=datetime.utcnow(),
+                    )
+                    db.add(db_task)
+                    db.add(CreditLedger(account_id=effective_submitter, entry_type="task_cost", amount=-1,
+                                        task_id=task_id, description="Inference task submission"))
+                    created_at = db_task.created_at.isoformat()
+                    db.commit()
+            finally:
+                db.close()
+        await asyncio.to_thread(in_database)
     else:
         # Mock storage
         existing = [entry for entry in MOCK_CREDIT_LEDGER if entry["account_id"] == effective_submitter]
@@ -2160,7 +2332,7 @@ async def create_task(task: TaskCreate, request: Request):
     )
 
 @app.get("/api/tasks/{task_id}")
-async def get_task(task_id: str, request: Request):
+def get_task(task_id: str, request: Request):
     '''Get task details'''
     principal = _current_principal(request)
     if DB_AVAILABLE:
@@ -2180,7 +2352,7 @@ async def get_task(task_id: str, request: Request):
                 "created_at": task.created_at.isoformat(),
                 "completed_at": task.completed_at.isoformat() if task.completed_at else None,
                 "result": task.result,
-                "progress": {"completed": sum(c.get("status") == "verified" for c in (task.chunks or [])),
+                "progress": {"completed": sum(c.get("status") in DONE_CHUNK_STATES for c in (task.chunks or [])),
                              "total": len(task.chunks or [])},
                 "mode": (task.chunks or [{}])[0].get("mode", "WS-RR"),
                 "chunks": [{"chunk_id": c["chunk_id"], "index": c["index"], "status": c["status"],
@@ -2207,7 +2379,7 @@ async def get_task(task_id: str, request: Request):
             "created_at": task.get("created_at"),
             "completed_at": task.get("completed_at"),
             "result": task.get("result"),
-            "progress": {"completed": sum(c.get("status") == "verified" for c in chunks),
+            "progress": {"completed": sum(c.get("status") in DONE_CHUNK_STATES for c in chunks),
                          "total": len(chunks)},
             "mode": (chunks or [{}])[0].get("mode", task.get("mode", "WS-RR")),
             # Do not return prompts' private canary markers or verifier-only data.
@@ -2218,7 +2390,7 @@ async def get_task(task_id: str, request: Request):
         }
 
 @app.get("/api/tasks")
-async def list_tasks(request: Request, status: Optional[str] = None, limit: int = 50, submitter_id: Optional[str] = None):
+def list_tasks(request: Request, status: Optional[str] = None, limit: int = 50, submitter_id: Optional[str] = None):
     '''List tasks'''
     principal = _current_principal(request)
     effective_owner = submitter_id if principal.is_operator else principal.user_id
@@ -2270,10 +2442,9 @@ def sanitize_provider_profile(prof: dict | None) -> dict:
     return clean_prof
 
 @app.get("/api/seeders")
-async def list_seeders(request: Request):
+def list_seeders(request: Request):
     '''List registered seeders with sanitized shared hardware & latency telemetry (zero private model/prompt leaks).'''
-    principal = getattr(request.state, "principal", None)
-    uid = principal.user_id if principal else None
+    uid = _current_principal(request).user_id
     if DB_AVAILABLE:
         db = get_db()
         try:
@@ -2320,19 +2491,21 @@ async def list_seeders(request: Request):
 async def revoke_seeder(node_id: str, request: Request):
     principal = _current_principal(request)
     if DB_AVAILABLE:
-        db = get_db()
-        try:
-            seeder = db.query(Seeder).filter(Seeder.node_id == node_id).first()
-            credential = db.query(SeederCredential).filter(SeederCredential.node_id == node_id).first()
-            if not seeder or not credential:
-                raise HTTPException(status_code=404, detail="Provider credential not found")
-            if not principal.is_operator and seeder.owner_user_id != principal.user_id:
-                raise HTTPException(status_code=403, detail="Only the node owner or operator can revoke this credential")
-            seeder.status = "revoked"
-            db.delete(credential)
-            db.commit()
-        finally:
-            db.close()
+        def in_database():
+            db = get_db()
+            try:
+                seeder = db.query(Seeder).filter(Seeder.node_id == node_id).first()
+                credential = db.query(SeederCredential).filter(SeederCredential.node_id == node_id).first()
+                if not seeder or not credential:
+                    raise HTTPException(status_code=404, detail="Provider credential not found")
+                if not principal.is_operator and seeder.owner_user_id != principal.user_id:
+                    raise HTTPException(status_code=403, detail="Only the node owner or operator can revoke this credential")
+                seeder.status = "revoked"
+                db.delete(credential)
+                db.commit()
+            finally:
+                db.close()
+        await asyncio.to_thread(in_database)
     else:
         if node_id not in MOCK_SEEDERS or node_id not in MOCK_SEEDER_CREDENTIALS:
             raise HTTPException(status_code=404, detail="Provider credential not found")
@@ -2346,7 +2519,7 @@ async def revoke_seeder(node_id: str, request: Request):
     return {"node_id": node_id, "status": "revoked"}
 
 @app.get("/api/stats")
-async def get_stats(request: Request):
+def get_stats(request: Request):
     '''Get tenant-scoped task statistics and shared seeder availability'''
     principal = _current_principal(request)
     if DB_AVAILABLE:
@@ -2389,24 +2562,23 @@ async def get_stats(request: Request):
         }
 
 @app.get("/api/history")
-async def task_history(request: Request, submitter_id: str = "web-portal", limit: int = 100):
-    return await list_tasks(request=request, limit=min(max(limit, 1), 500), submitter_id=submitter_id)
+def task_history(request: Request, submitter_id: str = "web-portal", limit: int = 100):
+    return list_tasks(request=request, limit=min(max(limit, 1), 500), submitter_id=submitter_id)
 
 @app.get("/api/credits")
-async def credit_history(request: Request, submitter_id: str = "web-portal", limit: int = 100):
+def credit_history(request: Request, submitter_id: str = "web-portal", limit: int = 100):
     principal = _current_principal(request)
     account_id = submitter_id if principal.is_operator else principal.user_id
     if DB_AVAILABLE:
         db = get_db()
         try:
-            entries = db.query(CreditLedger).filter(CreditLedger.account_id == account_id).order_by(CreditLedger.created_at.desc()).limit(min(max(limit, 1), 500)).all()
-            if not entries:
-                grant = CreditLedger(account_id=account_id, entry_type="grant", amount=100,
-                                     description="Initial demo credit grant")
-                db.add(grant)
+            with _locked_credits(db, account_id):
+                if _balance(db, account_id) is None:
+                    db.add(CreditLedger(account_id=account_id, entry_type="grant", amount=100,
+                                        description="Initial demo credit grant"))
                 db.commit()
-                entries = [grant]
-            balance = sum(row.amount for row in db.query(CreditLedger).filter(CreditLedger.account_id == account_id).all())
+            entries = db.query(CreditLedger).filter(CreditLedger.account_id == account_id).order_by(CreditLedger.created_at.desc()).limit(min(max(limit, 1), 500)).all()
+            balance = _balance(db, account_id)
             return {"account_id": account_id, "balance": balance, "entries": [
                 {"id": row.id, "entry_type": row.entry_type, "amount": row.amount, "task_id": row.task_id,
                  "description": row.description, "created_at": row.created_at.isoformat()} for row in entries]}
@@ -2452,7 +2624,7 @@ async def network_identity(request: Request):
             or not isinstance(nonce, str) or not re.fullmatch(r"[a-f0-9]{64}", nonce)
             or target not in control_endpoints()):
         raise HTTPException(400, "Invalid identity probe")
-    key = credential_hash(node)
+    key = await asyncio.to_thread(credential_hash, node)
     if not key:
         raise HTTPException(401, "Unknown or revoked provider")
     return {"proof": route_proof(key, "ct-endpoint-v1", nonce, target)}
@@ -2542,7 +2714,7 @@ async def websocket_seeder(websocket: WebSocket):
                     or not isinstance(nonce, str) or not re.fullmatch(r"[a-f0-9]{64}", nonce)):
                 await websocket.close(code=1008, reason="Invalid authentication challenge")
                 return
-            key = credential_hash(claimed)
+            key = await asyncio.to_thread(credential_hash, claimed)
             if not key:
                 await websocket.close(code=1008, reason="Provider enrollment is invalid or revoked")
                 return
@@ -2564,7 +2736,7 @@ async def websocket_seeder(websocket: WebSocket):
                 return
             supplied_hash = hashlib.sha256((websocket.headers.get("authorization", "")[7:]
                                                if websocket.headers.get("authorization", "").startswith("Bearer ") else "").encode("utf-8")).hexdigest()
-            expected_hash = credential_hash(node_id)
+            expected_hash = await asyncio.to_thread(credential_hash, node_id)
             authenticated = bool(expected_hash and hmac.compare_digest(supplied_hash, expected_hash))
             if challenge:
                 authenticated = (bool(expected_hash) and challenge[0] == node_id
@@ -2595,36 +2767,40 @@ async def websocket_seeder(websocket: WebSocket):
             tasks_completed = 0
             credits_earned = 0.0
             if DB_AVAILABLE:
-                db = get_db()
-                try:
-                    seeder = db.query(Seeder).filter(Seeder.node_id == node_id).first()
-                    if seeder:
-                        seeder.status = "online"
-                        seeder.last_heartbeat = datetime.utcnow()
-                        reported_profile = dict(profile or {})
-                        profile = reported_profile
-                        seeder.profile = profile
-                    else:
-                        reported_profile = dict(profile or {})
-                        profile = reported_profile
-                        seeder = Seeder(
-                            node_id=node_id,
-                            tier=tier,
-                            profile=profile,
-                            status="online"
-                        )
-                        db.add(seeder)
-                    db.commit()
-                    tasks_completed = seeder.tasks_completed or 0
-                    credits_earned = seeder.credits_earned or 0.0
-                finally:
-                    db.close()
+                def in_database():
+                    nonlocal credits_earned, profile, tasks_completed
+                    db = get_db()
+                    try:
+                        seeder = db.query(Seeder).filter(Seeder.node_id == node_id).first()
+                        if seeder:
+                            seeder.status = "online"
+                            seeder.last_heartbeat = datetime.utcnow()
+                            reported_profile = dict(profile or {})
+                            profile = reported_profile
+                            seeder.profile = profile
+                        else:
+                            reported_profile = dict(profile or {})
+                            profile = reported_profile
+                            seeder = Seeder(
+                                node_id=node_id,
+                                tier=tier,
+                                profile=profile,
+                                status="online"
+                            )
+                            db.add(seeder)
+                        db.commit()
+                        tasks_completed = seeder.tasks_completed or 0
+                        credits_earned = seeder.credits_earned or 0.0
+                    finally:
+                        db.close()
+                await asyncio.to_thread(in_database)
             else:
                 existing_seeder = MOCK_SEEDERS.get(node_id, {})
                 reported_profile = dict(profile or {})
                 profile = reported_profile
                 MOCK_SEEDERS[node_id] = {
                     "node_id": node_id,
+                    "owner_user_id": existing_seeder.get("owner_user_id"),
                     "tier": tier,
                     "profile": profile,
                     "status": "online",
@@ -2640,12 +2816,13 @@ async def websocket_seeder(websocket: WebSocket):
             paused_by_admin = bool(manager.seeder_info.get(node_id, {}).get("admin_paused"))
             manager.seeder_info[node_id].update(
                 profile=profile or {}, state="paused" if paused_by_admin else "idle", busy=False,
+                owner_user_id=(await asyncio.to_thread(_get_node_owner, node_id)),
                 network_mode=network_mode, client_ip=client_host, last_ip=client_host, server_host=server_host
             )
             _emit_admin("INFO", "connection", f"Provider {node_id} connected ({network_mode} from {client_host})", node_id=node_id, details={"network_mode": network_mode, "client_ip": client_host})
             
             # Send ack (include latest provider update manifest if published)
-            latest_update = _read_provider_update_manifest()
+            latest_update = await asyncio.to_thread(_read_provider_update_manifest)
             if latest_update:
                 manager.seeder_info[node_id]["notified_update_sha"] = latest_update["sha256"]
             ack_payload = {
@@ -2692,28 +2869,30 @@ async def websocket_seeder(websocket: WebSocket):
         if node_id and manager.disconnect(node_id, websocket):
             _emit_admin("INFO", "connection", f"Provider {node_id} disconnected", node_id=node_id)
             if DB_AVAILABLE:
-                db = get_db()
-                try:
-                    for task in db.query(Task).filter(Task.status.in_(["pending", "allocated", "running"])).all():
-                        changed = False
-                        for chunk in task.chunks or []:
-                            if chunk.get("assigned_to") == node_id and chunk.get("status") in {"assigned", "running"}:
-                                chunk["assigned_to"] = None
-                                chunk["providers"] = [provider for provider in chunk.get("providers", []) if provider != node_id]
-                                chunk["status"] = "pending" if chunk.get("attempts", 0) < 3 else "failed"
-                                chunk["failure_reason"] = "Provider disconnected during execution"
-                                changed = True
-                        if changed:
-                            task.status = "failed" if any(chunk.get("status") == "failed" for chunk in task.chunks) else "pending"
-                            flag_modified(task, "chunks")
-                    db.commit()
-                    seeder = db.query(Seeder).filter(Seeder.node_id == node_id).first()
-                    if seeder:
-                        credential = db.query(SeederCredential).filter(SeederCredential.node_id == node_id).first()
-                        seeder.status = "offline" if credential else "revoked"
+                def in_database():
+                    db = get_db()
+                    try:
+                        for task in db.query(Task).filter(Task.status.in_(["pending", "allocated", "running"])).with_for_update().all():
+                            changed = False
+                            for chunk in task.chunks or []:
+                                if chunk.get("assigned_to") == node_id and chunk.get("status") in {"assigned", "running"}:
+                                    chunk["assigned_to"] = None
+                                    chunk["providers"] = [provider for provider in chunk.get("providers", []) if provider != node_id]
+                                    chunk["status"] = "pending" if chunk.get("attempts", 0) < 3 else "failed"
+                                    chunk["failure_reason"] = "Provider disconnected during execution"
+                                    changed = True
+                            if changed:
+                                task.status = "failed" if any(chunk.get("status") == "failed" for chunk in task.chunks) else "pending"
+                                flag_modified(task, "chunks")
                         db.commit()
-                finally:
-                    db.close()
+                        seeder = db.query(Seeder).filter(Seeder.node_id == node_id).first()
+                        if seeder:
+                            credential = db.query(SeederCredential).filter(SeederCredential.node_id == node_id).first()
+                            seeder.status = "offline" if credential else "revoked"
+                            db.commit()
+                    finally:
+                        db.close()
+                await asyncio.to_thread(in_database)
             elif node_id in MOCK_SEEDERS:
                 MOCK_SEEDERS[node_id]["status"] = "offline"
                 for task in MOCK_TASKS.values():
@@ -2744,8 +2923,12 @@ async def handle_seeder_message(node_id: str, data: dict):
         manager.seeder_info.setdefault(node_id, {})["last_seen"] = time.monotonic()
         paused_by_admin = bool(manager.seeder_info.get(node_id, {}).get("admin_paused"))
         effective_state = "paused" if paused_by_admin else data.get("state", "online")
+        became_free = (effective_state in {"idle", "online"}
+                       and manager.seeder_info[node_id].get("state") not in {"idle", "online"})
         manager.seeder_info[node_id]["state"] = effective_state
-        if data.get("local_coordinator") is True and is_valid_lan_ipv4(data.get("host_lan_ip")):
+        # This address is handed to every provider, so only the operator's own PC may set it.
+        if (data.get("local_coordinator") is True and is_private_lan_ipv4(data.get("host_lan_ip"))
+                and await asyncio.to_thread(_is_operator_node, node_id)):
             record_host_lan_state(
                 data["host_lan_ip"],
                 interface=data.get("host_lan_interface"),
@@ -2773,25 +2956,27 @@ async def handle_seeder_message(node_id: str, data: dict):
             manager.seeder_info[node_id]["latency_ms"] = round(float(latency_val), 1)
         # Update heartbeat
         if DB_AVAILABLE:
-            db = get_db()
-            try:
-                seeder = db.query(Seeder).filter(Seeder.node_id == node_id).first()
-                if seeder:
-                    seeder.last_heartbeat = datetime.utcnow()
-                    seeder.status = data.get("state", "online")
-                    if isinstance(latency_val, (int, float)):
-                        seeder.latency_ms = round(float(latency_val), 1)
-                    if data.get("profile"):
-                        profile = dict(data["profile"])
-                        seeder.profile = profile
-                    db.commit()
-            finally:
-                db.close()
+            def in_database():
+                db = get_db()
+                try:
+                    seeder = db.query(Seeder).filter(Seeder.node_id == node_id).first()
+                    if seeder:
+                        seeder.last_heartbeat = datetime.utcnow()
+                        seeder.status = data.get("state", "online")
+                        if isinstance(latency_val, (int, float)):
+                            seeder.latency_ms = round(float(latency_val), 1)
+                        if data.get("profile"):
+                            profile = dict(data["profile"])
+                            seeder.profile = profile
+                        db.commit()
+                finally:
+                    db.close()
+            await asyncio.to_thread(in_database)
         elif node_id in MOCK_SEEDERS:
             MOCK_SEEDERS[node_id]["status"] = data.get("state", "online")
             if isinstance(latency_val, (int, float)):
                 MOCK_SEEDERS[node_id]["latency_ms"] = round(float(latency_val), 1)
-        latest_update = _read_provider_update_manifest()
+        latest_update = await asyncio.to_thread(_read_provider_update_manifest)
         if latest_update and manager.seeder_info.get(node_id, {}).get("notified_update_sha") != latest_update["sha256"]:
             manager.seeder_info[node_id]["notified_update_sha"] = latest_update["sha256"]
             await manager.send_to_seeder(
@@ -2809,7 +2994,10 @@ async def handle_seeder_message(node_id: str, data: dict):
                 "latency_ms": manager.seeder_info.get(node_id, {}).get("latency_ms"),
             },
         )
-        await allocate_pending_tasks()
+        # New tasks, results, failures and connections start an allocation themselves.
+        # The slow repeat catches the rest: a provider with new memory, an expired lease.
+        if became_free or time.monotonic() - _allocated_at > 30:
+            await allocate_pending_tasks()
     
     elif msg_type == "status_update":
         task_id = data.get("task_id")
@@ -2819,37 +3007,40 @@ async def handle_seeder_message(node_id: str, data: dict):
         cleanup_ids = []
         
         if DB_AVAILABLE:
-            db = get_db()
-            try:
-                task = db.query(Task).filter(Task.task_id == task_id).first()
-                if task and task.status not in {"completed", "failed"}:
-                    chunk = next((c for c in (task.chunks or []) if c["chunk_id"] == data.get("chunk_id") and c.get("assigned_to") == node_id), None)
-                    if chunk and state in {"running", "failed"}:
-                        if state == "running":
-                            chunk["status"] = "running"
-                            task.status = "running"
-                            flag_modified(task, "chunks")
-                        else:
-                            chunk["failure_reason"] = str(data.get("reason", "Provider reported failure"))[:500]
-                            chunk["providers"] = [provider for provider in chunk.get("providers", []) if provider != node_id]
-                            chunk["status"] = "pending" if chunk.get("attempts", 0) < 3 else "failed"
-                            chunk["assigned_to"] = None
-                            flag_modified(task, "chunks")
-                            unfinished = [c for c in task.chunks if c.get("status") != "verified"]
-                            task.status = "failed" if any(c.get("status") == "failed" for c in unfinished) else "pending"
-                            if task.status == "failed":
-                                task.result = {"error": chunk["failure_reason"]}
-                                task.completed_at = datetime.utcnow()
-                                cleanup_ids = [c["chunk_id"] for c in task.chunks if c.get("swarm")]
-                    db.commit()
-                seeder = db.query(Seeder).filter(Seeder.node_id == node_id).first()
-                if seeder:
-                    seeder.status = "idle" if state in {"completed", "failed"} else "busy"
-                    db.commit()
-                    if state == "failed":
-                        manager.seeder_info.setdefault(node_id, {})["busy"] = False
-            finally:
-                db.close()
+            def in_database():
+                nonlocal cleanup_ids
+                db = get_db()
+                try:
+                    task = db.query(Task).filter(Task.task_id == task_id).with_for_update().first()
+                    if task and task.status not in {"completed", "failed"}:
+                        chunk = next((c for c in (task.chunks or []) if c["chunk_id"] == data.get("chunk_id") and c.get("assigned_to") == node_id), None)
+                        if chunk and state in {"running", "failed"}:
+                            if state == "running":
+                                chunk["status"] = "running"
+                                task.status = "running"
+                                flag_modified(task, "chunks")
+                            else:
+                                chunk["failure_reason"] = str(data.get("reason", "Provider reported failure"))[:500]
+                                chunk["providers"] = [provider for provider in chunk.get("providers", []) if provider != node_id]
+                                chunk["status"] = "pending" if chunk.get("attempts", 0) < 3 else "failed"
+                                chunk["assigned_to"] = None
+                                flag_modified(task, "chunks")
+                                unfinished = [c for c in task.chunks if c.get("status") not in DONE_CHUNK_STATES]
+                                task.status = "failed" if any(c.get("status") == "failed" for c in unfinished) else "pending"
+                                if task.status == "failed":
+                                    task.result = {"error": chunk["failure_reason"]}
+                                    task.completed_at = datetime.utcnow()
+                                    cleanup_ids = [c["chunk_id"] for c in task.chunks if c.get("swarm")]
+                        db.commit()
+                    seeder = db.query(Seeder).filter(Seeder.node_id == node_id).first()
+                    if seeder:
+                        seeder.status = "idle" if state in {"completed", "failed"} else "busy"
+                        db.commit()
+                        if state == "failed":
+                            manager.seeder_info.setdefault(node_id, {})["busy"] = False
+                finally:
+                    db.close()
+            await asyncio.to_thread(in_database)
         elif task_id in MOCK_TASKS and MOCK_TASKS[task_id].get("status") not in {"completed", "failed"}:
             task = MOCK_TASKS[task_id]
             chunk = next((c for c in task["chunks"] if c["chunk_id"] == data.get("chunk_id") and c.get("assigned_to") == node_id), None)
@@ -2892,78 +3083,83 @@ async def handle_seeder_message(node_id: str, data: dict):
             return
         if hashlib.sha256(output.encode("utf-8")).hexdigest() != output_hash:
             return
-        accepted = False
+        owner_user_id = manager.seeder_info.get(node_id, {}).get("owner_user_id")
         status = "rejected"
         credits = 0
         notices = []
         cleanup_ids = []
         if DB_AVAILABLE:
-            db = get_db()
-            try:
-                task = db.query(Task).filter(Task.task_id == task_id).first()
-                if not task or task.submitter_id == "__system_canary__" or task.status in {"completed", "failed"}:
-                    return
-                chunks = task.chunks or []
-                chunk = next((item for item in chunks if item["chunk_id"] == chunk_id), None)
-                if not chunk or chunk.get("assigned_to") != node_id or chunk.get("status") not in {"assigned", "running"}:
-                    return
-                replica_results = chunk.setdefault("replica_results", [])
-                if any(row.get("seeder_id") == node_id for row in replica_results):
-                    return
-                replica_results.append({"output": output, "output_sha256": output_hash,
-                                        "seeder_id": node_id})
-                decision = verify_replicas(replica_results, chunk.get("replicas_required", 1),
-                                           task_id=task_id, chunk_id=chunk_id,
-                                           model_sha256=chunk.get("model_sha256", ""),
-                                           prompt_sha256=chunk.get("payload_sha256", ""))
-                if len(replica_results) < chunk.get("replicas_required", 1):
-                    chunk["status"] = "pending"
-                    chunk["assigned_to"] = None
-                    task.status = "running"
-                    status = "pending"
-                elif decision["verified"]:
-                    chunk["status"] = "verified"
-                    chunk["output"] = decision["output"]
-                    chunk["output_sha256"] = decision["winner_hash"]
-                    task.status = "running"
-                    status = "verified"
-                    winning = [row for row in replica_results if row["output_sha256"] == decision["winner_hash"]]
-                    credits = max(1, len(decision["output"]) // 100)
-                    for row in winning:
-                        provider = db.query(Seeder).filter(Seeder.node_id == row["seeder_id"]).first()
-                        if provider:
-                            provider.credits_earned += credits
-                            provider.tasks_completed += 1
-                        db.add(CreditLedger(account_id=row["seeder_id"], entry_type="verified_work", amount=credits,
-                                            task_id=task_id, description=f"Verified inference chunk {chunk_id}"))
-                        notices.append(row["seeder_id"])
-                else:
-                    chunk["status"] = "failed"
-                    task.status = "failed"
-                    task.result = {"error": "Replica outputs disagree; verification failed", "chunk_id": chunk_id}
-                    status = "rejected"
-                    notices = [row["seeder_id"] for row in replica_results]
-                chunk["verification"] = {"method": "SERENE-lite replica agreement",
-                                          **decision}
-                flag_modified(task, "chunks")
-                completed_chunks = sorted((c for c in chunks if c["status"] == "verified"), key=lambda c: c["index"])
-                all_done = len(completed_chunks) == len(chunks)
-                if all_done:
-                    task.status = "completed"
-                    task.completed_at = datetime.utcnow()
-                    task.result = {"outputs": [c["output"] for c in completed_chunks],
-                                   "text": "\n".join(c["output"] for c in completed_chunks),
-                                   "verification": "SERENE-lite replica agreement",
-                                   "chunks": [{"chunk_id": c["chunk_id"], "index": c["index"], "sha256": c["output_sha256"],
-                                               "verification": c.get("verification")} for c in completed_chunks]}
-                if task.status == "failed" or all_done:
-                    cleanup_ids = [c["chunk_id"] for c in chunks if c.get("swarm")]
-                db.add(ChunkResult(task_id=task_id, chunk_id=chunk_id, seeder_id=node_id,
-                                   output_hash=output_hash, output_ref="inline", status=status))
-                db.commit()
-                accepted = True
-            finally:
-                db.close()
+            def in_database():
+                nonlocal cleanup_ids, credits, notices, status
+                db = get_db()
+                try:
+                    task = db.query(Task).filter(Task.task_id == task_id).with_for_update().first()
+                    if not task or task.submitter_id == "__system_canary__" or task.status in {"completed", "failed"}:
+                        return
+                    chunks = task.chunks or []
+                    chunk = next((item for item in chunks if item["chunk_id"] == chunk_id), None)
+                    if not chunk or chunk.get("assigned_to") != node_id or chunk.get("status") not in {"assigned", "running"}:
+                        return
+                    replica_results = chunk.setdefault("replica_results", [])
+                    if any(row.get("seeder_id") == node_id for row in replica_results):
+                        return
+                    replica_results.append({"output": output, "output_sha256": output_hash,
+                                            "seeder_id": node_id, "owner_user_id": owner_user_id})
+                    decision = verify_replicas(replica_results, chunk.get("replicas_required", 1),
+                                               task_id=task_id, chunk_id=chunk_id,
+                                               model_sha256=chunk.get("model_sha256", ""),
+                                               prompt_sha256=chunk.get("payload_sha256", ""))
+                    if len(replica_results) < chunk.get("replicas_required", 1):
+                        chunk["status"] = "pending"
+                        chunk["assigned_to"] = None
+                        task.status = "running"
+                        status = "pending"
+                    elif decision["accepted"]:
+                        status = chunk["status"] = decision["status"]
+                        chunk["output"] = decision["output"]
+                        chunk["output_sha256"] = decision["winner_hash"]
+                        task.status = "running"
+                        # Only work that an independent provider confirmed earns credits.
+                        winning = [row for row in replica_results if row["output_sha256"] == decision["winner_hash"]]
+                        credits = max(1, len(decision["output"]) // 100) if decision["verified"] else 0
+                        for row in winning if decision["verified"] else []:
+                            provider = db.query(Seeder).filter(Seeder.node_id == row["seeder_id"]).first()
+                            if provider:
+                                provider.credits_earned += credits
+                                provider.tasks_completed += 1
+                            db.add(CreditLedger(account_id=row["seeder_id"], entry_type="verified_work", amount=credits,
+                                                task_id=task_id, description=f"Verified inference chunk {chunk_id}"))
+                        notices = [row["seeder_id"] for row in winning]
+                    else:
+                        chunk["status"] = "failed"
+                        task.status = "failed"
+                        task.result = {"error": "Replica outputs disagree; verification failed", "chunk_id": chunk_id}
+                        status = "rejected"
+                        notices = [row["seeder_id"] for row in replica_results]
+                    chunk["verification"] = {"method": "SERENE-lite replica agreement",
+                                              **decision}
+                    flag_modified(task, "chunks")
+                    completed_chunks = sorted((c for c in chunks if c["status"] in DONE_CHUNK_STATES), key=lambda c: c["index"])
+                    all_done = len(completed_chunks) == len(chunks)
+                    if all_done:
+                        task.status = "completed"
+                        task.completed_at = datetime.utcnow()
+                        task.result = {"outputs": [c["output"] for c in completed_chunks],
+                                       "text": "\n".join(c["output"] for c in completed_chunks),
+                                       "verification": _verification_text(chunks),
+                                       "chunks": [{"chunk_id": c["chunk_id"], "index": c["index"], "sha256": c["output_sha256"],
+                                                   "verification": c.get("verification")} for c in completed_chunks]}
+                    if task.status == "failed" or all_done:
+                        cleanup_ids = [c["chunk_id"] for c in chunks if c.get("swarm")]
+                    db.add(ChunkResult(task_id=task_id, chunk_id=chunk_id, seeder_id=node_id,
+                                       output_hash=output_hash, output_ref="inline", status=status))
+                    db.commit()
+                finally:
+                    db.close()
+                return CONTINUE
+            outcome = await asyncio.to_thread(in_database)
+            if outcome is not CONTINUE:
+                return outcome
         else:
             task = MOCK_TASKS.get(task_id)
             if not task or task.get("submitter_id") == "__system_canary__" or task.get("status") in {"completed", "failed"}:
@@ -2974,7 +3170,8 @@ async def handle_seeder_message(node_id: str, data: dict):
             replica_results = chunk.setdefault("replica_results", [])
             if any(row.get("seeder_id") == node_id for row in replica_results):
                 return
-            replica_results.append({"output": output, "output_sha256": output_hash, "seeder_id": node_id})
+            replica_results.append({"output": output, "output_sha256": output_hash, "seeder_id": node_id,
+                                    "owner_user_id": owner_user_id})
             decision = verify_replicas(replica_results, chunk.get("replicas_required", 1),
                                        task_id=task_id, chunk_id=chunk_id,
                                        model_sha256=chunk.get("model_sha256", ""),
@@ -2982,12 +3179,12 @@ async def handle_seeder_message(node_id: str, data: dict):
             if len(replica_results) < chunk.get("replicas_required", 1):
                 chunk["status"], chunk["assigned_to"] = "pending", None
                 task["status"], status = "running", "pending"
-            elif decision["verified"]:
-                chunk["status"], chunk["output"], chunk["output_sha256"] = "verified", decision["output"], decision["winner_hash"]
-                task["status"], status = "running", "verified"
-                credits = max(1, len(decision["output"]) // 100)
+            elif decision["accepted"]:
+                chunk["status"], chunk["output"], chunk["output_sha256"] = decision["status"], decision["output"], decision["winner_hash"]
+                task["status"], status = "running", decision["status"]
+                credits = max(1, len(decision["output"]) // 100) if decision["verified"] else 0
                 notices = [row["seeder_id"] for row in replica_results if row["output_sha256"] == decision["winner_hash"]]
-                for provider_id in notices:
+                for provider_id in notices if decision["verified"] else []:
                     if provider_id in MOCK_SEEDERS:
                         MOCK_SEEDERS[provider_id]["tasks_completed"] += 1
                         MOCK_SEEDERS[provider_id]["credits_earned"] += credits
@@ -3000,22 +3197,21 @@ async def handle_seeder_message(node_id: str, data: dict):
                 notices = [row["seeder_id"] for row in replica_results]
             chunk["verification"] = {"method": "SERENE-lite replica agreement",
                                       **decision}
-            completed_chunks = sorted((c for c in task["chunks"] if c["status"] == "verified"), key=lambda c: c["index"])
+            completed_chunks = sorted((c for c in task["chunks"] if c["status"] in DONE_CHUNK_STATES), key=lambda c: c["index"])
             all_done = len(completed_chunks) == len(task["chunks"])
             if all_done:
                 task["status"] = "completed"
                 task["completed_at"] = datetime.utcnow().isoformat()
                 task["result"] = {"outputs": [c["output"] for c in completed_chunks],
                                   "text": "\n".join(c["output"] for c in completed_chunks),
-                                  "verification": "SERENE-lite replica agreement"}
+                                  "verification": _verification_text(task["chunks"])}
             if task["status"] == "failed" or all_done:
                 cleanup_ids = [c["chunk_id"] for c in task["chunks"] if c.get("swarm")]
             if node_id in MOCK_SEEDERS:
                 MOCK_SEEDERS[node_id]["status"] = "idle"
-            accepted = True
         manager.seeder_info.setdefault(node_id, {})["busy"] = False
         _emit_admin(
-            "INFO" if status == "verified" else "WARNING",
+            "INFO" if status in DONE_CHUNK_STATES else "WARNING",
             "verification",
             f"Chunk {chunk_id} from {node_id} verification -> {status}",
             node_id=node_id,
@@ -3029,6 +3225,15 @@ async def handle_seeder_message(node_id: str, data: dict):
             await asyncio.to_thread(teardown_chunk_swarm, cleanup_id)
         await allocate_pending_tasks()
 
+# Finished chunks. "unverified" means that only one independent provider computed it.
+DONE_CHUNK_STATES = {"verified", "unverified"}
+
+
+def _verification_text(chunks: list) -> str:
+    return ("SERENE-lite replica agreement" if all(c.get("status") == "verified" for c in chunks)
+            else "unverified: not every chunk was computed by two independent providers")
+
+
 # A provider that never answers must not hold a chunk forever. The limit is well above
 # the longest legal run: a model download, a payload download and inference.
 CHUNK_LEASE_SECONDS = 3 * 60 * 60
@@ -3036,6 +3241,7 @@ OPEN_TASK_STATES = ("pending", "allocated", "running")
 _allocation_active = False
 _allocation_requested = False
 _lease_check_at = 0.0
+_allocated_at = 0.0
 
 
 def _release_chunk(chunk: dict, reason: str) -> None:
@@ -3136,8 +3342,8 @@ def _edit_pending_chunk(task_id: str, chunk_id: str, edit, statuses=("pending",)
 def _assignment_message(task_id: str, model_name: str, chunk: dict, seeder_id: str) -> dict:
     require_cuda = bool(chunk.get("requirements", {}).get("require_cuda"))
     profile = manager.seeder_info.get(seeder_id, {}).get("profile") or {}
-    image = (os.getenv("COMPUTETORRENT_LLAMA_CUDA_IMAGE", "ghcr.io/ggml-org/llama.cpp:full-cuda") if require_cuda
-             else os.getenv("COMPUTETORRENT_LLAMA_IMAGE", "ghcr.io/ggml-org/llama.cpp:light"))
+    image = (os.getenv("COMPUTETORRENT_LLAMA_CUDA_IMAGE", "ghcr.io/ggml-org/llama.cpp:full-cuda@sha256:0b128dd215ced0b1ba7e1dd5d8c92ed969c5c5098462faf33b62eca46b6a2881") if require_cuda
+             else os.getenv("COMPUTETORRENT_LLAMA_IMAGE", "ghcr.io/ggml-org/llama.cpp:light@sha256:69337ffb6868489ecb2dcd1f4f72e39c08b156c9bce1ea591bce516031251d64"))
     return {"type": "task_assign", "task_id": task_id, "chunk_id": chunk["chunk_id"],
             "swarm_id": chunk["swarm"]["magnet_uri"], "payload_sha256": chunk["swarm"]["payload_sha256"],
             "model_name": model_name, "model_file": chunk["model_file"], "model_sha256": chunk["model_sha256"],
@@ -3159,7 +3365,7 @@ async def _assign_chunk(task_id: str, model_name: str, chunk: dict, seeder_id: s
             created = True
         except Exception as exc:
             reason = f"Swarm unavailable: {exc}"[:500]
-            _edit_pending_chunk(task_id, chunk_id, lambda c: c.update(failure_reason=reason))
+            await asyncio.to_thread(_edit_pending_chunk, task_id, chunk_id, lambda c: c.update(failure_reason=reason))
             _emit_admin("WARNING", "task", f"Chunk {chunk_id}: {reason}", task_id=task_id)
             return False
 
@@ -3172,7 +3378,7 @@ async def _assign_chunk(task_id: str, model_name: str, chunk: dict, seeder_id: s
         return "allocated"
 
     # The provider may have left while the swarm was created.
-    leased = _edit_pending_chunk(task_id, chunk_id, lease) if seeder_id in manager.active_seeders else None
+    leased = (await asyncio.to_thread(_edit_pending_chunk, task_id, chunk_id, lease)) if seeder_id in manager.active_seeders else None
     if leased is None:
         if created:
             await asyncio.to_thread(teardown_chunk_swarm, chunk_id)
@@ -3189,7 +3395,7 @@ async def _assign_chunk(task_id: str, model_name: str, chunk: dict, seeder_id: s
         _release_chunk(stored, "Provider disconnected before assignment delivery")
         return "pending"
 
-    _edit_pending_chunk(task_id, chunk_id, undo, statuses=("assigned",))
+    await asyncio.to_thread(_edit_pending_chunk, task_id, chunk_id, undo, statuses=("assigned",))
     return False
 
 
@@ -3203,8 +3409,9 @@ async def _allocate_once() -> None:
             and (DB_AVAILABLE or MOCK_SEEDERS.get(sid, {}).get("status") != "busy")]
     if not idle:
         return
-    for task_id, model_name, chunk in _pending_chunks():
-        seeder_id = manager.choose_provider([sid for sid in idle if sid not in chunk.get("providers", [])], chunk)
+    for task_id, model_name, chunk in (await asyncio.to_thread(_pending_chunks)):
+        used = {_owner_group(sid) for sid in chunk.get("providers", [])}
+        seeder_id = manager.choose_provider([sid for sid in idle if _owner_group(sid) not in used], chunk)
         if seeder_id is None:
             continue
         idle.remove(seeder_id)
@@ -3226,15 +3433,16 @@ async def allocate_pending_tasks():
     pass asks it to run again and returns at once: waiting would stop that provider's
     heartbeats from being read.
     """
-    global _allocation_active, _allocation_requested, _lease_check_at
+    global _allocation_active, _allocation_requested, _lease_check_at, _allocated_at
     _allocation_requested = True
     if _allocation_active:
         return
     _allocation_active = True
+    _allocated_at = time.monotonic()
     try:
         if time.monotonic() - _lease_check_at > 60:
             _lease_check_at = time.monotonic()
-            release_lost_chunks()
+            await asyncio.to_thread(release_lost_chunks)
         while _allocation_requested:
             _allocation_requested = False
             await _allocate_once()
@@ -3264,4 +3472,4 @@ if __name__ == "__main__":
     print(f"   Database: {'Connected' if DB_AVAILABLE else 'Mock mode'}")
     print(f"   API will run on: http://localhost:8001")
     print(f"   WebSocket: ws://localhost:8001/ws/seeder")
-    uvicorn.run(app, host="0.0.0.0", port=8001)
+    uvicorn.run(app, host="0.0.0.0", port=8001, ws_max_size=8 * 1024 ** 2)

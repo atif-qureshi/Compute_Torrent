@@ -6,6 +6,7 @@ instead of pulling entire multi-gigabyte shard files.
 """
 import json
 import os
+import shutil
 import re
 import signal
 import struct
@@ -245,6 +246,30 @@ def _cached_safetensors_valid(path, expected_total_bytes):
         return False
 
 
+def prune_layer_cache(cache_root, keep, limit_bytes, *, max_age_days=30, now=None):
+    """Delete the models used longest ago until the rest fits. Returns what was deleted.
+
+    `keep` is the model being loaded. Models used within the last hour stay too, as
+    another provider on this computer may share the cache and still be reading them.
+    """
+    now = time.time() if now is None else now
+    models = []
+    for folder in Path(cache_root).glob("*--*"):
+        if folder.is_dir() and folder != keep:
+            marker = folder / ".last-used"
+            used = (marker if marker.exists() else folder).stat().st_mtime
+            files = {(s.st_dev, s.st_ino): s.st_size for s in (f.stat() for f in folder.rglob("*") if f.is_file())}
+            models.append((used, sum(files.values()), folder))  # A file linked twice takes its space once.
+    total, deleted = sum(size for _, size, _ in models), []
+    for used, size, folder in sorted(models, key=lambda m: (m[0], str(m[2]))):
+        if now - used < 3600 or (total <= limit_bytes and now - used < max_age_days * 86400):
+            continue
+        shutil.rmtree(folder, ignore_errors=True)
+        total -= size
+        deleted.append(folder.name)
+    return deleted
+
+
 def prefetch_safetensors_layers(
     model_id,
     revision,
@@ -320,6 +345,13 @@ def prefetch_safetensors_layers(
     stage_dir = repo_dir / f"stage-{start}-{end}"
     blocks_dir.mkdir(parents=True, exist_ok=True)
     stage_dir.mkdir(parents=True, exist_ok=True)
+    (repo_dir / ".last-used").write_text(str(int(time.time())))
+    try:
+        limit = float(os.getenv("COMPUTETORRENT_LAYER_CACHE_GB", "50")) * 1024 ** 3
+        for name in prune_layer_cache(cache_root, repo_dir, limit):
+            _slice_log(f"Deleted cached layers of {name} to free disk space")
+    except (OSError, ValueError) as exc:
+        _slice_log(f"Could not clean up the layer cache: {exc}")
 
     layer_plans = []
     total_data_bytes = 0

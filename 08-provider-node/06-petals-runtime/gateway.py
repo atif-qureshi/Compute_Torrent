@@ -238,6 +238,33 @@ def inspect_dht_prefix(prefix, num_blocks):
     return summary
 
 
+def prune_job_files(folder, running, *, max_age=None, max_bytes=None, now=None):
+    """Delete files of finished jobs: old ones, then the oldest until the rest fits.
+
+    The coordinator has saved the results long before; these copies are for looking
+    at logs, and for a coordinator that restarts while an answer is being finished.
+    """
+    now = time.time() if now is None else now
+    max_age = float(os.getenv("PETALS_JOB_FILES_HOURS", "72")) * 3600 if max_age is None else max_age
+    max_bytes = float(os.getenv("PETALS_JOB_FILES_MB", "500")) * 1024 ** 2 if max_bytes is None else max_bytes
+    jobs = {}
+    for path in Path(folder).iterdir():
+        match = re.match(r"([a-f0-9]{32})\.", path.name)
+        if match and path.is_file():
+            stat = path.stat()
+            used, size, files = jobs.get(match[1], (0, 0, []))
+            jobs[match[1]] = max(used, stat.st_mtime), size + stat.st_size, files + [path]
+    total, deleted = sum(size for _, size, _ in jobs.values()), []
+    for job_id, (used, size, files) in sorted(jobs.items(), key=lambda item: item[1][0]):
+        if job_id in running or (now - used < max_age and total <= max_bytes):
+            continue
+        for path in files:
+            path.unlink(missing_ok=True)
+        total -= size
+        deleted.append(job_id)
+    return deleted
+
+
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
@@ -407,6 +434,10 @@ class Handler(BaseHTTPRequestHandler):
                 (ROOT / (job_id + ".replacement.json")).unlink(missing_ok=True)
                 if len(processes) >= MAX_CONCURRENT_JOBS:
                     return self.reply(409, {"detail": "Gateway concurrency limit reached"})
+                try:
+                    prune_job_files(ROOT, {job_id, *processes})
+                except (OSError, ValueError) as exc:
+                    print(f"[WARN] Could not clean up old job files: {exc}", flush=True)
                 # The inference child runs in this container. Connect it to the
                 # local DHT listener; Docker Desktop may not hairpin via the
                 # coordinator's published LAN address.

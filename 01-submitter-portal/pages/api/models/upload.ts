@@ -1,7 +1,10 @@
+import { Readable } from 'node:stream'
 import type { NextApiRequest, NextApiResponse } from 'next'
 import { orchestratorApiBase, readSession, upstreamAuthHeader } from '../../../lib/session'
 
 export const config = { api: { bodyParser: false } }
+
+const MAX_BYTES = 513 * 1024 * 1024
 
 export default async function uploadModel(req: NextApiRequest, res: NextApiResponse) {
   if (req.method !== 'POST') {
@@ -17,27 +20,30 @@ export default async function uploadModel(req: NextApiRequest, res: NextApiRespo
     return res.status(403).json({ detail: 'Model Requester or Full Node role required to upload models' })
   }
 
-  const chunks: Buffer[] = []
-  let total = 0
-  for await (const chunk of req) {
-    const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)
-    total += buf.length
-    if (total > 515 * 1024 * 1024) {
-      return res.status(413).json({ detail: 'Upload exceeds 512 MB limit' })
-    }
-    chunks.push(buf)
+  // The coordinator needs the size before the body, and the body is passed on as it
+  // arrives: a 512 MB model must not be collected in memory here.
+  const size = Number(req.headers['content-length'])
+  if (!Number.isInteger(size) || size <= 0) {
+    return res.status(411).json({ detail: 'The upload must state its size' })
+  }
+  if (size > MAX_BYTES) {
+    return res.status(413).json({ detail: 'Upload exceeds 512 MB limit' })
   }
 
+  const aborted = new AbortController()
+  req.on('aborted', () => aborted.abort())
   try {
-    const headers: Record<string, string> = { Authorization: auth }
-    if (req.headers['content-type']) {
-      headers['Content-Type'] = String(req.headers['content-type'])
-    }
     const upstream = await fetch(`${orchestratorApiBase()}/models`, {
       method: 'POST',
-      headers,
-      body: Buffer.concat(chunks),
-    })
+      headers: {
+        Authorization: auth,
+        'Content-Length': String(size),
+        ...(req.headers['content-type'] ? { 'Content-Type': String(req.headers['content-type']) } : {}),
+      },
+      body: Readable.toWeb(req) as any,
+      duplex: 'half',
+      signal: aborted.signal,
+    } as RequestInit)
     const contentType = upstream.headers.get('content-type')
     if (contentType) res.setHeader('Content-Type', contentType)
     return res.status(upstream.status).send(await upstream.text())

@@ -21,11 +21,11 @@ ROLE_LABELS = {
     "admin": "Platform Administrator",
 }
 
-PBKDF2_ITERATIONS = 200_000
+PBKDF2_ITERATIONS = 600_000
 JWT_TTL_SECONDS = 60 * 60 * 24 * 7  # 7 days
 ADMIN_JWT_TTL_SECONDS = 60 * 60 * 12  # 12 hours
 _FALLBACK_SECRET = secrets.token_hex(32)
-_REVOKED_ADMIN_JTIS: set[str] = set()
+_ADMIN_SECRET = {"value": ""}
 
 
 def _jwt_secret() -> bytes:
@@ -36,6 +36,17 @@ def _jwt_secret() -> bytes:
         or _FALLBACK_SECRET
     )
     return secret.encode("utf-8")
+
+
+def set_admin_secret(secret: str) -> None:
+    """Use this admin signing key unless COMPUTETORRENT_ADMIN_JWT_SECRET is set."""
+    _ADMIN_SECRET["value"] = secret
+
+
+def _admin_jwt_secret() -> bytes:
+    """Never the user key: the web portals know that one, and could make themselves admin."""
+    return (os.getenv("COMPUTETORRENT_ADMIN_JWT_SECRET", "").strip() or _ADMIN_SECRET["value"]
+            or "admin|" + _FALLBACK_SECRET).encode("utf-8")
 
 
 def _b64url_encode(raw: bytes) -> str:
@@ -76,7 +87,22 @@ _NO_ACCOUNT_HASH = hash_password(secrets.token_hex(16))
 def verify_login(password: str, stored_hash: Optional[str]) -> bool:
     """Check a password without showing, by its timing, whether the account exists."""
     matched = verify_password(password, stored_hash or _NO_ACCOUNT_HASH)
+    missing = PBKDF2_ITERATIONS - hash_iterations(stored_hash or _NO_ACCOUNT_HASH)
+    if missing > 0:  # An older, faster hash must not be recognizable by its speed.
+        hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), b"same-time", missing)
     return matched and bool(stored_hash)
+
+
+def hash_iterations(stored_hash: str) -> int:
+    try:
+        return int(stored_hash.split("$", 2)[1])
+    except (AttributeError, IndexError, ValueError):
+        return 0
+
+
+def needs_rehash(stored_hash: str) -> bool:
+    """True for hashes from before the work factor was raised. They keep working."""
+    return hash_iterations(stored_hash) < PBKDF2_ITERATIONS
 
 
 def password_version(password_hash: Optional[str]) -> str:
@@ -135,6 +161,8 @@ def decode_access_token(token: str) -> Optional[dict]:
         if int(payload.get("exp", 0)) < int(time.time()):
             return None
         if not payload.get("sub") or payload.get("role") not in VALID_ROLES:
+            return None
+        if str(payload.get("jti") or "") in revoked_tokens:
             return None
         return payload
     except Exception:
@@ -208,15 +236,33 @@ def extract_bearer_token(authorization: Optional[str]) -> str:
     return authorization[7:].strip()
 
 
-def revoke_admin_jti(jti: Optional[str]) -> None:
-    if jti and isinstance(jti, str):
-        if len(_REVOKED_ADMIN_JTIS) > 10_000:
-            _REVOKED_ADMIN_JTIS.clear()
-        _REVOKED_ADMIN_JTIS.add(jti)
+class RevokedTokens:
+    """Signed-out tokens until they expire. main_production.py puts them in the database."""
+
+    def __init__(self):
+        self._until: dict[str, int] = {}
+
+    def add(self, jti: str, expires: int) -> None:
+        now = time.time()
+        self._until = {known: until for known, until in self._until.items() if until > now}
+        self._until[jti] = expires
+
+    def __contains__(self, jti: str) -> bool:
+        return self._until.get(jti, 0) > time.time()
 
 
-def is_admin_jti_revoked(jti: Optional[str]) -> bool:
-    return bool(jti and jti in _REVOKED_ADMIN_JTIS)
+revoked_tokens = RevokedTokens()
+
+
+def use_revocation_store(store) -> None:
+    global revoked_tokens
+    revoked_tokens = store
+
+
+def revoke_token(claims: Optional[dict]) -> None:
+    """End one session, whatever token it came from."""
+    if claims and claims.get("jti"):
+        revoked_tokens.add(str(claims["jti"]), int(claims.get("exp") or 0))
 
 
 def create_admin_token(
@@ -244,7 +290,7 @@ def create_admin_token(
         + "."
         + _b64url_encode(json.dumps(payload, separators=(",", ":")).encode("utf-8"))
     )
-    sig = hmac.new(_jwt_secret(), signing_input.encode("ascii"), hashlib.sha256).digest()
+    sig = hmac.new(_admin_jwt_secret(), signing_input.encode("ascii"), hashlib.sha256).digest()
     return f"{signing_input}.{_b64url_encode(sig)}", exp
 
 
@@ -257,7 +303,7 @@ def decode_admin_token(token: str, *, allow_ws_read: bool = False) -> Optional[d
     signing_input = f"{parts[0]}.{parts[1]}"
     try:
         presented_sig = _b64url_decode(parts[2])
-        expected_sig = hmac.new(_jwt_secret(), signing_input.encode("ascii"), hashlib.sha256).digest()
+        expected_sig = hmac.new(_admin_jwt_secret(), signing_input.encode("ascii"), hashlib.sha256).digest()
         if not hmac.compare_digest(presented_sig, expected_sig):
             return None
         payload = json.loads(_b64url_decode(parts[1]).decode("utf-8"))
@@ -271,7 +317,7 @@ def decode_admin_token(token: str, *, allow_ws_read: bool = False) -> Optional[d
             return None
         if int(payload.get("exp", 0)) < int(time.time()):
             return None
-        if is_admin_jti_revoked(payload.get("jti")):
+        if str(payload.get("jti") or "") in revoked_tokens:
             return None
         return payload
     except Exception:

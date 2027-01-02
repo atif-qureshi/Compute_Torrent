@@ -19,7 +19,7 @@ HOW TO RUN:
      (e.g., wss://other-crewless-unaudited.ngrok-free.dev/ws/seeder)
    
    - One-Time Enrollment Code:
-     local-volunteer-join
+     the code your coordinator's operator gave you, or your own node token from the website
 
 3. Click "Connect & Join Compute Network".
 

@@ -374,6 +374,7 @@ class SmolLMAccountingAndConnectingTests(unittest.TestCase):
         fake_fastapi.APIRouter = object
         fake_fastapi.HTTPException = Exception
         fake_fastapi.Request = object
+        fake_fastapi.Response = object
         fake_pydantic = types.ModuleType("pydantic")
         fake_pydantic.BaseModel = object
         with patch.dict(sys.modules, {"fastapi": fake_fastapi, "pydantic": fake_pydantic}):

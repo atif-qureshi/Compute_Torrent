@@ -24,9 +24,14 @@ from auth import (
     create_admin_token,
     decode_admin_token,
     extract_bearer_token,
-    revoke_admin_jti,
+    revoke_token,
     verify_password,
 )
+
+
+_DONE = {"verified", "unverified"}
+# Without the prompts, outputs and hidden checks: this list is sent every few seconds.
+_CHUNK_FIELDS = ("chunk_id", "index", "status", "assigned_to", "attempts", "failure_reason")
 
 
 class AdminLoginRequest(BaseModel):
@@ -78,6 +83,33 @@ def _require_admin(request: Request) -> Principal:
     if getattr(principal, "role", None) != "admin" and not getattr(principal, "is_operator", False):
         raise HTTPException(status_code=403, detail="Administrator privileges required")
     return principal
+
+
+def _reset_failed_task(get_db, Task, task_id: str) -> bool:
+    """Put a failed GGUF task back in the queue. False when there is no such task."""
+    db = get_db()
+    try:
+        t = db.query(Task).filter(Task.task_id == task_id).with_for_update().first()
+        if not t:
+            return False
+        if t.status != "failed":
+            raise HTTPException(status_code=409, detail=f"Only failed tasks can be retried (current state: {t.status})")
+        for c in t.chunks or []:
+            if c.get("status") not in _DONE:
+                c["status"] = "pending"
+                c["assigned_to"] = None
+                c["attempts"] = 0
+                c["providers"] = []
+                c.pop("failure_reason", None)
+                c.pop("replica_results", None)
+        flag_modified(t, "chunks")
+        t.status = "pending"
+        t.result = None
+        t.completed_at = None
+        db.commit()
+        return True
+    finally:
+        db.close()
 
 
 class AdminTelemetryHub:
@@ -151,7 +183,8 @@ class AdminTelemetryHub:
 
     async def _coalesced_nodes_push(self) -> None:
         try:
-            await asyncio.sleep(0.15)
+            # Heartbeats arrive all the time; once a second is enough to show them.
+            await asyncio.sleep(max(0.15, 1.0 - (time.monotonic() - self._last_nodes_push)))
             if self._nodes_push_dirty and self.ws_clients:
                 self._nodes_push_dirty = False
                 await self._push_nodes_now()
@@ -173,14 +206,13 @@ class AdminTelemetryHub:
         if not self.ws_clients:
             return
         raw = json.dumps(payload, default=str)
-        dead = []
-        for ws in list(self.ws_clients):
-            try:
-                await ws.send_text(raw)
+
+        async def send(ws):
+            try:  # A browser that stopped reading must not hold up the others.
+                await asyncio.wait_for(ws.send_text(raw), 5)
             except Exception:
-                dead.append(ws)
-        for ws in dead:
-            self.ws_clients.discard(ws)
+                self.ws_clients.discard(ws)
+        await asyncio.gather(*(send(ws) for ws in list(self.ws_clients)))
 
     def _classify_geo_sync(self, ip_address: Optional[str]) -> dict:
         if not ip_address or ip_address == "unknown":
@@ -198,6 +230,10 @@ class AdminTelemetryHub:
                 }
         except ValueError:
             return {"country": None, "region": None, "city": None, "label": "Not Available", "source": "unavailable"}
+
+        # The lookup tells another company, unencrypted, where every provider is.
+        if os.getenv("COMPUTETORRENT_GEOIP_LOOKUP", "false").strip().lower() not in {"1", "true", "yes"}:
+            return {"country": None, "region": None, "city": None, "label": "Not Available", "source": "disabled"}
 
         cached = self._geo_cache.get(ip_str)
         if cached and (time.monotonic() - cached["cached_at"]) < 3600:
@@ -369,7 +405,7 @@ class AdminTelemetryHub:
                 for t in rows:
                     chunks = t.chunks or []
                     assigned = sorted({c.get("assigned_to") for c in chunks if c.get("assigned_to")})
-                    verified = sum(1 for c in chunks if c.get("status") == "verified")
+                    verified = sum(1 for c in chunks if c.get("status") in _DONE)
                     progress = round((verified / len(chunks)) * 100) if chunks else (100 if t.status == "completed" else 0)
                     dur = None
                     if t.created_at and t.completed_at:
@@ -391,7 +427,7 @@ class AdminTelemetryHub:
                         "duration_seconds": dur,
                         "created_at": t.created_at.isoformat() + "Z" if t.created_at else None,
                         "completed_at": t.completed_at.isoformat() + "Z" if t.completed_at else None,
-                        "chunks": chunks,
+                        "chunks": [{key: c.get(key) for key in _CHUNK_FIELDS} for c in chunks],
                         "plan": [],
                         "error": (t.result or {}).get("error") if isinstance(t.result, dict) else None,
                         "verification": (t.result or {}).get("verification") if isinstance(t.result, dict) else None,
@@ -406,7 +442,7 @@ class AdminTelemetryHub:
                     continue
                 chunks = t.get("chunks") or []
                 assigned = sorted({c.get("assigned_to") for c in chunks if c.get("assigned_to")})
-                verified = sum(1 for c in chunks if c.get("status") == "verified")
+                verified = sum(1 for c in chunks if c.get("status") in _DONE)
                 progress = round((verified / len(chunks)) * 100) if chunks else 0
                 unified.append({
                     "task_id": t["task_id"],
@@ -419,7 +455,7 @@ class AdminTelemetryHub:
                     "duration_seconds": None,
                     "created_at": t.get("created_at"),
                     "completed_at": t.get("completed_at"),
-                    "chunks": chunks,
+                    "chunks": [{key: c.get(key) for key in _CHUNK_FIELDS} for c in chunks],
                     "plan": [],
                     "error": (t.get("result") or {}).get("error") if isinstance(t.get("result"), dict) else None,
                     "verification": (t.get("result") or {}).get("verification") if isinstance(t.get("result"), dict) else None,
@@ -429,7 +465,7 @@ class AdminTelemetryHub:
 
         # 2. Distributed Petals Transformer layer jobs
         if dist_ctrl and dist_ctrl.get("store"):
-            for j in dist_ctrl["store"].all():
+            for j in dist_ctrl["store"].summaries():
                 st = j.get("status") or "queued"
                 plan = j.get("plan") or []
                 metrics = j.get("metrics") or {}
@@ -473,7 +509,6 @@ class AdminTelemetryHub:
                     "completed_at": updated_iso if st in {"completed", "failed", "cancelled"} else None,
                     "chunks": [],
                     "plan": plan,
-                    "stage_status": j.get("stage_status") or {},
                     "metrics": metrics,
                     "error": j.get("error"),
                     "verification": "CPU reference verification" if metrics.get("baseline_token_match_pct") is not None else None,
@@ -549,8 +584,8 @@ class AdminTelemetryHub:
             "swarm_overlay": {"status": swarm_status, "connected_peers": swarm_peers},
         }
 
-    def build_overview(self, include_deep_checks: bool = True) -> dict:
-        nodes = self.build_nodes()
+    def build_overview(self, include_deep_checks: bool = True, nodes: Optional[list] = None) -> dict:
+        nodes = self.build_nodes() if nodes is None else nodes
         tasks_data = self.build_tasks()
         manager = self.deps["manager"]
         online = [n for n in nodes if n["connected"]]
@@ -604,9 +639,9 @@ class AdminTelemetryHub:
             "queue_health": tasks_data["queue_health"],
         }
 
-    def sample_analytics_point(self) -> dict:
-        ov = self.build_overview(include_deep_checks=False)
-        nodes = self.build_nodes()
+    def sample_analytics_point(self, nodes: Optional[list] = None, overview: Optional[dict] = None) -> dict:
+        nodes = self.build_nodes() if nodes is None else nodes
+        ov = overview or self.build_overview(include_deep_checks=False, nodes=nodes)
         latencies = [n["latency_ms"] for n in nodes if n["connected"] and isinstance(n.get("latency_ms"), (int, float))]
         point = {
             "timestamp": datetime.utcnow().isoformat() + "Z",
@@ -693,8 +728,11 @@ class AdminTelemetryHub:
                         "ts": time.time(),
                     }
                     if tick % 2 == 0:
-                        payload["overview"] = await asyncio.to_thread(self.build_overview, tick % 6 == 0)
-                        payload["analytics_point"] = await asyncio.to_thread(self.sample_analytics_point)
+                        # One look at the providers serves all three.
+                        payload["overview"] = await asyncio.to_thread(self.build_overview, tick % 6 == 0, nodes)
+                        payload["analytics_point"] = await asyncio.to_thread(
+                            self.sample_analytics_point, nodes, payload["overview"])
+                    self._last_nodes_push = time.monotonic()
                     await self.broadcast(payload)
                 elif tick % 3 == 0:
                     await asyncio.to_thread(self.sample_analytics_point)
@@ -758,9 +796,8 @@ def install_admin(app, deps: Dict[str, Any]) -> AdminTelemetryHub:
     async def admin_logout(request: Request):
         principal = _require_admin(request)
         bearer = extract_bearer_token(request.headers.get("authorization"))
-        claims = decode_admin_token(bearer, allow_ws_read=True) if bearer else None
-        if claims and claims.get("jti"):
-            revoke_admin_jti(claims["jti"])
+        claims = await asyncio.to_thread(decode_admin_token, bearer, allow_ws_read=True) if bearer else None
+        await asyncio.to_thread(revoke_token, claims)
         hub.emit("INFO", "admin", f"Administrator signed out ({principal.email})")
         return {"ok": True}
 
@@ -930,36 +967,14 @@ def install_admin(app, deps: Dict[str, Any]) -> AdminTelemetryHub:
         # 1. Check GGUF tasks first
         found_gguf = False
         if db_available:
-            db = get_db()
-            try:
-                t = db.query(Task).filter(Task.task_id == task_id).first()
-                if t:
-                    found_gguf = True
-                    if t.status != "failed":
-                        raise HTTPException(status_code=409, detail=f"Only failed tasks can be retried (current state: {t.status})")
-                    chunks = t.chunks or []
-                    for c in chunks:
-                        if c.get("status") != "verified":
-                            c["status"] = "pending"
-                            c["assigned_to"] = None
-                            c["attempts"] = 0
-                            c["providers"] = []
-                            c.pop("failure_reason", None)
-                            c.pop("replica_results", None)
-                    flag_modified(t, "chunks")
-                    t.status = "pending"
-                    t.result = None
-                    t.completed_at = None
-                    db.commit()
-            finally:
-                db.close()
+            found_gguf = await asyncio.to_thread(_reset_failed_task, get_db, Task, task_id)
         elif task_id in mock_tasks:
             found_gguf = True
             t = mock_tasks[task_id]
             if t.get("status") != "failed":
                 raise HTTPException(status_code=409, detail=f"Only failed tasks can be retried (current state: {t.get('status')})")
             for c in t.get("chunks") or []:
-                if c.get("status") != "verified":
+                if c.get("status") not in _DONE:
                     c["status"] = "pending"
                     c["assigned_to"] = None
                     c["attempts"] = 0
@@ -987,7 +1002,7 @@ def install_admin(app, deps: Dict[str, Any]) -> AdminTelemetryHub:
     @app.websocket("/ws/admin")
     async def websocket_admin(websocket: WebSocket):
         token = websocket.query_params.get("token") or extract_bearer_token(websocket.headers.get("authorization"))
-        claims = decode_admin_token(token, allow_ws_read=True) if token else None
+        claims = await asyncio.to_thread(decode_admin_token, token, allow_ws_read=True) if token else None
         if not claims:
             await websocket.close(code=1008, reason="Valid administrator WebSocket ticket required")
             return

@@ -10,6 +10,8 @@ from unittest.mock import patch
 
 from fastapi import FastAPI
 
+from app_routes import all_routes
+
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "orchestrator/app"))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -143,7 +145,7 @@ class CoordinatorTests(multi.MultiRouteTests):
         manager = SimpleNamespace(active_seeders=dict.fromkeys(peers, object()), seeder_info=peers)
         app = FastAPI()
         distributed.install(app, manager)
-        return manager.active_seeders, {(m, r.path.rsplit("/", 1)[-1]): r.endpoint for r in app.routes for m in getattr(r, "methods", ())}
+        return manager.active_seeders, {(m, r.path.rsplit("/", 1)[-1]): r.endpoint for r in all_routes(app) for m in getattr(r, "methods", ())}
 
     async def test_catalog_busy_paused_and_submit_shortage(self):
         with tempfile.TemporaryDirectory() as folder, patch.dict(

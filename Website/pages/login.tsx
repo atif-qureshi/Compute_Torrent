@@ -2,6 +2,7 @@ import React, { useState } from 'react'
 import { useRouter } from 'next/router'
 import Head from 'next/head'
 import Link from 'next/link'
+import { safeNext } from '../lib/safeNext'
 import Icon from '../components/Icon'
 
 export default function Login() {
@@ -12,13 +13,7 @@ export default function Login() {
   const [error, setError] = useState('')
   const [loading, setLoading] = useState(false)
 
-  const safeNext =
-    typeof router.query.next === 'string' &&
-    router.query.next.startsWith('/') &&
-    !router.query.next.startsWith('//') &&
-    router.query.next !== '/'
-      ? router.query.next
-      : '/hub'
+  const target = safeNext(router.query.next, '/hub')
 
   const submit = async (event: React.FormEvent) => {
     event.preventDefault()
@@ -34,7 +29,7 @@ export default function Login() {
       })
       const result = await response.json().catch(() => ({}))
       if (!response.ok) throw new Error(result.detail || 'Authentication failed')
-      router.replace(safeNext)
+      router.replace(target)
     } catch (reason: any) {
       setError(reason.message || 'Invalid credentials')
     } finally {

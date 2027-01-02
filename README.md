@@ -8,6 +8,7 @@ This project is intended to run locally or across a trusted LAN while it is bein
 
 1. Copy `.env.example` to `.env` and replace every secret placeholder with private values.
 2. Start Docker Desktop and run `.\Start-ComputeTorrent.ps1` from this folder. Docker Desktop shows the current stack under `computetorrent-mvp`; the stopped `computetorrent` group belongs to the older standalone Compose file under `docker/`.
+   Run `powershell -NoProfile -ExecutionPolicy Bypass -File tools\run_all_checks.ps1` before pushing changes.
 3. Open `http://localhost:3000` and sign in with the password from `COMPUTETORRENT_PORTAL_PASSWORD`.
 4. Register an operator-approved GGUF model after the stack is running:
 
@@ -32,7 +33,7 @@ The stack and provider workflow are documented in [IMPLEMENTATION-SETUP.md](IMPL
 
 ## Architecture and source trees
 
-The numbered modules are the canonical implementation. The separately requested `backend/`, `frontend/`, and `desktop/` folders are independent copies derived from those modules; changes in one tree do not automatically update the other. `docker/docker-compose.yml` builds the standalone backend and frontend copies, while `docker-compose.local.yml` builds the canonical numbered modules. Choose one Compose stack at a time because they share local ports and container names.
+The numbered modules are the canonical implementation. `desktop/` mirrors the provider app and `Website/` mirrors `01-submitter-portal/`; `python tools/sync_mirrors.py` keeps them identical. The separately requested `backend/` and `frontend/` folders are older independent copies. `docker/docker-compose.yml` builds the standalone backend and frontend copies, while `docker-compose.local.yml` builds the canonical numbered modules. Choose one Compose stack at a time because they share local ports and container names.
 
 | Path | Role |
 |---|---|

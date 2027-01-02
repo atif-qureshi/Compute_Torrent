@@ -261,7 +261,8 @@ class CoordinatorSunFlowTests(unittest.IsolatedAsyncioTestCase):
         from types import SimpleNamespace
         from unittest.mock import patch
         from fastapi import FastAPI
-        request=SimpleNamespace(state=SimpleNamespace())
+        from app_routes import all_routes
+        request=SimpleNamespace(state=SimpleNamespace(principal=SimpleNamespace(user_id="web-portal", role="operator", is_operator=True)))
         now=time.time();spec,peers=native_peers(now);spec['layers']=24
         for info in peers.values():info['profile']['petals_capacity'].update(capacity_layers=24,architecture_layers=24)
         manager=SimpleNamespace(active_seeders={n:object() for n in peers},seeder_info=peers)
@@ -290,8 +291,9 @@ class CoordinatorSunFlowTests(unittest.IsolatedAsyncioTestCase):
             with patch.dict(os.environ,COMPUTETORRENT_JOB_DATA=folder,COMPUTETORRENT_PLANNER='auto'), \
                  patch.object(distributed.asyncio,'to_thread',side_effect=background):
                 app=FastAPI();distributed.install(app,manager)
-                submit=next(r.endpoint for r in app.routes if r.path=='/api/distributed/jobs' and 'POST' in r.methods)
-                listing=next(r.endpoint for r in app.routes if r.path=='/api/distributed/jobs' and 'GET' in r.methods)
+                submit=next(r.endpoint for r in all_routes(app) if r.path=='/api/distributed/jobs' and 'POST' in r.methods)
+                listing=next(r.endpoint for r in all_routes(app) if r.path=='/api/distributed/jobs' and 'GET' in r.methods)
+                detail = next(r.endpoint for r in all_routes(app) if r.path=='/api/distributed/jobs/{id}' and 'GET' in r.methods)
                 failure=patch.object(distributed.Store,'save_calibrations',side_effect=OSError('fixture telemetry disk full'))
                 from contextlib import nullcontext
                 with failure if telemetry_failure else nullcontext():
@@ -301,7 +303,7 @@ class CoordinatorSunFlowTests(unittest.IsolatedAsyncioTestCase):
                         if jobs[0]['status'] in {'failed','completed'}:break
                         await asyncio.sleep(.01)
                     for shutdown in app.router.on_shutdown:await shutdown()
-                job=(await listing(request))[0]
+                job=await detail((await listing(request))[0]["id"], request)
             self.assertEqual(job['status'],'completed',job)
             self.assertEqual(job['optimizer']['algorithm'],'sun_cg_bp_ws_rr_single_request')
             self.assertEqual([(p['start'],p['end']) for p in starts],[(0,23),(23,24)])

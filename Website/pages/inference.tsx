@@ -56,9 +56,10 @@ export default function Studio() {
 
   useEffect(() => {
     const id = typeof router.query.from === 'string' ? router.query.from : ''
-    const old = jobs.find(j => j.id === id)
-    if (old && restored.current !== id) {
-      restored.current = id
+    if (!id || restored.current === id || !jobs.some(j => j.id === id)) return
+    restored.current = id
+    // The list shortens prompts; the run itself has the whole one.
+    request(`/api/ct/distributed/jobs/${encodeURIComponent(id)}`).then(old => {
       const s = old.spec || {}
       setManualPeers(!s.auto_peers)
       setRecipe({
@@ -71,7 +72,7 @@ export default function Studio() {
         ...(s.max_peers != null ? { max_peers: s.max_peers } : {}),
       })
       setSource('Parameters copied from an earlier run. Review before submitting.')
-    }
+    }).catch(() => { restored.current = '' })
   }, [jobs, router.query.from])
 
   function update(k: keyof Recipe, v: any) {

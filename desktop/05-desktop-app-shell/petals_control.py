@@ -206,7 +206,7 @@ class PetalsControl:
         self.capacity_job_id = job_id
         _write_lease(folder / "capacity-lease")
         name = "ct-capacity-" + job_id[:12] + "-" + hashlib.sha256(str(self.root).encode()).hexdigest()[:8]
-        args = ["docker", "run", "--rm", "--name", name, "--memory", f"{memory_gb}g",
+        args = ["docker", "run", "--rm", "--name", name, "--memory", f"{memory_gb}g", "--memory-swap", f"{memory_gb}g",
                 "--cpus", str(cpu_limit), "--pids-limit", "256", "--init",
                 "--security-opt", "no-new-privileges", "--cap-drop", "ALL", "--cap-add", "DAC_OVERRIDE", "-e", f"OMP_NUM_THREADS={cpu_limit}",
                 "--mount", f"type=bind,source={folder.resolve()},target=/state",
@@ -469,7 +469,7 @@ class PetalsControl:
         except Exception:
             pass
         args = ["docker", "run", "-d", "--name", self.container,
-                "--label", "computetorrent.role=layer-provider", "--memory", f"{memory_gb}g",
+                "--label", "computetorrent.role=layer-provider", "--memory", f"{memory_gb}g", "--memory-swap", f"{memory_gb}g",
                 "--cpus", str(cpu_limit), "--pids-limit", "256", "--shm-size", "1g",
                 "--init", "--security-opt", "no-new-privileges", "--cap-drop", "ALL", "--cap-add", "DAC_OVERRIDE",
                 "-e", f"OMP_NUM_THREADS={cpu_limit}", "-p", f"{self.host_port}:31330", "--dns", "8.8.8.8", "--dns", "1.1.1.1",

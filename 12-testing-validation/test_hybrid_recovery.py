@@ -16,6 +16,8 @@ from unittest.mock import AsyncMock, patch
 
 from fastapi import FastAPI
 
+from app_routes import all_routes
+
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "orchestrator/app"))
 import distributed
@@ -139,8 +141,8 @@ class SchedulerTests(unittest.IsolatedAsyncioTestCase):
                 "to_thread", new=AsyncMock(return_value={"status": "ready"})):
             app = FastAPI()
             distributed.install(app, manager)
-            status = next(r.endpoint for r in app.routes if r.path == "/api/distributed/status")
-            result = await status(SimpleNamespace(state=SimpleNamespace()))
+            status = next(r.endpoint for r in all_routes(app) if r.path == "/api/distributed/status")
+            result = await status(SimpleNamespace(state=SimpleNamespace(principal=SimpleNamespace(user_id="web-portal", role="operator", is_operator=True))))
             self.assertFalse(result["providers"][0]["layer_ready"])
             self.assertIn("telemetry", result["providers"][0]["layer_reason"])
 
@@ -150,7 +152,7 @@ class SchedulerTests(unittest.IsolatedAsyncioTestCase):
             seeder_info={n: dict(profile=profile(), state="idle", busy=False)
                          for n in ("a", "b", "small", "spare")})
         manager.seeder_info["small"]["profile"]["free_ram_gb"] = 0.5
-        request = SimpleNamespace(state=SimpleNamespace())
+        request = SimpleNamespace(state=SimpleNamespace(principal=SimpleNamespace(user_id="web-portal", role="operator", is_operator=True)))
         sent, replaced, inference, dropped = [], False, False, False
         routes, revoked = [], []
         async def send(message, node):
@@ -228,10 +230,12 @@ class SchedulerTests(unittest.IsolatedAsyncioTestCase):
                 "sleep", side_effect=sleep):
             app = FastAPI()
             distributed.install(app, manager)
-            submit = next(r.endpoint for r in app.routes
+            submit = next(r.endpoint for r in all_routes(app)
                           if r.path == "/api/distributed/jobs" and "POST" in r.methods)
-            listing = next(r.endpoint for r in app.routes
+            listing = next(r.endpoint for r in all_routes(app)
                            if r.path == "/api/distributed/jobs" and "GET" in r.methods)
+            detail = next(r.endpoint for r in all_routes(app)
+                          if r.path == "/api/distributed/jobs/{id}" and "GET" in r.methods)
             await submit(distributed.Upload(content=dict(model_id="bigscience/bloom-560m",
                 prompt="fixture", min_peers=2, max_peers=2)), request)
             for _ in range(100):
@@ -241,7 +245,7 @@ class SchedulerTests(unittest.IsolatedAsyncioTestCase):
                     break
             for shutdown in app.router.on_shutdown:
                 await shutdown()
-            job = (await listing(request))[0]
+            job = await detail((await listing(request))[0]["id"], request)
         starts = [(n, msg) for n, msg in sent if msg["type"] == "petals_start"]
         self.assertEqual([n for n, _ in starts], ["a", "b"] if failure == "no_spare" else ["a", "b", "spare"])
         self.assertEqual(starts[-1][1]["stage"]["device"], "cpu")

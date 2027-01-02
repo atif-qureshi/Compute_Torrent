@@ -461,7 +461,7 @@ class ComputeTorrentSeeder(ctk.CTk):
         self.enrollment_entry = ctk.CTkEntry(connection_card, height=38, corner_radius=8,
                                              fg_color="#090e1a", border_color="#334155",
                                              show="•", font=("Arial", 12),
-                                             placeholder_text="Enter join code (default: local-volunteer-join)")
+                                             placeholder_text="Enter the join code from your operator")
         self.enrollment_entry.pack(fill="x", padx=16, pady=(2, 6))
         if self.enrollment_token:
             self.enrollment_entry.insert(0, self.enrollment_token)
@@ -616,7 +616,7 @@ class ComputeTorrentSeeder(ctk.CTk):
         scheme = "https" if parsed.scheme == "wss" else "http"
         enrollment_url = urlunsplit((scheme, parsed.netloc, "/api/seeders/enroll", "", ""))
         payload = json.dumps({"tier": self.profile["tier"], "profile": self.profile}).encode("utf-8")
-        token_to_send = self.enrollment_token.strip() if self.enrollment_token else "local-volunteer-join"
+        token_to_send = (self.enrollment_token or "").strip()
         request = urllib.request.Request(enrollment_url, data=payload, method="POST", headers={
             "Content-Type": "application/json",
             "X-Enrollment-Token": token_to_send,

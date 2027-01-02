@@ -51,9 +51,12 @@ export default function RunDetail({ job }: { job: any }) {
   const active = isActive(current.status)
 
   useEffect(() => {
-    if (!job?.id || !isActive(current?.status)) return
+    if (!job?.id) return
+    // `job` comes from the list, which has no timings, logs or result. Load it once,
+    // and keep loading it while it runs.
+    const running = isActive(current?.status)
     let stopped = false
-    let wasActive = true
+    let wasActive = running
     const pollJob = async () => {
       try {
         const latest = await request(`/api/ct/distributed/jobs/${encodeURIComponent(job.id)}`)
@@ -67,7 +70,7 @@ export default function RunDetail({ job }: { job: any }) {
         // Keep parent polling alive if single-job poll transiently fails
       }
     }
-    const timer = setInterval(pollJob, 2000)
+    const timer = running ? setInterval(pollJob, 2000) : undefined
     void pollJob()
     return () => {
       stopped = true

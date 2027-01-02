@@ -8,7 +8,9 @@ const app = express();
 app.use(express.json({ limit: "1mb" }));
 // Swarms are private: peers come only from the trackers. With the DHT on, WebTorrent waits
 // for a DHT announcement that a private torrent never makes, and seeding never finishes.
-const client = new WebTorrent({ dht: false });
+// secure: version 3 would open with an encrypted handshake, which apps and coordinators
+// with version 2 never answer. Every file is checked against its SHA-256 either way.
+const client = new WebTorrent({ dht: false, secure: false });
 const SEED_TIMEOUT_MS = 30000;
 const activeSwarms = new Map();
 const pendingSwarms = new Map();

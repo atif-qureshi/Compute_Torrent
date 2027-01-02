@@ -1,5 +1,5 @@
 import type { NextApiRequest, NextApiResponse } from 'next'
-import { clearSession, passwordMatches, readSession, setSession } from '../../lib/session'
+import { clearSession, orchestratorApiBase, passwordMatches, readSession, setSession } from '../../lib/session'
 
 const WINDOW_MS = 15 * 60 * 1000
 const MAX_FAILURES = 10
@@ -14,7 +14,7 @@ function recentFailures(key: string): number[] {
   return recent
 }
 
-export default function session(req: NextApiRequest, res: NextApiResponse) {
+export default async function session(req: NextApiRequest, res: NextApiResponse) {
   if (req.method === 'GET') {
     const info = readSession(req)
     return res.status(200).json({
@@ -24,7 +24,16 @@ export default function session(req: NextApiRequest, res: NextApiResponse) {
     })
   }
   if (req.method === 'DELETE') {
+    const { jwt } = readSession(req)
     clearSession(res)
+    if (jwt) {
+      // Ends the session itself. A copy of the cookie would otherwise work for days.
+      await fetch(`${orchestratorApiBase()}/auth/logout`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${jwt}` },
+        signal: AbortSignal.timeout(5000),
+      }).catch(() => undefined)
+    }
     return res.status(200).json({ authenticated: false, mode: 'none', user: null })
   }
   if (req.method !== 'POST') {

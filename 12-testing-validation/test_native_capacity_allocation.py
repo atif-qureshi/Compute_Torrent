@@ -11,6 +11,8 @@ from unittest.mock import patch
 
 from fastapi import FastAPI
 
+from app_routes import all_routes
+
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "orchestrator/app"))
 import distributed
@@ -77,7 +79,7 @@ class ProfilingFlowTests(unittest.IsolatedAsyncioTestCase):
         for info in manager.seeder_info.values():
             info["profile"]["petals_capacity"] = record(1, 0)
         events = []
-        request = SimpleNamespace(state=SimpleNamespace())
+        request = SimpleNamespace(state=SimpleNamespace(principal=SimpleNamespace(user_id="web-portal", role="operator", is_operator=True)))
         async def send(message, node):
             events.append((message["type"], node))
             info = manager.seeder_info[node]
@@ -103,8 +105,9 @@ class ProfilingFlowTests(unittest.IsolatedAsyncioTestCase):
                 patch.object(distributed.asyncio, "to_thread", side_effect=background):
             app = FastAPI()
             distributed.install(app, manager)
-            submit = next(r.endpoint for r in app.routes if r.path == "/api/distributed/jobs" and "POST" in r.methods)
-            listing = next(r.endpoint for r in app.routes if r.path == "/api/distributed/jobs" and "GET" in r.methods)
+            submit = next(r.endpoint for r in all_routes(app) if r.path == "/api/distributed/jobs" and "POST" in r.methods)
+            listing = next(r.endpoint for r in all_routes(app) if r.path == "/api/distributed/jobs" and "GET" in r.methods)
+            detail = next(r.endpoint for r in all_routes(app) if r.path == "/api/distributed/jobs/{id}" and "GET" in r.methods)
             await submit(distributed.Upload(content={**SPEC, "prompt": "fixture"}), request)
             for _ in range(100):
                 jobs = await listing(request)
@@ -113,7 +116,7 @@ class ProfilingFlowTests(unittest.IsolatedAsyncioTestCase):
                 await asyncio.sleep(.01)
             for shutdown in app.router.on_shutdown:
                 await shutdown()
-            job = (await listing(request))[0]
+            job = await detail((await listing(request))[0]["id"], request)
         self.assertEqual(job["status"], "completed", job)
         self.assertEqual([kind for kind, _ in events[:4]],
                          ["petals_capacity", "petals_capacity", "petals_start", "petals_start"])

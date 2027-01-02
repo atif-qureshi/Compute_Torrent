@@ -125,7 +125,9 @@ class LiveTelemetryAndAccuracyTests(unittest.TestCase):
         fake_session.InferenceSession = FakeSession
         fake_client = types.ModuleType("petals.client")
         fake_client.inference_session = fake_session
+        # Everything else is fake, so the real embeddings (1 GB) must not be downloaded.
         with patch.dict("os.environ", COMPUTETORRENT_ALLOW_COORDINATOR_BENCHMARK="1"), \
+                patch.object(gen_mod, "prefetch_client_non_layer_weights", return_value=None), \
                 patch.dict(sys.modules, {"transformers": fake_transformers, "petals": fake_petals,
                                       "petals.client": fake_client, "petals.client.inference_session": fake_session}):
             res = gen_mod.execute(job, lambda status, extra=None: events.append((status, extra)))

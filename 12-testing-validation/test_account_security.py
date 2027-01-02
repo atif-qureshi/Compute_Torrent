@@ -1,6 +1,7 @@
 """Accounts, sign-in limits, avatars, uploads and the fleet portal, through the real endpoints."""
 import http.client
 import importlib
+import itertools
 import json
 import os
 from pathlib import Path
@@ -26,6 +27,7 @@ ENV = {"DATABASE_URL": "sqlite:///" + (Path(FOLDER.name) / "test.db").as_posix()
        "COMPUTETORRENT_ADMIN_EMAIL": "admin@example.com", "COMPUTETORRENT_ADMIN_PASSWORD": "fixture-admin-password",
        "COMPUTETORRENT_SEEDER_ENROLLMENT_TOKEN": "local-volunteer-join", "PUBLIC_WEB_URL": "",
        "COMPUTETORRENT_CORS_ORIGINS": "https://site.example", "SMTP_HOST": "", "COMPUTETORRENT_LOG_AUTH_LINKS": ""}
+USERS = itertools.count(1)  # One database serves every test class.
 PNG = b"\x89PNG\r\n\x1a\n" + b"\0" * 64
 
 
@@ -43,16 +45,16 @@ class AccountTests(unittest.TestCase):
             cls.addClassCleanup(active.stop)
         cls.main.USER_AVATARS_DIR.mkdir(exist_ok=True)
         cls.client = TestClient(cls.main.app)
-        cls.number = 0
 
     def setUp(self):
         for guard in (self.main.login_guard, sys.modules["admin_routes"].admin_login_guard):
             guard.__init__()
         self.main._EMAIL_RATE_LIMITS.clear()
+        for quota in (self.main.register_quota, self.main.register_total, self.main.enroll_quota):
+            quota._failures.clear()
 
     def user(self, password="first password 1"):
-        type(self).number += 1
-        email = f"user{self.number}@example.com"
+        email = f"user{next(USERS)}@example.com"
         answer = self.client.post("/api/auth/register", json={
             "name": "Test User", "email": email, "password": password, "role": "full_node"})
         self.assertIn(answer.status_code, (200, 201), answer.text)

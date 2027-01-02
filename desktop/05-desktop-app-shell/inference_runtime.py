@@ -10,7 +10,7 @@ import time
 from pathlib import Path
 
 
-DEFAULT_IMAGE = "ghcr.io/ggml-org/llama.cpp:light"
+DEFAULT_IMAGE = "ghcr.io/ggml-org/llama.cpp:light@sha256:69337ffb6868489ecb2dcd1f4f72e39c08b156c9bce1ea591bce516031251d64"
 
 
 def sha256_file(path: Path) -> str:
@@ -70,7 +70,7 @@ def run_inference(task: dict, *, models_dir: str | None = None,
     if use_cuda and not task.get("cuda_available", True):
         raise RuntimeError("This assignment requires CUDA, but the provider does not advertise CUDA")
     selected_image = image or task.get("docker_image") or (
-        os.getenv("COMPUTETORRENT_LLAMA_CUDA_IMAGE", "ghcr.io/ggml-org/llama.cpp:full-cuda") if use_cuda
+        os.getenv("COMPUTETORRENT_LLAMA_CUDA_IMAGE", "ghcr.io/ggml-org/llama.cpp:full-cuda@sha256:0b128dd215ced0b1ba7e1dd5d8c92ed969c5c5098462faf33b62eca46b6a2881") if use_cuda
         else os.getenv("COMPUTETORRENT_LLAMA_IMAGE", DEFAULT_IMAGE))
     if not re.fullmatch(r"[A-Za-z0-9./:_@-]{1,256}", selected_image):
         raise ValueError("Invalid inference image reference")
@@ -99,13 +99,15 @@ def run_inference(task: dict, *, models_dir: str | None = None,
             if pulled.returncode:
                 detail = (pulled.stderr or pulled.stdout or "Docker could not download the inference runtime")[-1000:]
                 raise RuntimeError(f"Could not prepare inference image {selected_image}: {detail}")
+        memory = f"{min(max(int(task.get('memory_limit_gb', 8)), 2), 64)}g"
         args = [docker, "run", "--name", container, "--rm", "--network", "none", "--read-only"]
         if use_cuda:
             args.extend(["--gpus", "all"])
         args.extend([
                 "--cap-drop", "ALL", "--security-opt", "no-new-privileges:true", "--pids-limit", "128",
                 "--cpus", str(min(max(float(task.get("cpu_limit", 2)), 1), 16)),
-                "--memory", f"{min(max(int(task.get('memory_limit_gb', 8)), 2), 64)}g",
+                # The same total for RAM and swap means no swap: otherwise Docker allows as much again.
+                "--memory", memory, "--memory-swap", memory,
                 "--user", "65534:65534", "--tmpfs", "/tmp:rw,noexec,nosuid,size=512m",
                 "-v", f"{model_root.as_posix()}:/models:ro", "-v", f"{workspace.as_posix()}:/task:rw",
                 "--entrypoint", "/app/llama-cli", selected_image,

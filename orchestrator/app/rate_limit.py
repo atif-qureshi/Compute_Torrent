@@ -47,6 +47,67 @@ class AttemptLimiter:
         self._failures.pop(key, None)
 
 
+class Quota(AttemptLimiter):
+    """Allows `limit` actions within `window` seconds for each key. A limit of 0 turns it off."""
+
+    def take(self, *keys: str) -> int:
+        """Count one action for every key, or return the seconds to wait and count nothing."""
+        if not self.limit:
+            return 0
+        wait = max(self.retry_after(key) for key in keys)
+        if not wait:
+            for key in keys:
+                self.fail(key)
+        return wait
+
+
+class BodyLimit:
+    """Refuses request bodies that are too large, before anything stores or parses them."""
+
+    def __init__(self, app, default: int, paths: dict[str, int]):
+        self.app, self.default, self.paths = app, default, paths
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http":
+            return await self.app(scope, receive, send)
+        limit = self.paths.get(scope["path"].rstrip("/"), self.default)
+        stated = dict(scope["headers"]).get(b"content-length", b"")
+        if stated.isdigit() and int(stated) > limit:
+            return await self._refuse(send)
+        received, refused, started = 0, False, False
+
+        async def counted():
+            nonlocal received, refused
+            message = await receive()
+            received += len(message.get("body") or b"")
+            if received > limit:
+                refused = True
+                return {"type": "http.disconnect"}
+            return message
+
+        async def guarded(message):
+            nonlocal started
+            if refused and not started:
+                return  # The application's answer to the cut-off body; ours follows.
+            started = True
+            await send(message)
+
+        try:
+            await self.app(scope, counted, guarded)
+        except Exception:
+            if not refused or started:
+                raise
+        if refused and not started:
+            await self._refuse(send)
+
+    @staticmethod
+    async def _refuse(send):
+        body = b'{"detail":"The request is too large"}'
+        await send({"type": "http.response.start", "status": 413, "headers": [
+            (b"content-type", b"application/json"), (b"content-length", str(len(body)).encode()), (b"connection", b"close")]})
+        await send({"type": "http.response.body", "body": body})
+
+
 def client_address(request) -> str:
     """The address of the person signing in.
 

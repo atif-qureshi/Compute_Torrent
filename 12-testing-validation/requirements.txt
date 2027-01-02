@@ -1,0 +1,6 @@
+# For the tests, beside orchestrator/requirements.txt and
+# 08-provider-node/05-desktop-app-shell/requirements.txt. torch: the CPU build is enough.
+httpx==0.27.2
+numpy
+scipy
+torch

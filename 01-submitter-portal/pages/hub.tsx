@@ -116,7 +116,7 @@ export default function AccessHub() {
             </div>
             <h3>Desktop Application</h3>
             <p>
-              Download the existing Windows ComputeTorrent Provider installer package (<code className="mono">ComputeTorrent-Provider-Installer.zip</code>).
+              Download the current signed Windows provider app (<code className="mono">ComputeTorrent_Seeder.exe</code>). It is the same build that installed apps update to.
               Includes hardware profiler, Docker sandbox, and WebTorrent/Petals runtime shell.
             </p>
           </div>
@@ -126,7 +126,7 @@ export default function AccessHub() {
               <>
                 <a href="/api/downloads/desktop" className="button">
                   <Icon name="download" size={16} />
-                  Download Desktop App (.zip)
+                  Download Desktop App (.exe)
                 </a>
                 <small>Extract and run Run-Provider.bat, then paste your Node API Token above.</small>
               </>

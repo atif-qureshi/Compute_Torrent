@@ -41,7 +41,9 @@ signalling; Petals uses its own Hivemind DHT for model-layer routing.
 
 ## Where fault tolerance differs from the paper
 
-- The coordinator chooses replacements; in the paper each client does, from the DHT. If the coordinator stops, running answers stop too.
+- The coordinator chooses replacements; in the paper each client does, from the DHT. If the coordinator stops, running answers
+  pause. After a restart they continue from the last saved tokens once providers are back
+  (`COMPUTETORRENT_RESUME_WAIT_SECONDS`, 180), but the prompt and those tokens are computed again.
 - Existing providers of a pool that is answering requests are not rearranged for speed. Only lost layers are repaired then.
 - Without any replacement a request waits `COMPUTETORRENT_REPLACEMENT_WAIT_SECONDS` (180), then fails.
 - A provider that only lost its connection to the coordinator keeps its stage while tokens arrive
