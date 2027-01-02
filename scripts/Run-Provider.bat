@@ -1,6 +1,6 @@
 @echo off
 title ComputeTorrent Provider Node
-cd /d "%~dp0"
+cd /d "%~dp0.."
 echo ========================================================
 echo   ComputeTorrent Provider Desktop Application
 echo ========================================================

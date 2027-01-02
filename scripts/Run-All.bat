@@ -1,6 +1,6 @@
 @echo off
 title ComputeTorrent Launcher
-cd /d "%~dp0"
+cd /d "%~dp0.."
 
 echo ========================================================
 echo            ComputeTorrent - All-in-One Launcher
@@ -25,7 +25,7 @@ echo.
 echo [2/4] Syncing active Wi-Fi/LAN IP and starting ComputeTorrent containers...
 powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0sync-host-ip.ps1"
 set "LAN_IP="
-for /f "tokens=1,* delims==" %%A in ('findstr /b "COMPUTETORRENT_PROVIDER_LAN_HOST=" "%~dp0.env" 2^>nul') do set "LAN_IP=%%B"
+for /f "tokens=1,* delims==" %%A in ('findstr /b "COMPUTETORRENT_PROVIDER_LAN_HOST=" "%~dp0..\.env" 2^>nul') do set "LAN_IP=%%B"
 docker compose -f docker-compose.local.yml --profile petals up -d
 if errorlevel 1 (
     echo [ERROR] Failed to start Docker containers.

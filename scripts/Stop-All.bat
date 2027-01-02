@@ -1,6 +1,6 @@
 @echo off
 title Stop ComputeTorrent
-cd /d "%~dp0"
+cd /d "%~dp0.."
 
 echo ========================================================
 echo            Stopping ComputeTorrent Stack

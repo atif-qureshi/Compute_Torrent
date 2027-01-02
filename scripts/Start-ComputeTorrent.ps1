@@ -4,7 +4,8 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
-Set-Location $PSScriptRoot
+$RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
+Set-Location $RepoRoot
 
 if (-not (Test-Path -LiteralPath '.env')) {
     throw 'Missing .env. Copy .env.example to .env and set private passwords and tokens first.'
@@ -17,7 +18,7 @@ if ($LASTEXITCODE -ne 0) {
 
 $syncScript = Join-Path $PSScriptRoot 'sync-host-ip.ps1'
 if (Test-Path -LiteralPath $syncScript) {
-    & $syncScript -RootDir $PSScriptRoot
+    & $syncScript -RootDir $RepoRoot
 }
 
 $composeArgs = @('compose', '-f', 'docker-compose.local.yml')
