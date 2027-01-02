@@ -3,6 +3,7 @@ import secrets
 from connection_routes import select_endpoint, candidates as route_candidates, proof as route_proof, register_digest
 import customtkinter as ctk
 import provider_views as ui
+import rent_limits
 from provider_views import onboarding as render_onboarding, dashboard as render_dashboard, NoticeLabel
 import asyncio
 import ipaddress
@@ -35,7 +36,14 @@ from urllib.parse import urlsplit, urlunsplit
 from pathlib import Path
 from inference_runtime import run_inference
 from petals_control import PetalsControl, provider_identity
-from provider_update import check_update, stage_update, restart_with_update
+from provider_update import (
+    check_update,
+    evaluate_manifest,
+    read_last_update_notice,
+    SOURCE_UPDATE_HELP,
+    restart_with_update,
+    stage_update,
+)
 from hardware_details import details as hardware_details, gpu_telemetry
 
 _SYNC_SRC = Path(__file__).resolve().parents[1] / "04-webtorrent-sync" / "src"
@@ -106,6 +114,11 @@ def _detect_active_lan_ip():
     return None, None
 
 
+# Public coordinators that may still be used without TLS. Join codes, provider credentials and
+# prompts are readable on the way to these. Empty this once the coordinator has a wss:// address.
+PLAINTEXT_COORDINATORS = "54.252.145.14"
+
+
 def coordinator_endpoint(value):
     parsed = urlsplit(value)
     if (parsed.scheme not in {"ws", "wss"} or not parsed.hostname or parsed.username is not None
@@ -122,8 +135,10 @@ def coordinator_endpoint(value):
             allowed = any(address in ipaddress.ip_network(net) for net in private_ranges)
         except ValueError:
             allowed = False
-        if not allowed:
-            pass  # Allow ws:// for direct cloud IP
+        trusted = {host.strip().lower() for host in
+                   os.getenv("COMPUTETORRENT_PLAINTEXT_COORDINATORS", PLAINTEXT_COORDINATORS).split(",")}
+        if not allowed and parsed.hostname not in trusted:
+            raise ValueError("This coordinator address is not encrypted. Ask the operator for its wss:// address.")
     return parsed.scheme, parsed.hostname, port or (443 if parsed.scheme == "wss" else 80)
 
 
@@ -224,7 +239,7 @@ ctk.set_default_color_theme("blue")
 
 # Configuration
 DEFAULT_ORCHESTRATOR_URL = os.getenv("ORCHESTRATOR_URL", "ws://54.252.145.14:8001/ws/seeder")
-DEFAULT_ENROLLMENT_TOKEN = os.getenv("COMPUTETORRENT_SEEDER_ENROLLMENT_TOKEN", "local-volunteer-join")
+DEFAULT_ENROLLMENT_TOKEN = os.getenv("COMPUTETORRENT_SEEDER_ENROLLMENT_TOKEN", "")
 
 class ComputeTorrentSeeder(ctk.CTk):
     def __init__(self):
@@ -275,6 +290,8 @@ class ComputeTorrentSeeder(ctk.CTk):
             self.memory_limit_gb = max(2, int(self.settings.get("memory_limit_gb", 8)))
         except (TypeError, ValueError, OverflowError):
             self.cpu_limit, self.memory_limit_gb = 2, 8
+        self.gpu_limit_mib = None  # Chosen in the confirmation; 0 means that the GPU is not rented.
+        self._confirm_dialog = None
         self.paused = False
         self.event_loop = None
         self.shutting_down = False
@@ -285,6 +302,11 @@ class ComputeTorrentSeeder(ctk.CTk):
         self.connection_note = ""
         self.petals = PetalsControl(self.app_data)
         self.petals_enabled = bool(self.settings.get("petals_enabled", True))
+        self.auto_install_updates = bool(self.settings.get("auto_install_updates", True))
+        self._update_in_progress = False
+        self._update_check_timer = None
+        self._auto_install_failed_sha = None
+        self._last_update_notice = read_last_update_notice(self.app_data)
         
         # Instant startup: Fast baseline or cached profile opens window in <0.2 seconds
         self.profile = self.fast_baseline_profile()
@@ -362,6 +384,8 @@ class ComputeTorrentSeeder(ctk.CTk):
 
     def _apply_profile_update(self):
         """Safely updates UI cards after background hardware detection completes."""
+        if self._confirm_dialog is not None:
+            return  # Redrawing would close the confirmation; going back redraws.
         if hasattr(self, "server_entry") and self.server_entry.winfo_exists():
             saved = {
                 "orchestrator_url": self.server_entry.get(),
@@ -468,10 +492,12 @@ class ComputeTorrentSeeder(ctk.CTk):
         gpu = ", ".join(names) if names else None
 
         # Docker check
-        docker_ok = False
+        docker_ok, docker_cpus, docker_memory_gb = False, None, None
         try:
-            result = subprocess.run(['docker', 'info', '--format', '{{.ServerVersion}}'], capture_output=True, timeout=5)
+            result = subprocess.run(['docker', 'info', '--format', '{{.NCPU}} {{.MemTotal}}'],
+                                    capture_output=True, text=True, timeout=5)
             docker_ok = result.returncode == 0
+            docker_cpus, docker_memory_gb = rent_limits.docker_totals(result.stdout)
         except:
             pass
         
@@ -490,44 +516,114 @@ class ComputeTorrentSeeder(ctk.CTk):
             "RAM": ram_gb,
             "cpu_cores": cpu_cores,
             "docker_ok": docker_ok,
+            "docker_cpus": docker_cpus,
+            "docker_memory_gb": docker_memory_gb,
             "tier": tier
         }
     
     def get_coordinator_url(self):
+        active = getattr(self, "active_coordinator_url", None)
+        if isinstance(active, str) and active.strip():
+            return active.strip()
         if hasattr(self, "server_entry") and self.server_entry.winfo_exists():
             val = self.server_entry.get().strip()
             if val:
                 return val
-        return getattr(self, "orchestrator_url", "ws://127.0.0.1:8001/ws/seeder")
+        return getattr(self, "orchestrator_url", DEFAULT_ORCHESTRATOR_URL)
+
+    def _is_busy_for_update(self):
+        if self.current_task:
+            return True
+        petals_st = (self.profile.get("petals") or {}).get("status", "idle")
+        return petals_st not in {"idle", "failed", "stopped", "cancelled"}
+
+    def _toggle_auto_install(self):
+        try:
+            self.auto_install_updates = bool(self._auto_install_var.get())
+            self.save_settings()
+            if self.auto_install_updates:
+                self._maybe_auto_install_update()
+        except Exception:
+            pass
 
     def clear_screen(self):
         for widget in self.winfo_children():
             widget.destroy()
 
         # ── Top toolbar bar ──────────────────────────────────────────────────
-        toolbar = ctk.CTkFrame(self, fg_color=ui.SURFACE, height=52)
+        toolbar = ctk.CTkFrame(self, fg_color=ui.SURFACE, height=60)
         toolbar.pack(fill="x")
         toolbar.pack_propagate(False)
 
         brand_frame = ctk.CTkFrame(toolbar, fg_color="transparent")
         brand_frame.pack(side="left", padx=(16, 8))
         ctk.CTkLabel(brand_frame, text="ComputeTorrent", text_color=ui.INK,
-                     font=("Segoe UI", 13, "bold")).pack(side="left")
+                     font=("Segoe UI", 16, "bold")).pack(side="left")
         curr_ver = provider_identity().get("petals_provider_build", "dev")
         ctk.CTkLabel(brand_frame, text=f"v{curr_ver}", text_color=ui.MUTED,
-                     font=("Segoe UI", 11)).pack(side="left", padx=(6, 0))
+                     font=("Segoe UI", 12)).pack(side="left", padx=(6, 0))
 
         # Update button (right side)
-        self.update_button = ctk.CTkButton(toolbar, text="Check for updates", width=180,
-                                            fg_color="#5750d5", hover_color="#4942be",
-                                            font=("Segoe UI", 12, "bold"),
+        self.update_button = ui.UpdateButton(toolbar, text="Check for updates", width=180, height=36, corner_radius=6,
+                                            fg_color=ui.PRIMARY, hover_color=ui.PRIMARY_HOVER,
+                                            font=("Segoe UI", 13, "bold"),
                                             command=self.update_clicked)
         self.update_button.pack(side="right", padx=12, pady=8)
 
+        # Auto-install toggle (right of notice)
+        self._auto_install_var = ctk.BooleanVar(value=self.auto_install_updates)
+        self._auto_install_check = ctk.CTkCheckBox(
+            toolbar,
+            text="Auto-update",
+            variable=self._auto_install_var,
+            command=self._toggle_auto_install,
+            font=("Segoe UI", 12),
+            text_color=ui.MUTED,
+            checkbox_width=16,
+            checkbox_height=16,
+            border_width=2,
+            border_color=ui.OUTLINE,
+            fg_color=ui.PRIMARY,
+            hover_color=ui.PRIMARY_HOVER,
+            width=105,
+        )
+        self._auto_install_check.pack(side="right", padx=(4, 4), pady=8)
+
         # Status label (centre-left)
-        self.update_notice = NoticeLabel(toolbar, text="Checking for updates…", text_color=ui.MUTED,
-                                          font=("Segoe UI", 11), wraplength=280, height=42)
+        init_text = "Checking for updates…"
+        init_color = ui.MUTED
+        if self._last_update_notice:
+            if self._last_update_notice.get("status") == "ok":
+                init_text = f"Updated to v{self._last_update_notice.get('version', curr_ver)}"
+                init_color = ui.GREEN
+            else:
+                init_text = f"Previous update rolled back: {str(self._last_update_notice.get('error', ''))[:60]}"
+                init_color = ui.WARNING
+        self.update_notice = NoticeLabel(toolbar, text=init_text, text_color=init_color,
+                                          font=("Segoe UI", 12), wraplength=340, height=42)
         self.update_notice.pack(side="left", padx=16)
+
+        # ── Prominent update alert banner (hidden until update detected) ────
+        self._update_alert_banner = ctk.CTkFrame(self, fg_color=("#fcf3de", "#382c14"), corner_radius=0)
+        self._update_alert_label = ctk.CTkLabel(
+            self._update_alert_banner,
+            text="",
+            text_color=ui.WARNING,
+            font=("Segoe UI", 13, "bold"),
+            anchor="w",
+        )
+        self._update_alert_label.pack(side="left", padx=(16, 12), pady=8, fill="x", expand=True)
+        self._update_alert_action = ctk.CTkButton(
+            self._update_alert_banner,
+            text="Download & Install Now",
+            width=185,
+            height=30,
+            fg_color="#a85a08",
+            hover_color="#8a4906",
+            font=("Segoe UI", 13, "bold"),
+            command=self.update_clicked,
+        )
+        self._update_alert_action.pack(side="right", padx=(8, 16), pady=6)
 
         # ── Update progress strip (hidden by default, shown during download) ─
         self._update_banner = ctk.CTkFrame(self, fg_color=ui.BG, height=36)
@@ -538,7 +634,7 @@ class ComputeTorrentSeeder(ctk.CTk):
             width=460, height=16,
             corner_radius=8,
             fg_color=ui.BORDER,
-            progress_color="#6366f1",
+            progress_color=ui.PRIMARY,
             mode="determinate",
         )
         self._update_progress_bar.set(0)
@@ -546,66 +642,144 @@ class ComputeTorrentSeeder(ctk.CTk):
 
         self._update_progress_label = ctk.CTkLabel(
             self._update_banner, text="0%  —  0.0 / 0.0 MB",
-            font=("Courier New", 11), text_color="#5750d5"
+            font=("Consolas", 12), text_color=ui.ACCENT
         )
         self._update_progress_label.pack(side="left", padx=(0, 16), pady=10)
 
         # Restore available_update state if already found
         if getattr(self, "available_update", None):
             manifest, base, is_newer = self.available_update
+            self._render_update_state(manifest, is_newer)
+
+    def _schedule_next_update_check(self, delay_ms=3 * 60 * 1000):
+        if self.shutting_down:
+            return
+        if self._update_check_timer is not None:
+            try:
+                self.after_cancel(self._update_check_timer)
+            except Exception:
+                pass
+            self._update_check_timer = None
+        self._update_check_timer = self.after(delay_ms, self.check_for_update)
+
+    def _render_update_state(self, manifest, is_newer):
+        curr_ver = provider_identity().get("petals_provider_build", "dev")
+        if is_newer:
+            size_mb = round(manifest.get("size", 0) / (1024 * 1024), 1)
+            new_ver = manifest.get("version")
+            notes = str(manifest.get("notes") or "").strip()
+            note_suffix = f" · {notes[:90]}" if notes else ""
+            if self._update_in_progress:
+                return
+            busy_hint = " (waiting for active task to finish)" if self._is_busy_for_update() else ""
+            self._set_update_ui(
+                text=f"Update v{new_ver} available ({size_mb} MB){busy_hint}",
+                color="#d97706",
+                btn_text="Download & Install",
+                btn_color="#ea580c",
+                btn_hover="#c2410c",
+            )
+            try:
+                if hasattr(self, "_update_alert_banner") and self._update_alert_banner.winfo_exists():
+                    self._update_alert_label.configure(
+                        text=f"New Provider release v{new_ver} is ready ({size_mb} MB · current v{curr_ver}){note_suffix}"
+                    )
+                    self._update_alert_action.configure(
+                        state="normal",
+                        text="Download & Install Now",
+                    )
+                    if not self._update_alert_banner.winfo_ismapped():
+                        self._update_alert_banner.pack(fill="x", after=self.winfo_children()[0])
+            except Exception:
+                pass
+        else:
+            try:
+                if hasattr(self, "_update_alert_banner") and self._update_alert_banner.winfo_exists():
+                    self._update_alert_banner.pack_forget()
+            except Exception:
+                pass
+            self._set_update_ui(
+                text=f"Up to date — v{manifest.get('version', curr_ver)}",
+                color=ui.GREEN,
+                btn_text="Check for updates",
+                btn_color="#5750d5",
+                btn_hover="#4942be",
+            )
+
+    def _handle_pushed_update_manifest(self, manifest):
+        """Process a manifest received via register_ack or live WebSocket push."""
+        if self.shutting_down or not isinstance(manifest, dict):
+            return
+        try:
+            target_url = self.get_coordinator_url()
+            curr_ver = provider_identity().get("petals_provider_build", "dev")
+            clean, base, is_newer = evaluate_manifest(target_url, manifest, curr_ver)
+        except Exception:
+            return
+
+        def apply_state():
+            self.available_update = (clean, base, is_newer)
+            self._render_update_state(clean, is_newer)
             if is_newer:
-                size_mb = round(manifest.get("size", 0) / (1024 * 1024), 1)
-                self.update_notice.configure(
-                    text=f"Update available: v{manifest.get('version')} ({size_mb} MB) — click to download",
-                    text_color=ui.WARNING
-                )
-                self.update_button.configure(text="Download & install", fg_color="#ea580c", hover_color="#c2410c")
-            else:
-                self.update_notice.configure(
-                    text=f"Up to date — v{manifest.get('version', curr_ver)}",
-                    text_color=ui.GREEN
-                )
-                self.update_button.configure(text="Check for updates", fg_color="#5750d5", hover_color="#4942be")
+                self._maybe_auto_install_update()
+
+        self.after(0, apply_state)
+
+    def _maybe_auto_install_update(self):
+        """Automatically start downloading & installing when auto-update is enabled and provider is idle."""
+        if self.shutting_down or not self.auto_install_updates or self._update_in_progress:
+            return
+        if not getattr(sys, "frozen", False):
+            return  # The source code is updated with git.
+        avail = getattr(self, "available_update", None)
+        if not avail:
+            return
+        manifest, _base, is_newer = avail
+        if not is_newer:
+            return
+        if self._auto_install_failed_sha == manifest.get("sha256"):
+            return
+        if self._is_busy_for_update():
+            return
+        self.start_update_install(auto=True)
 
     def check_for_update(self, manual=False):
         if self.shutting_down:
             return
+        if self._update_in_progress:
+            self._schedule_next_update_check()
+            return
         target_url = self.get_coordinator_url()
         curr_ver = provider_identity().get("petals_provider_build", "dev")
         if manual:
-            self._set_update_ui(text="🔍 Contacting coordinator…", color="#38bdf8", btn_text=None, btn_state="disabled")
+            self._set_update_ui(text="Checking coordinator for updates…", color="#2563eb", btn_text=None, btn_state="disabled")
         def work():
             try:
                 manifest, base, is_newer = check_update(target_url, curr_ver)
                 def show():
                     self.available_update = (manifest, base, is_newer)
+                    self._render_update_state(manifest, is_newer)
                     if is_newer:
-                        size_mb = round(manifest.get("size", 0) / (1024 * 1024), 1)
-                        self._set_update_ui(
-                            text=f"🔥 Update v{manifest.get('version')} available — {size_mb} MB — click to install",
-                            color="#fbbf24",
-                            btn_text="⬇️ Download & Install",
-                            btn_color="#ea580c", btn_hover="#c2410c",
-                        )
-                    else:
-                        self._set_update_ui(
-                            text=f"✅ Up to date — v{manifest.get('version', curr_ver)}",
-                            color="#86efac",
-                            btn_text="🔍 Check for Updates",
-                        )
+                        self._maybe_auto_install_update()
                 self.after(0, show)
             except Exception as err:
                 def show_err(err=str(err)):
                     if manual:
-                        self._set_update_ui(text=f"⚠️ Update check failed: {err[:80]}", color="#f87171")
-                    else:
-                        self._set_update_ui(text="Updates: not available from this coordinator", color="#64748b")
+                        self._set_update_ui(
+                            text=f"Update check failed: {err[:80]}",
+                            color="#dc2626",
+                            btn_text="Check for updates",
+                            btn_color="#5750d5",
+                            btn_hover="#4942be",
+                        )
+                    elif not self._last_update_notice:
+                        self._set_update_ui(text="Updates: coordinator check pending", color=ui.MUTED)
                 self.after(0, show_err)
         threading.Thread(target=work, daemon=True).start()
-        self.after(30 * 60 * 1000, self.check_for_update)
+        self._schedule_next_update_check()
 
     def _set_update_ui(self, text=None, color="#94a3b8", btn_text=None,
-                       btn_color="#7c3aed", btn_hover="#6d28d9", btn_state="normal"):
+                       btn_color="#5750d5", btn_hover="#4942be", btn_state="normal"):
         """Thread-safe helper: update the toolbar notice + button in one call."""
         try:
             if text and hasattr(self, "update_notice") and self.update_notice.winfo_exists():
@@ -618,10 +792,16 @@ class ComputeTorrentSeeder(ctk.CTk):
             pass
 
     def _show_progress_banner(self):
-        """Pack the download progress strip below the toolbar."""
+        """Pack the download progress strip below the toolbar/alert banner."""
         try:
             if hasattr(self, "_update_banner") and self._update_banner.winfo_exists():
-                self._update_banner.pack(fill="x", after=self.winfo_children()[0])
+                anchor = self._update_alert_banner if (
+                    hasattr(self, "_update_alert_banner")
+                    and self._update_alert_banner.winfo_exists()
+                    and self._update_alert_banner.winfo_ismapped()
+                ) else self.winfo_children()[0]
+                if not self._update_banner.winfo_ismapped():
+                    self._update_banner.pack(fill="x", after=anchor)
         except Exception:
             pass
 
@@ -632,24 +812,27 @@ class ComputeTorrentSeeder(ctk.CTk):
         except Exception:
             pass
 
-    def _update_progress(self, downloaded, total):
+    def _update_progress(self, downloaded, total, speed_bps=0):
         """Called from download thread; schedules UI update on main thread."""
         pct = downloaded / total if total else 0
         mb_done = downloaded / 1_048_576
         mb_tot = total / 1_048_576
+        speed_txt = f"  ·  {speed_bps / 1_048_576:.1f} MB/s" if speed_bps and speed_bps > 0 else ""
         def _do():
             try:
                 if hasattr(self, "_update_progress_bar") and self._update_progress_bar.winfo_exists():
-                    self._update_progress_bar.set(pct)
+                    self._update_progress_bar.set(min(1.0, max(0.0, pct)))
                 if hasattr(self, "_update_progress_label") and self._update_progress_label.winfo_exists():
                     self._update_progress_label.configure(
-                        text=f"{int(pct * 100)}%  —  {mb_done:.1f} / {mb_tot:.1f} MB"
+                        text=f"{int(pct * 100)}%  —  {mb_done:.1f} / {mb_tot:.1f} MB{speed_txt}"
                     )
             except Exception:
                 pass
         self.after(0, _do)
 
     def update_clicked(self):
+        if self._update_in_progress:
+            return
         # If no update found yet — just trigger a fresh check
         if not getattr(self, "available_update", None):
             self.check_for_update(manual=True)
@@ -657,26 +840,51 @@ class ComputeTorrentSeeder(ctk.CTk):
 
         manifest, base, is_newer = self.available_update
         if not is_newer:
-            # Re-check in case something changed
             self.check_for_update(manual=True)
             return
 
-        if self.current_task:
+        self._auto_install_failed_sha = None
+        self.start_update_install(auto=False)
+
+    def start_update_install(self, auto=False):
+        if self._update_in_progress or self.shutting_down:
+            return
+        avail = getattr(self, "available_update", None)
+        if not avail:
+            return
+        manifest, _base, is_newer = avail
+        if not is_newer:
+            return
+        if not getattr(sys, "frozen", False):
+            self._set_update_ui(text=SOURCE_UPDATE_HELP, color="#d97706")
+            return
+
+        if self._is_busy_for_update():
             self._set_update_ui(
-                text="⚠️ A task is running — finish it, then click again to update",
-                color="#fbbf24", btn_text="⬇️ Download & Install",
+                text=f"Update v{manifest.get('version')} waiting for active task to finish",
+                color="#d97706",
+                btn_text="Download & Install",
+                btn_color="#ea580c",
+                btn_hover="#c2410c",
             )
             return
 
+        self._update_in_progress = True
         target_url = self.get_coordinator_url()
         curr_ver = provider_identity().get("petals_provider_build", "dev")
+        prefix = "Auto-downloading" if auto else "Downloading"
 
         self._set_update_ui(
-            text=f"⬇️ Starting download of v{manifest.get('version')}…",
-            color="#38bdf8",
-            btn_text="⬇️ Downloading…",
+            text=f"{prefix} v{manifest.get('version')}…",
+            color="#2563eb",
+            btn_text="Downloading…",
             btn_state="disabled",
         )
+        try:
+            if hasattr(self, "_update_alert_action") and self._update_alert_action.winfo_exists():
+                self._update_alert_action.configure(state="disabled", text="Downloading…")
+        except Exception:
+            pass
         self.after(0, self._show_progress_banner)
 
         def work():
@@ -684,7 +892,7 @@ class ComputeTorrentSeeder(ctk.CTk):
                 # Re-fetch manifest fresh to validate it is still live
                 fresh_manifest, fresh_base, still_newer = check_update(target_url, curr_ver)
                 if not still_newer:
-                    raise ValueError("Update is no longer available from this coordinator")
+                    raise ValueError("Already up to date with coordinator")
 
                 staged = stage_update(
                     fresh_base, fresh_manifest, self.app_data,
@@ -693,34 +901,59 @@ class ComputeTorrentSeeder(ctk.CTk):
                 )
 
                 def on_done():
+                    if self._is_busy_for_update():
+                        self._update_in_progress = False
+                        self._hide_progress_banner()
+                        self._set_update_ui(
+                            text=f"Update v{fresh_manifest.get('version')} downloaded — will install when task finishes",
+                            color="#d97706",
+                            btn_text="Install Update",
+                            btn_color="#ea580c",
+                            btn_hover="#c2410c",
+                        )
+                        return
                     self._hide_progress_banner()
                     self._set_update_ui(
-                        text="🎉 Download verified — launching installer now…",
-                        color="#a855f7",
-                        btn_text="✅ Installing…",
+                        text=f"Verified v{fresh_manifest.get('version')} — installing and restarting…",
+                        color="#7c3aed",
+                        btn_text="Installing…",
                         btn_state="disabled",
                     )
                     try:
                         restart_with_update(staged, self.app_data, current_build=curr_ver)
-                        # Give the installer a moment to launch, then close the app
-                        self.after(1500, self.close_application)
+                        # Close promptly so the updater script can swap the .exe without lock contention
+                        self.after(800, lambda: self.close_application(for_update=True))
                     except Exception as install_err:
+                        self._update_in_progress = False
+                        self._auto_install_failed_sha = fresh_manifest.get("sha256")
                         self._set_update_ui(
-                            text=f"❌ Install failed: {install_err}",
-                            color="#f87171",
-                            btn_text="🔄 Retry",
+                            text=f"Install failed: {install_err}",
+                            color="#dc2626",
+                            btn_text="Retry Install",
+                            btn_color="#ea580c",
+                            btn_hover="#c2410c",
                         )
 
                 self.after(0, on_done)
 
             except Exception as error:
                 def on_err(msg=str(error)):
+                    self._update_in_progress = False
+                    if auto:
+                        self._auto_install_failed_sha = manifest.get("sha256")
                     self._hide_progress_banner()
                     self._set_update_ui(
-                        text=f"❌ Update failed: {msg[:100]}",
-                        color="#f87171",
-                        btn_text="🔄 Retry Download",
+                        text=f"Update failed: {msg[:100]}",
+                        color="#dc2626",
+                        btn_text="Retry Download",
+                        btn_color="#ea580c",
+                        btn_hover="#c2410c",
                     )
+                    try:
+                        if hasattr(self, "_update_alert_action") and self._update_alert_action.winfo_exists():
+                            self._update_alert_action.configure(state="normal", text="Retry Download")
+                    except Exception:
+                        pass
                 self.after(0, on_err)
 
         threading.Thread(target=work, daemon=True).start()
@@ -729,8 +962,15 @@ class ComputeTorrentSeeder(ctk.CTk):
         # Background hardware scans must not discard an unsaved sharing choice.
         choice = (bool(self.layer_switch.get()) if hasattr(self, "layer_switch")
                   and self.layer_switch.winfo_exists() else self.petals_enabled)
+        old_switch, old_entry = getattr(self, "gpu_switch", None), getattr(self, "gpu_entry", None)
+        gpu = ((bool(old_switch.get()), old_entry.get())
+               if old_switch is not None and old_switch.winfo_exists() else None)
         render_onboarding(self)
         self.layer_switch.select() if choice else self.layer_switch.deselect()
+        if gpu and self.gpu_switch is not None:
+            self.gpu_switch.select() if gpu[0] else self.gpu_switch.deselect()
+            self.gpu_entry.delete(0, "end")
+            self.gpu_entry.insert(0, gpu[1])
 
     def install_petals_runtime(self, device):
         """Build a sandboxed Petals worker image on this volunteer PC."""
@@ -776,7 +1016,7 @@ class ComputeTorrentSeeder(ctk.CTk):
     
     def start_connection(self):
         """Start connection to orchestrator"""
-        if self.connection_thread is not None or self.shutting_down:
+        if self.connection_thread is not None or self.shutting_down or self._confirm_dialog is not None:
             return
         try:
             target = normalize_coordinator_address(self.server_entry.get())
@@ -784,6 +1024,27 @@ class ComputeTorrentSeeder(ctk.CTk):
         except ValueError as error:
             self.connection_error.configure(text=str(error))
             return
+        try:
+            limits = rent_limits.choose(
+                self.profile, self.cpu_entry.get(), self.memory_entry.get(),
+                self.gpu_switch is not None and bool(self.gpu_switch.get()),
+                self.gpu_entry.get() if self.gpu_entry is not None else None)
+        except ValueError as error:
+            self.connection_error.configure(text=str(error))
+            return
+        self.connection_error.configure(text="")
+
+        def answered(confirmed):
+            self._confirm_dialog = None
+            if confirmed:
+                self.connect_with_limits(target, endpoint, limits)
+            else:
+                self._apply_profile_update()
+
+        self._confirm_dialog = ui.confirm_sharing(self, limits, lambda: answered(True), lambda: answered(False))
+
+    def connect_with_limits(self, target, endpoint, limits):
+        """Connect after the user confirmed exactly these limits."""
         entered_code = self.enrollment_entry.get().strip() if hasattr(self, "enrollment_entry") else ""
         self.enrollment_token = entered_code or self.enrollment_token or DEFAULT_ENROLLMENT_TOKEN
         try:
@@ -792,12 +1053,14 @@ class ComputeTorrentSeeder(ctk.CTk):
             same_coordinator = False
         if (not self.node_id or not self.access_token or not same_coordinator) and not self.enrollment_token:
             self.enrollment_token = DEFAULT_ENROLLMENT_TOKEN
-        try:
-            self.cpu_limit = min(max(int(self.cpu_entry.get()), 1), max(1, self.profile["cpu_cores"]))
-            self.memory_limit_gb = min(max(int(self.memory_entry.get()), 2), max(2, self.profile["RAM"]))
-        except ValueError:
-            self.connection_error.configure(text="CPU and RAM limits must be whole numbers")
-            return
+        if (limits.cpu, limits.ram_gb, limits.gpu_mib) != (self.cpu_limit, self.memory_limit_gb, self.gpu_limit_mib):
+            self.profile.pop("petals_capacity", None)  # Measured with other limits.
+        self.cpu_limit, self.memory_limit_gb, self.gpu_limit_mib = limits.cpu, limits.ram_gb, limits.gpu_mib
+        self.petals.gpu_limit_mib = limits.gpu_mib
+        if self.gpu_switch is not None:
+            self.settings["gpu_shared"] = bool(limits.gpu_mib)
+            if limits.gpu_mib:
+                self.settings["gpu_limit_mib"] = limits.gpu_mib
         if not same_coordinator:
             self.access_token = None
             self.node_id = None
@@ -819,6 +1082,7 @@ class ComputeTorrentSeeder(ctk.CTk):
         with self.settings_lock:
             self.settings.update({"node_id": self.node_id, "access_token": self.access_token,
                                   "petals_enabled": self.petals_enabled,
+                                  "auto_install_updates": self.auto_install_updates,
                                   "orchestrator_url": self.orchestrator_url,
                                   "cpu_limit": self.cpu_limit, "memory_limit_gb": self.memory_limit_gb,
                                   "recent_work": self.recent_work[-20:]})
@@ -831,7 +1095,8 @@ class ComputeTorrentSeeder(ctk.CTk):
         parsed = urlsplit(self.orchestrator_url)
         scheme = "https" if parsed.scheme == "wss" else "http"
         enrollment_url = urlunsplit((scheme, parsed.netloc, "/api/seeders/enroll", "", ""))
-        payload = json.dumps({"tier": self.profile["tier"], "profile": self.profile}).encode("utf-8")
+        profile = rent_limits.shared_profile(self.profile, self.gpu_limit_mib)
+        payload = json.dumps({"tier": profile["tier"], "profile": profile}).encode("utf-8")
         token_to_send = (self.enrollment_token.strip() if self.enrollment_token else "") or DEFAULT_ENROLLMENT_TOKEN
         if not token_to_send:
             token_to_send = DEFAULT_ENROLLMENT_TOKEN
@@ -971,20 +1236,40 @@ class ComputeTorrentSeeder(ctk.CTk):
             if not self.is_connected:
                 self.update_status(f"Discovery overlay unavailable ({error})")
 
-    def close_application(self):
+    def close_application(self, for_update=False):
         if self.shutting_down:
             return
-        if self.current_task:
+        if self.current_task and not for_update:
             self.update_status("Finish or cancel the active task before quitting.")
             return
         self.shutting_down = True
+        if self._update_check_timer is not None:
+            try:
+                self.after_cancel(self._update_check_timer)
+            except Exception:
+                pass
+            self._update_check_timer = None
+        if self.libp2p_process and self.libp2p_process.poll() is None:
+            try:
+                self.libp2p_process.terminate()
+            except Exception:
+                pass
         if self.connection_thread is not None:
             self.connection_state = "Disconnecting"
-            self.connection_note = "Closing the connection and releasing local resources."
+            self.connection_note = "Closing for update…" if for_update else "Closing the connection and releasing local resources."
             self.render_connection_state()
             self.disconnect_provider()
         else:
             self.destroy()
+        if for_update:
+            # Guarantee prompt process exit so install-update.ps1 can replace the .exe cleanly
+            def _force_exit():
+                try:
+                    self.destroy()
+                except Exception:
+                    pass
+                os._exit(0)
+            self.after(1500, _force_exit)
 
     async def connect_to_orchestrator(self):
         """Connect to orchestrator via WebSocket"""
@@ -1039,15 +1324,16 @@ class ComputeTorrentSeeder(ctk.CTk):
                     reported_net_mode = "LAN" if is_local else "WAN"
                     self.network_mode = reported_net_mode
 
+                    shared = rent_limits.shared_profile(self.profile, getattr(self, "gpu_limit_mib", None))
                     register_msg = {
                         "type": "register",
                         "network_mode": reported_net_mode,
                         "node_id": self.node_id,
                         "tier": self.profile["tier"],
-                        "profile": {**self.profile,
+                        "profile": {**shared,
                             "GPU": self.profile["GPU"],
                             "VRAM": self.profile["VRAM"],
-                            "CUDA": self.profile["CUDA"],
+                            "CUDA": shared["CUDA"],
                             "gpu_count": self.profile["gpu_count"],
                             "gpu_devices": self.profile["gpu_devices"],
                             "RAM": self.profile["RAM"],
@@ -1198,10 +1484,15 @@ class ComputeTorrentSeeder(ctk.CTk):
             "host_lan_interface": host_lan_iface,
             "local_coordinator": local_coordinator,
             "layer_progress": layer_progress if isinstance(layer_progress, dict) and layer_progress else None,
-            "profile": self.profile,
+            "profile": rent_limits.shared_profile(self.profile, getattr(self, "gpu_limit_mib", None)),
         }))
         if not self.shutting_down:
             self.after(0, self.render_resources)
+        if hasattr(self.petals, "usage"):
+            # Last, because Docker takes about two seconds to measure.
+            self.rent_usage = await asyncio.to_thread(self.petals.usage)
+            if not self.shutting_down:
+                self.after(0, self.render_rent)
 
     async def handle_message(self, message):
         """Handle incoming messages"""
@@ -1217,6 +1508,16 @@ class ComputeTorrentSeeder(ctk.CTk):
                 net_mode = data.get("network_mode", "LAN")
                 self.network_mode = net_mode
                 self.update_status(f"Connected ({net_mode})")
+                if isinstance(data.get("latest_provider_update"), dict):
+                    self._handle_pushed_update_manifest(data["latest_provider_update"])
+                else:
+                    self.after(0, lambda: self.check_for_update(manual=False))
+                return
+
+            if msg_type == "provider_update_available":
+                if isinstance(data.get("manifest"), dict):
+                    self._handle_pushed_update_manifest(data["manifest"])
+                return
             
             if msg_type == "petals_capacity":
                 if self.current_task or self.paused or not self.petals_enabled:
@@ -1241,7 +1542,8 @@ class ComputeTorrentSeeder(ctk.CTk):
                     self.current_task = None
                 return
             elif msg_type == "petals_start":
-                if self.paused or not self.petals_enabled or self.current_task:
+                reusable_persistent_slot = bool(getattr(self.petals, "persistent", False))
+                if self.paused or not self.petals_enabled or (self.current_task and not reusable_persistent_slot):
                     error = 'Layer sharing is disabled or provider is busy'
                     if not self.current_task:
                         self.petals.fail_job(data.get('job_id'), error)
@@ -1254,10 +1556,10 @@ class ComputeTorrentSeeder(ctk.CTk):
                     start_layer = data.get('stage', {}).get('start', 0)
                     end_layer = data.get('stage', {}).get('end', 0)
                     self.current_task = f"Petals: {model_id} (Layers {start_layer}–{end_layer})"
-                    self.update_task_info(f"🚀 Task Received: Serving {model_id} (Layers {start_layer}–{end_layer})")
+                    self.update_task_info(f"Task Received: Serving {model_id} (Layers {start_layer}–{end_layer})")
                     self.update_status(f"Serving layers {start_layer}–{end_layer} of {model_id}")
                     if hasattr(self, 'layer_label'):
-                        self.after(0, lambda: self.layer_label.configure(text=f"🟢 Active Task: Layers {start_layer}–{end_layer} assigned", text_color="#00d4ff"))
+                        self.after(0, lambda: self.layer_label.configure(text=f"Active Task: Layers {start_layer}–{end_layer} assigned", text_color="#00d4ff"))
                     await asyncio.to_thread(self.petals.start, data,
                         getattr(self, "active_coordinator_url", self.orchestrator_url), self.cpu_limit, self.memory_limit_gb)
                     self.profile.update(await asyncio.to_thread(self.petals.capabilities))
@@ -1271,20 +1573,27 @@ class ComputeTorrentSeeder(ctk.CTk):
                     self.update_status("Error loading layers")
                     await websocket_profile(self)
             elif msg_type == "petals_stop":
-                await asyncio.to_thread(self.petals.stop, data.get('job_id'))
+                await asyncio.to_thread(
+                    self.petals.stop,
+                    data.get('job_id'),
+                    pool_id=data.get('pool_id'),
+                    force=bool(data.get('force')),
+                )
                 self.profile['petals'] = self.petals.status(renew=False)
-                self.current_task = None
-                self.update_task_info("✅ Layer serving completed · Ready for next task")
-                self.update_status("Connected")
-                if hasattr(self, 'layer_label'):
-                    self.after(0, lambda: self.layer_label.configure(text="Layer sharing enabled · waiting for assignment", text_color="#7ce4bc"))
+                if not getattr(self.petals, "container", None):
+                    self.current_task = None
+                    self.update_task_info("Layer serving completed · Ready for next task")
+                    self.update_status("Connected")
+                    if hasattr(self, 'layer_label'):
+                        self.after(0, lambda: self.layer_label.configure(text="Layer sharing enabled · waiting for assignment", text_color="#7ce4bc"))
+                    self.after(1000, self._maybe_auto_install_update)
             elif msg_type == "task_assign":
                 if self.paused:
                     await self.send_status("failed", data.get("task_id"), "Provider is paused", data.get("chunk_id"))
                     return
                 task_id = data.get("task_id")
                 self.current_task = task_id
-                self.update_task_info(f"📥 Task assigned: {task_id}")
+                self.update_task_info(f"Task assigned: {task_id}")
                 await self.execute_task(data)
             
             elif msg_type == "verdict_notice":
@@ -1309,27 +1618,29 @@ class ComputeTorrentSeeder(ctk.CTk):
         task_id = task_data.get("task_id")
         
         try:
+            if task_data.get("require_cuda") and not rent_limits.whole_gpu(self.profile, self.gpu_limit_mib):
+                raise RuntimeError("This task needs a whole GPU, which this provider does not rent out")
             await self.send_status("queued", task_id, chunk_id=task_data.get("chunk_id"))
-            self.update_task_info(f"📥 Downloading: {task_id}")
+            self.update_task_info(f"Downloading: {task_id}")
             await self.send_status("downloading", task_id, chunk_id=task_data.get("chunk_id"))
             model_path = Path(os.environ["COMPUTETORRENT_MODELS_DIR"]) / task_data["model_name"] / task_data["model_file"]
             if not model_path.is_file():
                 await asyncio.to_thread(self.sync_client.download_from_swarm,
                     task_data.get("model_magnet_uri", ""), f"model-{task_data['model_name']}",
                     str(model_path.parent), task_data.get("model_sha256", ""), task_data["model_file"],
-                    lambda progress: self.update_task_info(f"📥 Model download: {progress}"))
+                    lambda progress: self.update_task_info(f"Model download: {progress}"))
             if task_data.get("adapter_file"):
                 adapter_path = model_path.parent / task_data["adapter_file"]
                 if not adapter_path.is_file():
                     await asyncio.to_thread(self.sync_client.download_from_swarm,
                         task_data.get("model_magnet_uri", ""), f"model-{task_data['model_name']}-adapter",
                         str(model_path.parent), task_data.get("model_sha256", ""), task_data["model_file"],
-                        lambda progress: self.update_task_info(f"📥 Model download: {progress}"))
+                        lambda progress: self.update_task_info(f"Model download: {progress}"))
             chunk_path = await asyncio.to_thread(self.sync_client.download_from_swarm,
                 task_data.get("swarm_id", ""), task_data.get("chunk_id", task_id),
                 str(self.sync_client.workspace / "workspace" / task_data.get("chunk_id", task_id)),
                 task_data.get("payload_sha256", ""),
-                progress_callback=lambda progress: self.update_task_info(f"📥 Task download: {progress}"))
+                progress_callback=lambda progress: self.update_task_info(f"Task download: {progress}"))
             payload = json.loads(chunk_path.read_text(encoding="utf-8"))
             task_data["prompt"] = payload["prompt"]
             task_data["cpu_limit"] = self.cpu_limit
@@ -1345,7 +1656,7 @@ class ComputeTorrentSeeder(ctk.CTk):
             await self.send_status("completed", task_id, chunk_id=task_data.get("chunk_id"))
             
             self.current_task = None
-            self.update_task_info("✅ Task completed! Waiting for next...")
+            self.update_task_info("Task completed! Waiting for next...")
             
         except Exception as e:
             self.update_task_info(f"❌ Task failed: {e}")
@@ -1418,8 +1729,39 @@ class ComputeTorrentSeeder(ctk.CTk):
         self.memory_detail.configure(text=f"{self.profile.get('free_ram_gb', '—')} GB free · Limit {self.memory_limit_gb} GB")
         vram = self.profile.get("VRAM")
         gpu_memory = f"{vram / 1024:.1f} GB dedicated VRAM" if vram else "No dedicated VRAM reported"
+        limit = getattr(self, "gpu_limit_mib", None)
+        if limit is not None and rent_limits.rentable_gpu(self.profile):
+            gpu_memory += f" · Sharing up to {rent_limits.gb(limit)} GB" if limit else " · Not shared"
         self.gpu_detail.configure(text=gpu_memory)
         self.docker_detail.configure(text="Docker available" if self.profile.get("docker_ok") else "Docker unavailable")
+
+    def render_rent(self):
+        """Show the checked limits of the running job and what it uses right now."""
+        if not hasattr(self, "rent_status") or not self.rent_status.winfo_exists():
+            return
+        rent = getattr(getattr(self, "petals", None), "rent", None)
+        usage = (getattr(self, "rent_usage", None) or {}) if rent and rent["ok"] else {}
+        gpu = getattr(self, "gpu_limit_mib", None)
+        if rent:
+            self.rent_status.configure(text=rent["text"], text_color=ui.GREEN if rent["ok"] else ui.RED)
+        else:
+            self.rent_status.configure(text="No job is running. The limits are checked when one starts.",
+                                       text_color=ui.MUTED)
+        for key, used, limit, unit in (
+                ("cpu", usage.get("cpu_cores"), self.cpu_limit, "cores"),
+                ("ram", usage.get("ram_gb"), self.memory_limit_gb, "GB"),
+                ("gpu", usage["gpu_mib"] / 1024 if "gpu_mib" in usage else None, gpu / 1024 if gpu else 0, "GB")):
+            title, text, bar = self.rent_rows[key]
+            if not limit:
+                text.configure(text=f"{title}: not rented")
+            elif used is None:
+                text.configure(text=f"{title}: limit {limit:.3g} {unit}")
+            else:
+                text.configure(text=f"{title}: using {used:.1f} of {limit:.3g} {unit}")
+            bar.set(min(1, used / limit) if used is not None and limit else 0)
+        if rent and not rent["ok"] and rent is not getattr(self, "_warned_rent", None):
+            self._warned_rent = rent
+            ui.rent_warning(self, rent["text"])
 
     def update_status(self, text):
         if hasattr(self, 'status_label') and not self.shutting_down:
@@ -1475,7 +1817,10 @@ async def websocket_profile(app):
     if app.websocket:
         layer_active = app.profile.get('petals', {}).get('status', 'idle') not in {'idle', 'failed', 'stopped', 'cancelled'}
         state = 'paused' if app.paused else ('busy' if app.current_task or layer_active else 'idle')
-        await app.websocket.send(json.dumps({'type': 'heartbeat', 'state': state, 'profile': app.profile}))
+        await app.websocket.send(json.dumps({'type': 'heartbeat', 'state': state,
+            'profile': rent_limits.shared_profile(app.profile, getattr(app, 'gpu_limit_mib', None))}))
+        if hasattr(app, 'render_rent') and not app.shutting_down:
+            app.after(0, app.render_rent)
 
 
 def main():

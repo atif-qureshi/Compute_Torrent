@@ -2,23 +2,27 @@ from control_routes import candidates as route_candidates, proof as route_proof,
 from auth import (
     VALID_ROLES, REQUESTER_ROLES, WORKER_ROLES, ROLE_LABELS,
     hash_password, verify_password, create_access_token, decode_access_token,
-    decode_admin_token,
+    decode_admin_token, verify_login, password_version,
     generate_node_api_token, hash_token, seal_node_token, unseal_node_token,
     Principal, extract_bearer_token,
 )
 import ipaddress
-from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect, UploadFile, File, Form
+from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect, UploadFile, File, Form, BackgroundTasks
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi import Request
 from fastapi.responses import JSONResponse, FileResponse
 from sqlalchemy import create_engine, Column, Integer, String, Float, Boolean, DateTime, JSON, text
 from sqlalchemy.ext.declarative import declarative_base
 from sqlalchemy.orm import sessionmaker
+from sqlalchemy.orm.attributes import flag_modified
 from pydantic import BaseModel
 from typing import Optional, List, Dict, Literal
 from datetime import datetime, timedelta
+from rate_limit import LoginGuard, client_address
 from mailer import is_smtp_configured, send_verification_email, send_password_reset_email
 import json
+import math
+import shutil
 import time
 import asyncio
 import uuid
@@ -179,6 +183,7 @@ MOCK_USERS = {}
 MOCK_USER_MODELS = {}
 MOCK_AUTH_TOKENS = {}
 _EMAIL_RATE_LIMITS: Dict[str, float] = {}
+login_guard = LoginGuard()
 
 # Pydantic models
 class TaskCreate(BaseModel):
@@ -251,14 +256,18 @@ def load_model_registry():
 MODEL_REGISTRY = load_model_registry()
 
 def create_chunk_swarm(chunk_id: str, prompt: str) -> dict:
-    """Persist a prompt payload in shared storage and announce its private swarm."""
+    """Persist a prompt payload in shared storage and announce its private swarm.
+
+    The chunk ID makes every payload, and so every infohash, unique. Two tasks with the
+    same prompt get separate swarms, and nobody can guess an infohash from a prompt.
+    """
     if not re.fullmatch(r"[A-Za-z0-9._-]{1,140}", chunk_id):
         raise ValueError("Invalid chunk ID")
     root = Path(os.getenv("COMPUTETORRENT_SWARM_DATA", os.path.join(os.path.dirname(__file__), "data"))).resolve()
     relative = Path("swarm_payloads") / chunk_id / "chunk.json"
     destination = (root / relative).resolve()
     destination.parent.mkdir(parents=True, exist_ok=True)
-    raw = json.dumps({"prompt": prompt}, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    raw = json.dumps({"chunk_id": chunk_id, "prompt": prompt}, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
     destination.write_bytes(raw)
     payload_hash = hashlib.sha256(raw).hexdigest()
     request = urllib.request.Request(
@@ -296,9 +305,11 @@ app = FastAPI(
 )
 
 # CORS - allow web portal
+WEB_ORIGINS = [origin.strip().rstrip("/") for origin in
+               os.getenv("COMPUTETORRENT_CORS_ORIGINS", "http://localhost:3000").split(",") if origin.strip()]
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=[origin.strip() for origin in os.getenv("COMPUTETORRENT_CORS_ORIGINS", "http://localhost:3000").split(",") if origin.strip()],
+    allow_origins=WEB_ORIGINS,
     allow_credentials=False,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -306,6 +317,12 @@ app.add_middleware(
 
 API_TOKEN = os.getenv("COMPUTETORRENT_API_TOKEN", "").strip()
 SEEDER_ENROLLMENT_TOKEN = os.getenv("COMPUTETORRENT_SEEDER_ENROLLMENT_TOKEN", "").strip()
+if SEEDER_ENROLLMENT_TOKEN == "local-volunteer-join":
+    # This code was printed in the docs and built into old apps, so everyone knows it.
+    # Connected providers keep their own credentials; only new ones are refused.
+    print("[SECURITY] The join code 'local-volunteer-join' is public, so new providers cannot join with it. "
+          "Set COMPUTETORRENT_SEEDER_ENROLLMENT_TOKEN to a random value.", flush=True)
+    SEEDER_ENROLLMENT_TOKEN = ""
 PROVIDER_UPDATE_DIR = Path(os.getenv("COMPUTETORRENT_PROVIDER_UPDATE_DIR", "/data/provider-updates"))
 HOST_NETWORK_FILE = Path(
     os.getenv(
@@ -642,6 +659,9 @@ def _resolve_principal(request: Request) -> Optional[Principal]:
     user = _lookup_user_by_id(claims["sub"])
     if not user:
         return None
+    # A session ends when the password it was issued for is changed or reset.
+    if not hmac.compare_digest(str(claims.get("pwv") or ""), password_version(user.get("password_hash"))):
+        return None
     return Principal(
         user_id=user["id"],
         email=user["email"],
@@ -798,25 +818,34 @@ USER_AVATARS_DIR = Path(
 
 
 def _public_web_url(request: Optional[Request] = None, explicit_origin: Optional[str] = None) -> str:
+    """The website address for links in emails.
+
+    These links carry secret tokens, so a request may only pick an address that the
+    operator already listed in COMPUTETORRENT_CORS_ORIGINS. Anything else is ignored.
+    """
     configured = (os.getenv("PUBLIC_WEB_URL") or os.getenv("COMPUTETORRENT_PUBLIC_WEB_URL") or "").strip().rstrip("/")
     if configured.startswith(("http://", "https://")):
         return configured
-    if explicit_origin and isinstance(explicit_origin, str):
-        candidate = explicit_origin.strip().rstrip("/")
-        if candidate.startswith(("http://", "https://")) and len(candidate) <= 200 and " " not in candidate:
-            return candidate
+    suggested = [explicit_origin]
     if request is not None:
-        origin = (request.headers.get("x-public-origin") or request.headers.get("origin") or "").strip().rstrip("/")
-        if origin.startswith(("http://", "https://")) and len(origin) <= 200:
-            return origin
+        suggested += [request.headers.get("x-public-origin"), request.headers.get("origin")]
+    for origin in suggested:
+        if isinstance(origin, str) and origin.strip().rstrip("/") in WEB_ORIGINS:
+            return origin.strip().rstrip("/")
     return "http://localhost:3001"
 
 
-def _delete_local_avatar_file(avatar_url: Optional[str]) -> None:
+def _avatar_owner_prefix(user_id: str) -> str:
+    """Uploaded avatar filenames start with this, so a file shows who owns it."""
+    return (re.sub(r"[^A-Za-z0-9_-]", "", user_id)[:32] or "user") + "_"
+
+
+def _delete_local_avatar_file(avatar_url: Optional[str], user_id: str) -> None:
+    """Delete an uploaded avatar, but only when this user uploaded it."""
     if not avatar_url or not avatar_url.startswith("/api/avatars/"):
         return
     filename = avatar_url[len("/api/avatars/"):]
-    if not _SAFE_AVATAR_FILE_RE.fullmatch(filename):
+    if not _SAFE_AVATAR_FILE_RE.fullmatch(filename) or not filename.startswith(_avatar_owner_prefix(user_id)):
         return
     target = (USER_AVATARS_DIR / filename).resolve()
     if USER_AVATARS_DIR in target.parents and target.is_file():
@@ -1077,7 +1106,7 @@ async def register_user(payload: RegisterRequest, request: Request):
         raise HTTPException(status_code=409, detail="An account with this email already exists")
 
     user_id = f"usr-{uuid.uuid4().hex[:16]}"
-    pw_hash = hash_password(payload.password)
+    pw_hash = await asyncio.to_thread(hash_password, payload.password)
     node_token = generate_node_api_token()
     node_token_hash = hash_token(node_token)
     node_token_sealed = seal_node_token(node_token)
@@ -1143,7 +1172,7 @@ async def register_user(payload: RegisterRequest, request: Request):
     except Exception as exc:
         print(f"[WARN] Could not dispatch signup verification email: {exc}")
 
-    jwt_token = create_access_token(user_id, email, name, payload.role)
+    jwt_token = create_access_token(user_id, email, name, payload.role, pw_hash)
     return {
         "access_token": jwt_token,
         "token_type": "bearer",
@@ -1164,12 +1193,19 @@ async def register_user(payload: RegisterRequest, request: Request):
 
 
 @app.post("/api/auth/login")
-async def login_user(payload: LoginRequest):
-    email = payload.email.strip().lower()
+async def login_user(payload: LoginRequest, request: Request):
+    email = payload.email.strip().lower()[:160]
+    address = client_address(request)
+    wait_s = login_guard.retry_after(email, address)
+    if wait_s:
+        raise HTTPException(status_code=429, detail=f"Too many failed sign-in attempts. Try again in {math.ceil(wait_s / 60)} minute(s).",
+                            headers={"Retry-After": str(wait_s)})
     user = _lookup_user_by_email(email)
-    if not user or not verify_password(payload.password, user.get("password_hash", "")):
+    if not await asyncio.to_thread(verify_login, payload.password[:1024], user.get("password_hash") if user else None):
+        login_guard.fail(email, address)
         raise HTTPException(status_code=401, detail="Invalid email or password")
-    jwt_token = create_access_token(user["id"], user["email"], user["name"], user["role"])
+    login_guard.succeed(email, address)
+    jwt_token = create_access_token(user["id"], user["email"], user["name"], user["role"], user["password_hash"])
     node_token = unseal_node_token(user.get("node_api_token_sealed", "")) if user["role"] in WORKER_ROLES else None
     return {
         "access_token": jwt_token,
@@ -1299,7 +1335,7 @@ async def verify_email(payload: VerifyEmailRequest):
 
 
 @app.post("/api/auth/forgot-password")
-async def forgot_password(payload: ForgotPasswordRequest, request: Request):
+async def forgot_password(payload: ForgotPasswordRequest, request: Request, background: BackgroundTasks):
     email = payload.email.strip().lower()
     if not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", email) or len(email) > 160:
         raise HTTPException(status_code=422, detail="Enter a valid email address")
@@ -1317,15 +1353,15 @@ async def forgot_password(payload: ForgotPasswordRequest, request: Request):
     if user:
         token = _create_auth_token(user["id"], "reset_password", ttl_minutes=30)
         reset_url = f"{_public_web_url(request, payload.origin)}/reset-password?token={token}"
-        delivery = await asyncio.to_thread(send_password_reset_email, user["email"], user["name"], reset_url)
-        if delivery["mode"] == "smtp_error":
-            raise HTTPException(status_code=502, detail="Could not deliver password reset email via SMTP. Contact the workspace administrator.")
+        # Sent after the response. Waiting for it, or reporting its errors, would show
+        # which emails have an account. mailer.py logs delivery errors.
+        background.add_task(send_password_reset_email, user["email"], user["name"], reset_url)
 
     if not smtp_ready:
         return {
             "status": "ok",
             "smtp_configured": False,
-            "message": "SMTP email delivery is not configured on this server yet. Ask the administrator to set SMTP_HOST, SMTP_USER, SMTP_PASS, and SMTP_FROM in .env (or inspect coordinator logs in dev mode).",
+            "message": "SMTP email delivery is not configured on this server yet. Ask the administrator to set SMTP_HOST, SMTP_USER, SMTP_PASS, and SMTP_FROM in .env (for local development, COMPUTETORRENT_LOG_AUTH_LINKS=true writes the links to the coordinator log).",
         }
     return {
         "status": "ok",
@@ -1341,7 +1377,7 @@ async def reset_password(payload: ResetPasswordRequest):
     user_id = _consume_auth_token(payload.token, "reset_password")
     if not user_id:
         raise HTTPException(status_code=400, detail="Password reset link is invalid or has expired. Please request a new reset link.")
-    new_hash = hash_password(payload.new_password)
+    new_hash = await asyncio.to_thread(hash_password, payload.new_password)
     if DB_AVAILABLE:
         db = get_db()
         try:
@@ -1385,8 +1421,7 @@ async def upload_avatar(request: Request, file: UploadFile = File(...)):
     ext, _ = detected
 
     USER_AVATARS_DIR.mkdir(parents=True, exist_ok=True)
-    safe_uid = re.sub(r"[^A-Za-z0-9_-]", "", principal.user_id)[:32] or "user"
-    filename = f"{safe_uid}_{uuid.uuid4().hex[:12]}{ext}"
+    filename = f"{_avatar_owner_prefix(principal.user_id)}{uuid.uuid4().hex[:12]}{ext}"
     dest = (USER_AVATARS_DIR / filename).resolve()
     if USER_AVATARS_DIR not in dest.parents:
         raise HTTPException(status_code=422, detail="Invalid avatar path")
@@ -1416,10 +1451,10 @@ async def upload_avatar(request: Request, file: UploadFile = File(...)):
         MOCK_USERS[principal.user_id]["avatar_url"] = new_avatar_url
 
     if old_avatar and old_avatar != new_avatar_url:
-        _delete_local_avatar_file(old_avatar)
+        _delete_local_avatar_file(old_avatar, principal.user_id)
 
     updated = {**user, "avatar_url": new_avatar_url}
-    jwt_token = create_access_token(updated["id"], updated["email"], updated["name"], updated["role"])
+    jwt_token = create_access_token(updated["id"], updated["email"], updated["name"], updated["role"], updated["password_hash"])
     node_token = unseal_node_token(updated.get("node_api_token_sealed", "")) if updated["role"] in WORKER_ROLES else None
     return {
         "access_token": jwt_token,
@@ -1452,9 +1487,9 @@ async def delete_avatar(request: Request):
     elif principal.user_id in MOCK_USERS:
         MOCK_USERS[principal.user_id]["avatar_url"] = None
 
-    _delete_local_avatar_file(old_avatar)
+    _delete_local_avatar_file(old_avatar, principal.user_id)
     updated = {**user, "avatar_url": None}
-    jwt_token = create_access_token(updated["id"], updated["email"], updated["name"], updated["role"])
+    jwt_token = create_access_token(updated["id"], updated["email"], updated["name"], updated["role"], updated["password_hash"])
     node_token = unseal_node_token(updated.get("node_api_token_sealed", "")) if updated["role"] in WORKER_ROLES else None
     return {
         "access_token": jwt_token,
@@ -1507,6 +1542,9 @@ async def update_profile(payload: UpdateProfileRequest, request: Request):
             sanitized = _sanitize_avatar_url(raw_avatar)
             if not sanitized:
                 raise HTTPException(status_code=422, detail="Avatar URL must be a valid https:// image link (max 512 chars)")
+            uploaded_file = sanitized[len("/api/avatars/"):] if sanitized.startswith("/api/avatars/") else None
+            if uploaded_file and not uploaded_file.startswith(_avatar_owner_prefix(principal.user_id)):
+                raise HTTPException(status_code=422, detail="Upload your own image to use it as your avatar")
             new_avatar = sanitized
 
     new_role = user["role"]
@@ -1539,7 +1577,7 @@ async def update_profile(payload: UpdateProfileRequest, request: Request):
 
     old_avatar = user.get("avatar_url")
     if old_avatar and old_avatar != new_avatar:
-        _delete_local_avatar_file(old_avatar)
+        _delete_local_avatar_file(old_avatar, principal.user_id)
 
     updated = {
         **user,
@@ -1547,7 +1585,7 @@ async def update_profile(payload: UpdateProfileRequest, request: Request):
         "avatar_url": new_avatar,
         "role": new_role,
     }
-    jwt_token = create_access_token(updated["id"], updated["email"], updated["name"], updated["role"])
+    jwt_token = create_access_token(updated["id"], updated["email"], updated["name"], updated["role"], updated["password_hash"])
     node_token = unseal_node_token(updated.get("node_api_token_sealed", "")) if updated["role"] in WORKER_ROLES else None
     return {
         "access_token": jwt_token,
@@ -1568,15 +1606,23 @@ async def change_password(payload: ChangePasswordRequest, request: Request):
     if not user:
         raise HTTPException(status_code=404, detail="Account not found")
 
+    guard_key = f"password:{user['id']}"
+    address = client_address(request)
+    wait_s = login_guard.retry_after(guard_key, address)
+    if wait_s:
+        raise HTTPException(status_code=429, detail="Too many wrong passwords. Try again later.", headers={"Retry-After": str(wait_s)})
+
     is_google = (user.get("auth_provider") or "email") == "google"
     if not is_google:
-        if not payload.current_password or not verify_password(payload.current_password, user.get("password_hash", "")):
+        if not payload.current_password or not await asyncio.to_thread(verify_password, payload.current_password, user.get("password_hash", "")):
+            login_guard.fail(guard_key, address)
             raise HTTPException(status_code=401, detail="Current password is incorrect")
     elif payload.current_password:
-        if not verify_password(payload.current_password, user.get("password_hash", "")):
+        if not await asyncio.to_thread(verify_password, payload.current_password, user.get("password_hash", "")):
+            login_guard.fail(guard_key, address)
             raise HTTPException(status_code=401, detail="Current password is incorrect")
 
-    new_hash = hash_password(payload.new_password)
+    new_hash = await asyncio.to_thread(hash_password, payload.new_password)
     if DB_AVAILABLE:
         db = get_db()
         try:
@@ -1595,7 +1641,14 @@ async def change_password(payload: ChangePasswordRequest, request: Request):
     elif principal.user_id in MOCK_USERS:
         MOCK_USERS[principal.user_id]["password_hash"] = new_hash
 
-    return {"status": "ok", "message": "Password updated successfully"}
+    # Every older session has just ended. This token keeps the current one signed in.
+    return {
+        "status": "ok",
+        "message": "Password updated successfully. Other devices have been signed out.",
+        "access_token": create_access_token(user["id"], user["email"], user["name"], user["role"], new_hash),
+        "token_type": "bearer",
+        "user": _serialize_user(user),
+    }
 
 
 @app.post("/api/auth/rotate-node-token")
@@ -1660,8 +1713,48 @@ async def list_models(request: Request):
     return [_serialize_user_model(m) for m in _list_user_models_for_owner(principal.user_id)]
 
 
+MAX_MODEL_BYTES = 512 * 1024 * 1024
+MAX_USER_MODELS_BYTES = int(float(os.getenv("COMPUTETORRENT_USER_MODEL_QUOTA_GB", "2")) * 1024 ** 3)
+
+
+def _model_number(source, field: str, default: int) -> int:
+    try:
+        return int(source.get(field) or default)
+    except (TypeError, ValueError, OverflowError):
+        raise HTTPException(status_code=422, detail=f"{field} must be a whole number")
+
+
+def _folder_bytes(folder: Path) -> int:
+    return sum(path.stat().st_size for path in folder.rglob("*") if path.is_file()) if folder.is_dir() else 0
+
+
+def _check_model_upload_size(request: Request, user_folder: Path) -> None:
+    """Refuse an upload before its body is read and spooled to disk."""
+    length = request.headers.get("content-length", "")
+    if not length.isdigit():
+        raise HTTPException(status_code=411, detail="The upload must state its size")
+    if int(length) > MAX_MODEL_BYTES + 1024 * 1024:
+        raise HTTPException(status_code=413, detail="Uploaded model artifact exceeds 512 MB limit")
+    if _folder_bytes(user_folder) + int(length) > MAX_USER_MODELS_BYTES + 1024 * 1024:
+        raise HTTPException(status_code=413, detail="Your model storage is full. Delete a model first.")
+
+
 @app.post("/api/models", status_code=201)
 async def create_user_model(request: Request):
+    model_id = f"mdl-{uuid.uuid4().hex[:12]}"
+    saved = False
+    try:
+        model = await _create_user_model(request, model_id)
+        saved = True
+        return model
+    finally:
+        if not saved:
+            # A refused, failed or interrupted upload leaves no file behind.
+            for folder in USER_MODELS_DIR.glob(f"*/{model_id}"):
+                shutil.rmtree(folder, ignore_errors=True)
+
+
+async def _create_user_model(request: Request, model_id: str):
     principal = _current_principal(request)
     if principal.role not in REQUESTER_ROLES:
         raise HTTPException(status_code=403, detail="Model Requester or Full Node role required to upload models")
@@ -1671,9 +1764,10 @@ async def create_user_model(request: Request):
     file_path_str = None
     file_size = None
     sha256_hex = None
-    model_id = f"mdl-{uuid.uuid4().hex[:12]}"
 
     if "multipart/form-data" in content_type:
+        user_folder = USER_MODELS_DIR / principal.user_id
+        _check_model_upload_size(request, user_folder)
         form = await request.form()
         name = str(form.get("name") or "").strip()
         model_type = str(form.get("model_type") or "gguf").strip()
@@ -1686,11 +1780,11 @@ async def create_user_model(request: Request):
                 raise HTTPException(status_code=422, detail="config must be valid JSON")
         else:
             config = {
-                "layers": int(form.get("layers") or 24),
-                "hidden_size": int(form.get("hidden_size") or 1024),
-                "max_new_tokens": int(form.get("max_new_tokens") or 64),
-                "min_peers": int(form.get("min_peers") or 1),
-                "max_peers": int(form.get("max_peers") or 4),
+                "layers": _model_number(form, "layers", 24),
+                "hidden_size": _model_number(form, "hidden_size", 1024),
+                "max_new_tokens": _model_number(form, "max_new_tokens", 64),
+                "min_peers": _model_number(form, "min_peers", 1),
+                "max_peers": _model_number(form, "max_peers", 4),
                 "quantization": str(form.get("quantization") or "Q4_K_M"),
                 "description": str(form.get("description") or "").strip()[:400],
             }
@@ -1711,10 +1805,12 @@ async def create_user_model(request: Request):
                         if not chunk:
                             break
                         size_total += len(chunk)
-                        if size_total > 512 * 1024 * 1024:
+                        if size_total > MAX_MODEL_BYTES:
                             raise HTTPException(status_code=413, detail="Uploaded model artifact exceeds 512 MB limit")
                         hasher.update(chunk)
                         handle.write(chunk)
+                if _folder_bytes(user_folder) > MAX_USER_MODELS_BYTES:  # Counts parallel uploads too.
+                    raise HTTPException(status_code=413, detail="Your model storage is full. Delete a model first.")
                 file_name = safe_name
                 file_path_str = str(dest_file)
                 file_size = size_total
@@ -1734,11 +1830,11 @@ async def create_user_model(request: Request):
         config = body.get("config") if isinstance(body.get("config"), dict) else {}
         if not config:
             config = {
-                "layers": int(body.get("layers") or 24),
-                "hidden_size": int(body.get("hidden_size") or 1024),
-                "max_new_tokens": int(body.get("max_new_tokens") or 64),
-                "min_peers": int(body.get("min_peers") or 1),
-                "max_peers": int(body.get("max_peers") or 4),
+                "layers": _model_number(body, "layers", 24),
+                "hidden_size": _model_number(body, "hidden_size", 1024),
+                "max_new_tokens": _model_number(body, "max_new_tokens", 64),
+                "min_peers": _model_number(body, "min_peers", 1),
+                "max_peers": _model_number(body, "max_peers", 4),
                 "quantization": str(body.get("quantization") or "float32"),
                 "description": str(body.get("description") or "").strip()[:400],
             }
@@ -2609,7 +2705,7 @@ async def websocket_seeder(websocket: WebSocket):
                                 changed = True
                         if changed:
                             task.status = "failed" if any(chunk.get("status") == "failed" for chunk in task.chunks) else "pending"
-                            task.chunks = task.chunks
+                            flag_modified(task, "chunks")
                     db.commit()
                     seeder = db.query(Seeder).filter(Seeder.node_id == node_id).first()
                     if seeder:
@@ -2732,12 +2828,13 @@ async def handle_seeder_message(node_id: str, data: dict):
                         if state == "running":
                             chunk["status"] = "running"
                             task.status = "running"
+                            flag_modified(task, "chunks")
                         else:
                             chunk["failure_reason"] = str(data.get("reason", "Provider reported failure"))[:500]
                             chunk["providers"] = [provider for provider in chunk.get("providers", []) if provider != node_id]
                             chunk["status"] = "pending" if chunk.get("attempts", 0) < 3 else "failed"
                             chunk["assigned_to"] = None
-                            task.chunks = task.chunks
+                            flag_modified(task, "chunks")
                             unfinished = [c for c in task.chunks if c.get("status") != "verified"]
                             task.status = "failed" if any(c.get("status") == "failed" for c in unfinished) else "pending"
                             if task.status == "failed":
@@ -2848,7 +2945,7 @@ async def handle_seeder_message(node_id: str, data: dict):
                     notices = [row["seeder_id"] for row in replica_results]
                 chunk["verification"] = {"method": "SERENE-lite replica agreement",
                                           **decision}
-                task.chunks = chunks
+                flag_modified(task, "chunks")
                 completed_chunks = sorted((c for c in chunks if c["status"] == "verified"), key=lambda c: c["index"])
                 all_done = len(completed_chunks) == len(chunks)
                 if all_done:
@@ -2932,120 +3029,217 @@ async def handle_seeder_message(node_id: str, data: dict):
             await asyncio.to_thread(teardown_chunk_swarm, cleanup_id)
         await allocate_pending_tasks()
 
-async def allocate_pending_tasks():
-    """Persist chunk leases, then dispatch one independent prompt per idle worker."""
+# A provider that never answers must not hold a chunk forever. The limit is well above
+# the longest legal run: a model download, a payload download and inference.
+CHUNK_LEASE_SECONDS = 3 * 60 * 60
+OPEN_TASK_STATES = ("pending", "allocated", "running")
+_allocation_active = False
+_allocation_requested = False
+_lease_check_at = 0.0
+
+
+def _release_chunk(chunk: dict, reason: str) -> None:
+    """Return an assigned chunk to the queue without blaming its provider."""
+    node_id = chunk.get("assigned_to")
+    chunk["assigned_to"] = None
+    chunk["providers"] = [provider for provider in chunk.get("providers", []) if provider != node_id]
+    chunk["status"] = "pending"
+    chunk["failure_reason"] = reason
+
+
+def release_lost_chunks(all_assigned: bool = False) -> int:
+    """Requeue chunks whose lease ran out, or every assigned chunk after a restart."""
+    if not DB_AVAILABLE:
+        return 0
+    released = 0
+    now = time.time()
+    db = get_db()
+    try:
+        query = db.query(Task).filter(Task.status.in_(OPEN_TASK_STATES)).with_for_update()
+        for task in query.all():
+            changed = False
+            for chunk in task.chunks or []:
+                if chunk.get("status") not in {"assigned", "running"}:
+                    continue
+                if all_assigned or now - float(chunk.get("assigned_at") or 0) > CHUNK_LEASE_SECONDS:
+                    _release_chunk(chunk, "Coordinator restarted during execution" if all_assigned
+                                   else "Provider did not answer in time")
+                    changed = True
+                    released += 1
+            if changed:
+                task.status = "pending"
+                flag_modified(task, "chunks")
+        db.commit()
+    finally:
+        db.close()
+    return released
+
+
+@app.on_event("startup")
+async def recover_assigned_chunks():
+    """No provider is connected yet, so no assignment from before the restart is live."""
+    try:
+        released = await asyncio.to_thread(release_lost_chunks, True)
+        if released:
+            print(f"[OK] Requeued {released} GGUF chunk(s) after restart")
+    except Exception as exc:
+        print(f"[WARN] Could not requeue GGUF chunks after restart: {exc}")
+
+
+def _pending_chunks() -> list:
+    """(task_id, model_name, chunk copy) for every chunk that waits for a provider."""
+    if not DB_AVAILABLE:
+        return [(task["task_id"], task["model_name"], dict(chunk)) for task in MOCK_TASKS.values()
+                if task.get("submitter_id") != "__system_canary__" and task["status"] in OPEN_TASK_STATES
+                for chunk in task.get("chunks", []) if chunk.get("status") == "pending"]
+    db = get_db()
+    try:
+        tasks = db.query(Task).filter(Task.status.in_(OPEN_TASK_STATES),
+                                      Task.submitter_id != "__system_canary__").order_by(Task.created_at).all()
+        return [(task.task_id, task.model_name, dict(chunk)) for task in tasks
+                for chunk in (task.chunks or []) if chunk.get("status") == "pending"]
+    finally:
+        db.close()
+
+
+def _edit_pending_chunk(task_id: str, chunk_id: str, edit, statuses=("pending",)) -> Optional[dict]:
+    """Run edit(chunk) on the current stored chunk and save it. Returns a copy, or None.
+
+    The row is read again here because results can arrive while a swarm is created.
+    edit returns the task's new status, or None to keep it.
+    """
+    if not DB_AVAILABLE:
+        task = MOCK_TASKS.get(task_id)
+        if not task or task["status"] not in OPEN_TASK_STATES:
+            return None
+        chunk = next((c for c in task.get("chunks", []) if c["chunk_id"] == chunk_id and c.get("status") in statuses), None)
+        if chunk is None:
+            return None
+        task["status"] = edit(chunk) or task["status"]
+        return dict(chunk)
+    db = get_db()
+    try:
+        task = db.query(Task).filter(Task.task_id == task_id).with_for_update().first()
+        if not task or task.status not in OPEN_TASK_STATES:
+            return None
+        chunk = next((c for c in (task.chunks or []) if c["chunk_id"] == chunk_id and c.get("status") in statuses), None)
+        if chunk is None:
+            return None
+        task.status = edit(chunk) or task.status
+        flag_modified(task, "chunks")
+        db.commit()
+        return dict(chunk)
+    finally:
+        db.close()
+
+
+def _assignment_message(task_id: str, model_name: str, chunk: dict, seeder_id: str) -> dict:
+    require_cuda = bool(chunk.get("requirements", {}).get("require_cuda"))
+    profile = manager.seeder_info.get(seeder_id, {}).get("profile") or {}
+    image = (os.getenv("COMPUTETORRENT_LLAMA_CUDA_IMAGE", "ghcr.io/ggml-org/llama.cpp:full-cuda") if require_cuda
+             else os.getenv("COMPUTETORRENT_LLAMA_IMAGE", "ghcr.io/ggml-org/llama.cpp:light"))
+    return {"type": "task_assign", "task_id": task_id, "chunk_id": chunk["chunk_id"],
+            "swarm_id": chunk["swarm"]["magnet_uri"], "payload_sha256": chunk["swarm"]["payload_sha256"],
+            "model_name": model_name, "model_file": chunk["model_file"], "model_sha256": chunk["model_sha256"],
+            "adapter_file": chunk.get("adapter_file"), "adapter_sha256": chunk.get("adapter_sha256"),
+            "model_magnet_uri": MODEL_REGISTRY.get(model_name, {}).get("magnet_uri"),
+            "docker_image": image, "require_cuda": require_cuda, "cuda_available": bool(profile.get("CUDA")),
+            "timeout_seconds": 1800, "max_tokens": chunk["max_tokens"], "seed": chunk["seed"],
+            "index": chunk["index"], "manifest_mode": chunk.get("mode", "WS-RR")}
+
+
+async def _assign_chunk(task_id: str, model_name: str, chunk: dict, seeder_id: str) -> bool:
+    """Create the swarm, save the lease, then send the work to one reserved provider."""
+    chunk_id = chunk["chunk_id"]
+    swarm = chunk.get("swarm")
+    created = False
+    if not swarm:
+        try:
+            swarm = await asyncio.to_thread(create_chunk_swarm, chunk_id, chunk["prompts"][0])
+            created = True
+        except Exception as exc:
+            reason = f"Swarm unavailable: {exc}"[:500]
+            _edit_pending_chunk(task_id, chunk_id, lambda c: c.update(failure_reason=reason))
+            _emit_admin("WARNING", "task", f"Chunk {chunk_id}: {reason}", task_id=task_id)
+            return False
+
+    def lease(stored: dict) -> str:
+        stored["swarm"] = swarm
+        stored.update(status="assigned", assigned_to=seeder_id, assigned_at=time.time())
+        stored["attempts"] = stored.get("attempts", 0) + 1
+        if seeder_id not in stored.setdefault("providers", []):
+            stored["providers"].append(seeder_id)
+        return "allocated"
+
+    # The provider may have left while the swarm was created.
+    leased = _edit_pending_chunk(task_id, chunk_id, lease) if seeder_id in manager.active_seeders else None
+    if leased is None:
+        if created:
+            await asyncio.to_thread(teardown_chunk_swarm, chunk_id)
+        return False
+    if seeder_id in MOCK_SEEDERS:
+        MOCK_SEEDERS[seeder_id]["status"] = "busy"
+    _emit_admin("INFO", "task", f"Assigned chunk {chunk_id} to {seeder_id}", node_id=seeder_id, task_id=task_id)
+    if await manager.send_to_seeder(_assignment_message(task_id, model_name, leased, seeder_id), seeder_id):
+        return True
+
+    def undo(stored: dict) -> Optional[str]:
+        if stored.get("assigned_to") != seeder_id:
+            return None
+        _release_chunk(stored, "Provider disconnected before assignment delivery")
+        return "pending"
+
+    _edit_pending_chunk(task_id, chunk_id, undo, statuses=("assigned",))
+    return False
+
+
+async def _allocate_once() -> None:
     if getattr(manager, "global_assignment_paused", False):
         return
-    available_seeders = manager.get_available_seeders()
-    if not available_seeders:
-        return
-    idle = [sid for sid in available_seeders if manager.seeder_info.get(sid, {}).get("busy") is not True
+    idle = [sid for sid in manager.get_available_seeders()
+            if manager.seeder_info.get(sid, {}).get("busy") is not True
             and not manager.seeder_info.get(sid, {}).get("admin_paused")
             and manager.seeder_info.get(sid, {}).get("state") != "paused"
             and (DB_AVAILABLE or MOCK_SEEDERS.get(sid, {}).get("status") != "busy")]
     if not idle:
         return
-    assignments = []
-    if DB_AVAILABLE:
-        db = get_db()
+    for task_id, model_name, chunk in _pending_chunks():
+        seeder_id = manager.choose_provider([sid for sid in idle if sid not in chunk.get("providers", [])], chunk)
+        if seeder_id is None:
+            continue
+        idle.remove(seeder_id)
+        # Reserve the provider first: creating a swarm gives other handlers a turn.
+        info = manager.seeder_info.setdefault(seeder_id, {})
+        info["busy"] = True
+        assigned = False
         try:
-            tasks = db.query(Task).filter(Task.status.in_(["pending", "allocated", "running"]), Task.submitter_id != "__system_canary__").order_by(Task.created_at).all()
-            jobs = [(task, chunk) for task in tasks for chunk in (task.chunks or []) if chunk.get("status") == "pending"]
-            for task, chunk in jobs:
-                eligible = [sid for sid in idle if sid not in chunk.get("providers", [])]
-                seeder_id = manager.choose_provider(eligible, chunk)
-                if seeder_id is None:
-                    continue
-                idle.remove(seeder_id)
-                try:
-                    swarm = chunk.get("swarm") or await asyncio.to_thread(create_chunk_swarm, chunk["chunk_id"], chunk["prompts"][0])
-                except Exception as exc:
-                    chunk["failure_reason"] = f"Swarm unavailable: {exc}"[:500]
-                    continue
-                chunk["swarm"] = swarm
-                chunk["status"], chunk["assigned_to"] = "assigned", seeder_id
-                chunk["attempts"] = chunk.get("attempts", 0) + 1
-                if seeder_id not in chunk.setdefault("providers", []):
-                    chunk["providers"].append(seeder_id)
-                task.chunks = task.chunks
-                task.status = "allocated"
-                assignments.append((seeder_id, {"type": "task_assign", "task_id": task.task_id,
-                    "chunk_id": chunk["chunk_id"], "swarm_id": swarm["magnet_uri"],
-                    "payload_sha256": swarm["payload_sha256"], "model_name": task.model_name,
-                    "model_file": chunk["model_file"], "model_sha256": chunk["model_sha256"],
-                    "adapter_file": chunk.get("adapter_file"), "adapter_sha256": chunk.get("adapter_sha256"),
-                    "model_magnet_uri": MODEL_REGISTRY.get(task.model_name, {}).get("magnet_uri"),
-                    "docker_image": os.getenv("COMPUTETORRENT_LLAMA_CUDA_IMAGE", "ghcr.io/ggml-org/llama.cpp:full-cuda") if chunk.get("requirements", {}).get("require_cuda") else os.getenv("COMPUTETORRENT_LLAMA_IMAGE", "ghcr.io/ggml-org/llama.cpp:light"),
-                    "require_cuda": bool(chunk.get("requirements", {}).get("require_cuda")),
-                    "cuda_available": bool((manager.seeder_info.get(seeder_id, {}).get("profile", {})).get("CUDA")),
-                    "timeout_seconds": 1800, "max_tokens": chunk["max_tokens"], "seed": chunk["seed"],
-                    "index": chunk["index"], "manifest_mode": chunk.get("mode", "WS-RR")}))
-            db.commit()
+            assigned = await _assign_chunk(task_id, model_name, chunk, seeder_id)
         finally:
-            db.close()
-    else:
-        jobs = [(task, chunk) for task in MOCK_TASKS.values() if task.get("submitter_id") != "__system_canary__" and task["status"] in {"pending", "allocated", "running"}
-                for chunk in task.get("chunks", []) if chunk.get("status") == "pending"]
-        for task, chunk in jobs:
-            eligible = [sid for sid in idle if sid not in chunk.get("providers", [])]
-            seeder_id = manager.choose_provider(eligible, chunk)
-            if seeder_id is None:
-                continue
-            idle.remove(seeder_id)
-            try:
-                swarm = chunk.get("swarm") or await asyncio.to_thread(create_chunk_swarm, chunk["chunk_id"], chunk["prompts"][0])
-            except Exception as exc:
-                chunk["failure_reason"] = f"Swarm unavailable: {exc}"[:500]
-                continue
-            chunk["swarm"] = swarm
-            chunk["status"], chunk["assigned_to"] = "assigned", seeder_id
-            chunk["attempts"] = chunk.get("attempts", 0) + 1
-            if seeder_id not in chunk.setdefault("providers", []):
-                chunk["providers"].append(seeder_id)
-            task["status"] = "allocated"
-            assignments.append((seeder_id, {"type": "task_assign", "task_id": task["task_id"],
-                "chunk_id": chunk["chunk_id"], "swarm_id": swarm["magnet_uri"],
-                "payload_sha256": swarm["payload_sha256"],
-                "model_name": task["model_name"], "model_file": chunk["model_file"],
-                "model_sha256": chunk["model_sha256"],
-                "adapter_file": chunk.get("adapter_file"), "adapter_sha256": chunk.get("adapter_sha256"),
-                "model_magnet_uri": MODEL_REGISTRY.get(task["model_name"], {}).get("magnet_uri"),
-                "docker_image": os.getenv("COMPUTETORRENT_LLAMA_CUDA_IMAGE", "ghcr.io/ggml-org/llama.cpp:full-cuda") if chunk.get("requirements", {}).get("require_cuda") else os.getenv("COMPUTETORRENT_LLAMA_IMAGE", "ghcr.io/ggml-org/llama.cpp:light"),
-                "require_cuda": bool(chunk.get("requirements", {}).get("require_cuda")),
-                "cuda_available": bool((manager.seeder_info.get(seeder_id, {}).get("profile", {})).get("CUDA")),
-                "timeout_seconds": 1800, "max_tokens": chunk["max_tokens"], "seed": chunk["seed"],
-                "index": chunk["index"], "manifest_mode": chunk.get("mode", "WS-RR")}))
-    for seeder_id, assignment in assignments:
-        manager.seeder_info.setdefault(seeder_id, {})["busy"] = True
-        if seeder_id in MOCK_SEEDERS:
-            MOCK_SEEDERS[seeder_id]["status"] = "busy"
-        _emit_admin("INFO", "task", f"Assigned chunk {assignment['chunk_id']} to {seeder_id}", node_id=seeder_id, task_id=assignment["task_id"])
-        if not await manager.send_to_seeder(assignment, seeder_id):
-            manager.seeder_info.setdefault(seeder_id, {})["busy"] = False
-            if DB_AVAILABLE:
-                db = get_db()
-                try:
-                    task = db.query(Task).filter(Task.task_id == assignment["task_id"]).first()
-                    chunk = next((item for item in (task.chunks or []) if item["chunk_id"] == assignment["chunk_id"]), None) if task else None
-                    if chunk and chunk.get("assigned_to") == seeder_id:
-                        chunk["assigned_to"] = None
-                        chunk["providers"] = [provider for provider in chunk.get("providers", []) if provider != seeder_id]
-                        chunk["status"] = "pending"
-                        chunk["failure_reason"] = "Provider disconnected before assignment delivery"
-                        task.chunks = task.chunks
-                        task.status = "pending"
-                        db.commit()
-                finally:
-                    db.close()
-            else:
-                task = MOCK_TASKS.get(assignment["task_id"])
-                chunk = next((item for item in task.get("chunks", []) if item["chunk_id"] == assignment["chunk_id"]), None) if task else None
-                if chunk and chunk.get("assigned_to") == seeder_id:
-                    chunk["assigned_to"] = None
-                    chunk["providers"] = [provider for provider in chunk.get("providers", []) if provider != seeder_id]
-                    chunk["status"] = "pending"
-                    chunk["failure_reason"] = "Provider disconnected before assignment delivery"
-                    task["status"] = "pending"
+            if not assigned:
+                info["busy"] = False
+
+
+async def allocate_pending_tasks():
+    """Give one independent prompt to each idle worker.
+
+    Only one pass runs at a time, so a chunk cannot go to two providers. A call during a
+    pass asks it to run again and returns at once: waiting would stop that provider's
+    heartbeats from being read.
+    """
+    global _allocation_active, _allocation_requested, _lease_check_at
+    _allocation_requested = True
+    if _allocation_active:
+        return
+    _allocation_active = True
+    try:
+        if time.monotonic() - _lease_check_at > 60:
+            _lease_check_at = time.monotonic()
+            release_lost_chunks()
+        while _allocation_requested:
+            _allocation_requested = False
+            await _allocate_once()
+    finally:
+        _allocation_active = False
 
 admin_hub = install_admin(
     app,

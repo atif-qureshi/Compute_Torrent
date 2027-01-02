@@ -13,7 +13,7 @@ const ROLES = [
   {
     id: 'worker',
     title: 'Worker Node',
-    description: 'Download the Desktop App or pre-configured Docker worker package to contribute CPU/GPU hardware to the network.',
+    description: 'Download the Desktop App to contribute CPU/GPU hardware to the network.',
   },
   {
     id: 'full_node',

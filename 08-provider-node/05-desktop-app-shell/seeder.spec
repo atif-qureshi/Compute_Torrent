@@ -45,6 +45,8 @@ a = Analysis(
         'hardware_details',
         'provider_views',
         'provider_update',
+        'release_key',
+        'cryptography.hazmat.primitives.asymmetric.ed25519',
         'webtorrent_client',
         'customtkinter',
         'psutil',

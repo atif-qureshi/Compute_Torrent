@@ -45,10 +45,15 @@ export default async function profileHandler(req: NextApiRequest, res: NextApiRe
       headers: {
         'Content-Type': 'application/json',
         Authorization: auth,
+        'X-CT-Client-Address': req.socket.remoteAddress || '',
       },
       body: JSON.stringify(req.body || {}),
     })
-    const data = await upstream.json().catch(() => ({}))
+    const { access_token, ...data } = await upstream.json().catch(() => ({} as any))
+    // The old token stopped working with the old password.
+    if (upstream.ok && access_token && data.user) {
+      setUserSession(res, access_token, data.user)
+    }
     return res.status(upstream.status).json(data)
   } catch {
     return res.status(502).json({ detail: 'Could not reach the ComputeTorrent coordinator' })

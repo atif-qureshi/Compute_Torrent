@@ -69,11 +69,31 @@ def verify_password(password: str, stored_hash: str) -> bool:
         return False
 
 
+# Checked when an email has no account, so both cases take equally long.
+_NO_ACCOUNT_HASH = hash_password(secrets.token_hex(16))
+
+
+def verify_login(password: str, stored_hash: Optional[str]) -> bool:
+    """Check a password without showing, by its timing, whether the account exists."""
+    matched = verify_password(password, stored_hash or _NO_ACCOUNT_HASH)
+    return matched and bool(stored_hash)
+
+
+def password_version(password_hash: Optional[str]) -> str:
+    """Identifies the current password inside a session token.
+
+    It changes with every new password, which ends all sessions from before it.
+    """
+    key = hashlib.sha256(b"ct-password-version-v1|" + _jwt_secret()).digest()
+    return hmac.new(key, (password_hash or "").encode("utf-8"), hashlib.sha256).hexdigest()[:24]
+
+
 def create_access_token(
     user_id: str,
     email: str,
     name: str,
     role: str,
+    password_hash: str,
     ttl_seconds: int = JWT_TTL_SECONDS,
 ) -> str:
     now = int(time.time())
@@ -83,6 +103,7 @@ def create_access_token(
         "email": email,
         "name": name,
         "role": role,
+        "pwv": password_version(password_hash),
         "iat": now,
         "exp": now + ttl_seconds,
         "jti": secrets.token_hex(12),

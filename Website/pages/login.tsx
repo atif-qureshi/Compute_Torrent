@@ -67,7 +67,7 @@ export default function Login() {
               Shared by your network.
             </h1>
             <p>
-              Sign in to access your isolated model workspace, download the Desktop Provider or Docker Worker setup, and route
+              Sign in to access your isolated model workspace, download the Desktop Provider, and route
               inference across verified compute nodes.
             </p>
           </div>

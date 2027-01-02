@@ -101,7 +101,7 @@ export default function LandingPage({ sessionUser }: { sessionUser?: SessionUser
           <div className="landing-hero-copy">
             <h1>Distributed model inference across shared compute nodes.</h1>
             <p>
-              ComputeTorrent connects volunteer desktops and Docker worker nodes into a unified peer-to-peer inference fabric.
+              ComputeTorrent connects volunteer desktops into a unified peer-to-peer inference fabric.
               Split transformer layers across heterogeneous GPUs and CPUs, verify execution integrity, and run your private AI
               models inside a strictly isolated account workspace.
             </p>
@@ -127,7 +127,7 @@ export default function LandingPage({ sessionUser }: { sessionUser?: SessionUser
               )}
             </div>
             <p className="landing-note">
-              Users must register and log in before downloading the Desktop Application, generating Docker worker configs, or entering the Web Portal.
+              Users must register and log in before downloading the Desktop Application or entering the Web Portal.
             </p>
           </div>
 
@@ -197,10 +197,10 @@ export default function LandingPage({ sessionUser }: { sessionUser?: SessionUser
               <div className="feature-icon">
                 <Icon name="nodes" size={20} />
               </div>
-              <h3>Docker &amp; Desktop Worker Support</h3>
+              <h3>Desktop Provider App</h3>
               <p>
-                Contribute compute using the native Windows Desktop Provider application or deploy headless Linux/macOS/Windows
-                containers using a dynamically pre-configured <code className="mono">docker-compose.yml</code> tied to your personal Node API Token.
+                Contribute compute using the Windows Desktop Provider application. It runs model layers in a limited Docker container
+                and links the computer to your account with your personal Node API Token.
               </p>
             </article>
 
@@ -250,7 +250,7 @@ export default function LandingPage({ sessionUser }: { sessionUser?: SessionUser
               <p>Complete platform access combining private model inference with worker node contribution.</p>
               <ul className="check-list">
                 <li><Icon name="check" size={14} /> Upload &amp; run private AI models</li>
-                <li><Icon name="check" size={14} /> Download Desktop &amp; Docker workers</li>
+                <li><Icon name="check" size={14} /> Download the Desktop Provider</li>
                 <li><Icon name="check" size={14} /> Full Web Portal &amp; Download Hub access</li>
               </ul>
             </article>

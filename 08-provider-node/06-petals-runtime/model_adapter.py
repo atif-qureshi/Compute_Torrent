@@ -6,6 +6,21 @@ ADAPTERS = {
 }
 
 
+def refuse_pickle_weights():
+    """Stop torch.load: a pickle checkpoint (.bin/.pt) can run code while it is loaded.
+
+    The coordinator already refuses such models. This also covers every fallback inside
+    Petals and Transformers on the computer that would run the code.
+    """
+    import torch
+
+    def refused(*args, **kwargs):
+        raise RuntimeError("Pickle weights (.bin/.pt) are refused because loading them can run code. "
+                           "Use a model with .safetensors weights.")
+
+    torch.load = refused
+
+
 def inspect_distributed_config(config):
     model_type = str(getattr(config, "model_type", "") or "").lower()
     adapter = ADAPTERS.get(model_type)

@@ -370,15 +370,13 @@ async def list_models():
 async def get_enrollment_code(request: Request):
     if not valid_api_token(request.headers.get("authorization")):
         raise HTTPException(status_code=401, detail="Unauthorized")
-    return {"enrollment_token": SEEDER_ENROLLMENT_TOKEN or "local-volunteer-join"}
+    return {"enrollment_token": SEEDER_ENROLLMENT_TOKEN}
 
 @app.post("/api/seeders/enroll")
 async def enroll_seeder(enrollment: SeederEnrollment, request: Request):
     supplied = request.headers.get("x-enrollment-token", "").strip()
     is_valid = False
     if SEEDER_ENROLLMENT_TOKEN and hmac.compare_digest(supplied, SEEDER_ENROLLMENT_TOKEN):
-        is_valid = True
-    elif hmac.compare_digest(supplied, "local-volunteer-join"):
         is_valid = True
 
     if not is_valid:

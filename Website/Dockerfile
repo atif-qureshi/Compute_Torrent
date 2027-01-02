@@ -1,9 +1,9 @@
-﻿FROM node:18-alpine
+﻿FROM node:22-alpine
 
 WORKDIR /app
 
 COPY package*.json ./
-RUN npm install --omit=dev --fetch-retries=5 --fetch-timeout=120000 --no-audit --no-fund && test -s node_modules/next/package.json
+RUN npm ci --omit=dev --fetch-retries=5 --fetch-timeout=120000 --no-audit --no-fund && test -s node_modules/next/package.json
 
 COPY . .
 COPY package.json ./

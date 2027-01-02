@@ -1,12 +1,14 @@
 # Build and atomically publish a new ComputeTorrent Provider update to EC2.
 # Usage:
 #   powershell -NoProfile -ExecutionPolicy Bypass -File 08-provider-node\05-desktop-app-shell\publish_update.ps1 `
-#       -Notes "Fix shard download and auto-update"
+#       -SigningKey D:\keys\computetorrent-release.pem -Notes "Fix shard download and auto-update"
 param(
     [string]$Ec2Host = "ubuntu@54.252.145.14",
     [string]$KeyPath = "$env:USERPROFILE\.ssh\computetorrent.pem",
     [string]$RemoteRepoDir = "/home/ubuntu/Compute_torrent",
     [string]$Notes = "",
+    # The private key made with: python sign_provider_release.py new-key
+    [Parameter(Mandatory = $true)][string]$SigningKey,
     [switch]$SkipBuild
 )
 
@@ -41,6 +43,10 @@ if (-not (Test-Path -LiteralPath $zipDest -PathType Container)) {
 
 $rel = Get-Content -LiteralPath $releasePath -Raw | ConvertFrom-Json
 $exeItem = Get-Item -LiteralPath $exePath
+# Providers install only what this key signed. The script asks for the key's password.
+$signedPath = Join-Path $DistDir 'signed-release.json'
+& python (Join-Path $PSScriptRoot 'sign_provider_release.py') sign --key $SigningKey --installer $exePath --version $rel.petals_provider_build --output $signedPath
+if ($LASTEXITCODE -ne 0) { throw "Signing failed; nothing was published." }
 $manifest = [ordered]@{
     version             = $rel.petals_provider_build
     filename            = 'ComputeTorrent_Seeder.exe'
@@ -50,6 +56,7 @@ $manifest = [ordered]@{
     cpu_runtime_digest  = $rel.cpu_runtime_digest
     cuda_runtime_digest = $rel.cuda_runtime_digest
     signed              = [bool]$rel.signed
+    signed_release      = Get-Content -LiteralPath $signedPath -Raw | ConvertFrom-Json
 }
 if ($Notes.Trim()) {
     $manifest['notes'] = $Notes.Trim()
@@ -57,7 +64,7 @@ if ($Notes.Trim()) {
 
 New-Item -ItemType Directory -Force -Path $LocalUpdatesDir | Out-Null
 $manifestPath = Join-Path $LocalUpdatesDir 'manifest.json'
-$manifest | ConvertTo-Json -Depth 4 | Set-Content -Encoding UTF8 -LiteralPath $manifestPath
+$manifest | ConvertTo-Json -Depth 6 | Set-Content -Encoding UTF8 -LiteralPath $manifestPath
 Copy-Item -Force -LiteralPath $exePath -Destination (Join-Path $LocalUpdatesDir 'ComputeTorrent_Seeder.exe')
 
 if (-not (Test-Path -LiteralPath $KeyPath)) {

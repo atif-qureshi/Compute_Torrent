@@ -12,6 +12,7 @@ import concurrent.futures
 import json
 import os
 import re
+import secrets
 import shutil
 import subprocess
 import sys
@@ -25,6 +26,12 @@ from urllib.parse import urlparse
 
 PORT = int(os.environ.get("AWS_FLEET_PORTAL_PORT", "8787"))
 HOST = "127.0.0.1"
+ALLOWED_HOSTS = {f"127.0.0.1:{PORT}", f"localhost:{PORT}"}
+# New for every start and written only into the portal's own page. Other websites cannot
+# read that page, so they cannot send commands to the devices.
+SESSION_TOKEN = secrets.token_urlsafe(32)
+# Device keys are remembered at the first connection and checked at every later one.
+KNOWN_HOSTS_FILE = Path.home() / ".ssh" / "computetorrent_known_hosts"
 TOOLS_DIR = Path(__file__).resolve().parent
 DEVICES_FILE = TOOLS_DIR / "aws_fleet_devices.json"
 DEFAULT_COORDINATOR_URL = "ws://54.252.145.14:8001/ws/seeder"
@@ -95,8 +102,8 @@ def run_ssh_script(ip: str, user: str, script: str, timeout: int = 25) -> tuple[
         return False, "", f"No SSH key found. Save it as {Path.home() / '.ssh' / 'ct-key.pem'}"
     cmd = [
         "ssh",
-        "-o", "StrictHostKeyChecking=no",
-        "-o", "UserKnownHostsFile=/dev/null",
+        "-o", "StrictHostKeyChecking=accept-new",
+        "-o", f'UserKnownHostsFile="{KNOWN_HOSTS_FILE.as_posix()}"',
         "-o", "BatchMode=yes",
         "-o", "ConnectTimeout=6",
         "-o", "LogLevel=ERROR",
@@ -115,6 +122,9 @@ def run_ssh_script(ip: str, user: str, script: str, timeout: int = 25) -> tuple[
         )
         out = (proc.stdout or b"").decode("utf-8", errors="replace")
         err = (proc.stderr or b"").decode("utf-8", errors="replace")
+        if "REMOTE HOST IDENTIFICATION HAS CHANGED" in err or "Host key verification failed" in err:
+            err = (f"The device at {ip} has a different identity than before. If AWS gave this IP to a new "
+                   f"device, run: ssh-keygen -R {ip} -f \"{KNOWN_HOSTS_FILE}\"")
         return proc.returncode == 0, out, err
     except subprocess.TimeoutExpired:
         return False, "", f"SSH timed out after {timeout}s"
@@ -278,6 +288,9 @@ def probe_device(device: dict) -> dict:
 def start_device_provider(device: dict, coordinator_url: str = "", enrollment_code: str = "") -> dict:
     # Encode sensitive code & URL as base64 so shell quoting can never break or leak
     coord_b64 = base64.b64encode(coordinator_url.strip().encode("utf-8")).decode("ascii")
+    # The operator chose this address here, so the device may use it even without TLS.
+    host = urlparse((coordinator_url or DEFAULT_COORDINATOR_URL).strip()).hostname or ""
+    host_b64 = base64.b64encode(host.encode("utf-8")).decode("ascii")
     code_b64 = base64.b64encode(enrollment_code.strip().encode("utf-8")).decode("ascii")
 
     script = f"""
@@ -381,6 +394,7 @@ pkill -f auto_connect_provider.py 2>/dev/null || true
 pkill -f production_seeder.py 2>/dev/null || true
 sleep 1
 export LOCALAPPDATA="$HOME/.local/share"
+export COMPUTETORRENT_PLAINTEXT_COORDINATORS="$(printf '%s' "{host_b64}" | base64 -d)"
 cd "$HOME/Compute_Torrent/08-provider-node/05-desktop-app-shell"
 nohup xvfb-run -a "$HOME/ct-venv/bin/python" -u ~/auto_connect_provider.py > /tmp/provider.log 2>&1 < /dev/null &
 sleep 7
@@ -1649,10 +1663,12 @@ HTML_PAGE = r"""<!DOCTYPE html>
       applyTheme(cur === "dark" ? "light" : "dark");
     });
 
+    const FLEET_TOKEN = "__FLEET_TOKEN__";
+
     async function apiPost(url, payload = {}) {
       const res = await fetch(url, {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: { "Content-Type": "application/json", "X-Fleet-Token": FLEET_TOKEN },
         body: JSON.stringify(payload),
       });
       const data = await res.json();
@@ -1925,7 +1941,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
       if (state.busy) return;
       if (!silent) setBanner("Polling all AWS devices over SSH…", true);
       try {
-        const res = await fetch("/api/status");
+        const res = await fetch("/api/status", { headers: { "X-Fleet-Token": FLEET_TOKEN } });
         const data = await res.json();
         renderCards(data.devices || []);
         lastUpdated.textContent = `Updated ${new Date().toLocaleTimeString()}`;
@@ -2142,33 +2158,23 @@ class PortalHandler(BaseHTTPRequestHandler):
         # Keep daemon console clean
         pass
 
-    def _send_cors_headers(self) -> None:
-        origin = (self.headers.get("Origin") or "").strip()
-        if origin and (
-            origin.startswith("http://localhost:")
-            or origin.startswith("http://127.0.0.1:")
-            or origin.startswith("http://54.252.145.14:")
-            or origin.startswith("https://")
-            or origin.startswith("http://")
-        ):
-            self.send_header("Access-Control-Allow-Origin", origin)
-            self.send_header("Vary", "Origin")
-        else:
-            self.send_header("Access-Control-Allow-Origin", "*")
-        self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-        self.send_header("Access-Control-Allow-Headers", "Content-Type, Authorization")
-        self.send_header("Access-Control-Allow-Private-Network", "true")
-
-    def do_OPTIONS(self) -> None:
-        self.send_response(HTTPStatus.NO_CONTENT)
-        self._send_cors_headers()
-        self.send_header("Content-Length", "0")
-        self.end_headers()
+    def _allowed(self, needs_token: bool = True) -> bool:
+        """Accept only the portal's own page, so that no other website can drive the devices."""
+        # A different Host means that another site's name was pointed at this computer.
+        host_ok = (self.headers.get("Host") or "").lower() in ALLOWED_HOSTS
+        origin = self.headers.get("Origin")
+        origin_ok = origin is None or origin.lower() in {f"http://{name}" for name in ALLOWED_HOSTS}
+        token = (self.headers.get("X-Fleet-Token") or "").encode("utf-8", "replace")
+        token_ok = not needs_token or secrets.compare_digest(token, SESSION_TOKEN.encode("utf-8"))
+        if host_ok and origin_ok and token_ok:
+            return True
+        self.close_connection = True
+        self._send_json({"error": "Open the fleet portal page again; this request did not come from it"}, status=403)
+        return False
 
     def _send_json(self, payload: dict, status: int = 200) -> None:
         body = json.dumps(payload).encode("utf-8")
         self.send_response(status)
-        self._send_cors_headers()
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
@@ -2184,10 +2190,14 @@ class PortalHandler(BaseHTTPRequestHandler):
 
     def do_GET(self) -> None:
         path = urlparse(self.path).path
+        if not self._allowed(needs_token=path not in ("/", "/index.html")):
+            return
         if path in ("/", "/index.html"):
-            body = HTML_PAGE.encode("utf-8")
+            body = HTML_PAGE.replace("__FLEET_TOKEN__", SESSION_TOKEN).encode("utf-8")
             self.send_response(HTTPStatus.OK)
             self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Frame-Options", "DENY")
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)
@@ -2204,6 +2214,8 @@ class PortalHandler(BaseHTTPRequestHandler):
 
     def do_POST(self) -> None:
         path = urlparse(self.path).path
+        if not self._allowed():
+            return
         try:
             body = self._read_json()
         except Exception as exc:

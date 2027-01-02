@@ -50,10 +50,10 @@ echo ========================================================
 echo   ComputeTorrent is now running!
 echo ========================================================
 echo  * Web Portal:       http://localhost:3000
-echo  * Portal Password:  ComputeTorrentAdmin2026!
+echo  * Portal Password:  COMPUTETORRENT_PORTAL_PASSWORD in the .env file
 echo  * Provider URL:     ws://127.0.0.1:8001/ws/seeder
 if defined LAN_IP echo  * LAN Provider URL: ws://%LAN_IP%:8001/ws/seeder
-echo  * Enrollment Token: local-volunteer-join
+echo  * Enrollment Token: COMPUTETORRENT_SEEDER_ENROLLMENT_TOKEN in the .env file
 echo.
 echo You can close this command window anytime without stopping the services.
 echo To stop everything, double-click 'Stop-All.bat'.

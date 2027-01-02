@@ -46,7 +46,8 @@ class CoordinatorTests(unittest.TestCase):
                 def enroll(code):
                     return client.post("/api/seeders/enroll", json=data, headers={"X-Enrollment-Token": code})
                 self.assertEqual(enroll("local-volunteer-join").status_code, 401)
-                self.assertEqual(client.get("/api/provider-update/manifest").status_code, 410)
+                # No update is published here. Providers check signatures of published ones themselves.
+                self.assertEqual(client.get("/api/provider-update/manifest").status_code, 404)
                 result = enroll("fixture-join")
                 self.assertEqual(result.status_code, 200)
                 identity = result.json()

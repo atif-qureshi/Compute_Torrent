@@ -9,7 +9,7 @@ export default async function login(req: NextApiRequest, res: NextApiResponse) {
   try {
     const upstream = await fetch(`${orchestratorApiBase()}/auth/login`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', 'X-CT-Client-Address': req.socket.remoteAddress || '' },
       body: JSON.stringify(req.body ?? {}),
     })
     const data = await upstream.json().catch(() => ({}))

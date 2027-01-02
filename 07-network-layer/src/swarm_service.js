@@ -6,19 +6,49 @@ import { createRelayNode, relayStatus } from "./libp2p_network.js";
 
 const app = express();
 app.use(express.json({ limit: "1mb" }));
-const client = new WebTorrent();
+// Swarms are private: peers come only from the trackers. With the DHT on, WebTorrent waits
+// for a DHT announcement that a private torrent never makes, and seeding never finishes.
+const client = new WebTorrent({ dht: false });
+const SEED_TIMEOUT_MS = 30000;
 const activeSwarms = new Map();
+const pendingSwarms = new Map();
+// Without a listener, one failed torrent would stop the whole service.
+client.on("error", (error) => console.error(`WebTorrent error: ${error.message}`));
 const root = path.resolve(process.env.SWARM_DATA_DIR || "/data");
 const trackers = (process.env.WEBTORRENT_TRACKERS || "wss://tracker.openwebtorrent.com,wss://tracker.webtorrent.dev")
   .split(",").map((value) => value.trim()).filter(Boolean);
 const relayPort = Number(process.env.LIBP2P_PORT || 9100);
 const relayHost = process.env.LIBP2P_ADVERTISE_HOST || "127.0.0.1";
+
+function seedSwarm(taskId, filePaths) {
+  // Two requests for one task share the same seeding work.
+  if (pendingSwarms.has(taskId)) return pendingSwarms.get(taskId);
+  const seeding = new Promise((resolve, reject) => {
+    const torrent = client.seed(filePaths, { private: true, announce: trackers }, (ready) => {
+      clearTimeout(timer);
+      activeSwarms.set(taskId, ready);
+      resolve(ready);
+    });
+    const fail = (error) => {
+      clearTimeout(timer);
+      reject(error);
+    };
+    const timer = setTimeout(() => {
+      torrent.destroy();
+      fail(new Error("Seeding timed out"));
+    }, SEED_TIMEOUT_MS);
+    torrent.on("error", fail);
+  }).finally(() => pendingSwarms.delete(taskId));
+  pendingSwarms.set(taskId, seeding);
+  return seeding;
+}
+
 const safeKey = (value) => typeof value === "string" && /^[A-Za-z0-9._-]{1,140}$/.test(value);
 
 const relay = await createRelayNode({ port: relayPort, advertiseHost: relayHost });
 console.log(`ComputeTorrent LAN DHT/relay: ${relay.address}`);
 
-app.post("/create-swarm", (req, res) => {
+app.post("/create-swarm", async (req, res) => {
   const { task_id, files } = req.body || {};
   if (!safeKey(task_id) || !Array.isArray(files) || files.length === 0 || files.length > 64) {
     return res.status(400).json({ error: "Valid task_id and one to 64 relative file paths are required" });
@@ -34,17 +64,23 @@ app.post("/create-swarm", (req, res) => {
   }
   const old = activeSwarms.get(task_id);
   if (old) return res.json({ task_id, swarm_id: old.infoHash, magnet_uri: old.magnetURI });
-  client.seed(filePaths, { private: true, announce: trackers }, (torrent) => {
-    activeSwarms.set(task_id, torrent);
+  try {
+    const torrent = await seedSwarm(task_id, filePaths);
     res.json({ task_id, swarm_id: torrent.infoHash, infohash: torrent.infoHash, magnet_uri: torrent.magnetURI });
-  });
+  } catch (error) {
+    console.error(`Could not seed ${task_id}: ${error.message}`);
+    res.status(503).json({ error: `Could not seed the swarm: ${error.message}` });
+  }
 });
 
 app.post("/teardown-swarm", (req, res) => {
   const { task_id } = req.body || {};
   const torrent = activeSwarms.get(task_id);
   if (!torrent) return res.status(404).json({ error: "Swarm not found" });
-  torrent.destroy(() => { activeSwarms.delete(task_id); res.json({ task_id, status: "torn_down" }); });
+  activeSwarms.delete(task_id);
+  // Files with equal content share one torrent. Stop it when its last task ends.
+  if ([...activeSwarms.values()].includes(torrent)) return res.json({ task_id, status: "torn_down" });
+  torrent.destroy(() => res.json({ task_id, status: "torn_down" }));
 });
 
 app.get("/swarm-status/:task_id", (req, res) => {

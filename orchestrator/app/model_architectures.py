@@ -44,35 +44,28 @@ def validate_checkpoint_weights(siblings: Any, repo_name: str = "model") -> dict
         if str(s.get("rfilename", "")).endswith(".safetensors")
         and isinstance(s.get("size"), int) and not isinstance(s.get("size"), bool) and s["size"] > 0
     ]
-    bin_files = [
-        (str(s["rfilename"]), int(s["size"]))
-        for s in items
-        if str(s.get("rfilename", "")).endswith(".bin")
-        and isinstance(s.get("size"), int) and not isinstance(s.get("size"), bool) and s["size"] > 0
-    ]
     if st_files:
         return {
             "weight_format": "safetensors",
             "weight_file_count": len(st_files),
             "weights_bytes": sum(sz for _, sz in st_files),
         }
-    if bin_files:
-        return {
-            "weight_format": "pytorch_bin",
-            "weight_file_count": len(bin_files),
-            "weights_bytes": sum(sz for _, sz in bin_files),
-        }
+    if any(str(s.get("rfilename", "")).endswith((".bin", ".pt", ".pth", ".ckpt")) for s in items):
+        raise ValueError(
+            f"Model '{repo_name}' only has pickle weights (.bin/.pt). Loading those can run hidden code on "
+            "provider computers, so only .safetensors models are accepted"
+        )
     names = [str(s.get("rfilename", "")).lower() for s in items]
     if any(n.endswith(".gguf") for n in names):
         raise ValueError(
-            f"Model '{repo_name}' only contains GGUF weights; Petals requires unquantized .safetensors or .bin checkpoint weights"
+            f"Model '{repo_name}' only contains GGUF weights; Petals requires unquantized .safetensors checkpoint weights"
         )
     if any(n.endswith(".onnx") for n in names):
         raise ValueError(
-            f"Model '{repo_name}' only contains ONNX weights; Petals requires .safetensors or .bin checkpoint weights"
+            f"Model '{repo_name}' only contains ONNX weights; Petals requires .safetensors checkpoint weights"
         )
     raise ValueError(
-        f"Model '{repo_name}' does not expose any non-empty .safetensors or .bin checkpoint weight files"
+        f"Model '{repo_name}' does not expose any non-empty .safetensors checkpoint weight files"
     )
 
 

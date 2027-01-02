@@ -24,11 +24,12 @@ CATALOG = {
     "bigscience/bloomz-560m": {"layers": 24, "hidden_size": 1024, "parameters": 559214592, "label": "BLOOMZ 560M · Recommended Q&A"},
     "TinyLlama/TinyLlama-1.1B-Chat-v1.0": {"layers": 22, "hidden_size": 2048, "parameters": 1100048384, "label": "TinyLlama 1.1B Chat · High accuracy"},
     "HuggingFaceTB/SmolLM-1.7B": {"layers": 24, "hidden_size": 2048, "parameters": 1711376384, "label": "SmolLM 1.7B · Llama · 2 safetensors shards"},
-    "openlm-research/open_llama_3b_v2": {"layers": 26, "hidden_size": 3200, "parameters": 3426473600, "label": "OpenLLaMA 3B v2 · Llama 3B (26 layers)"},
     "bigscience/bloom-7b1": {"layers": 30, "hidden_size": 4096, "parameters": 7069016064, "label": "BLOOM 7.1B · Sharded (2 shards, 8GB+ gateway)"},
 }
 PETALS_NETWORK_REVISION = 2
 PETALS_CAPACITY_PROTOCOL = 2
+# How long POST /jobs waits for the result; profiling goes on in the background after that.
+SUBMIT_WAIT_SECONDS = 5.0
 
 
 def parse_manifest(content, format="json", extra_catalog: Optional[Dict[str, dict]] = None):
@@ -923,7 +924,10 @@ class Store:
         with self.db() as db:
             db.execute("CREATE TABLE IF NOT EXISTS jobs (id TEXT PRIMARY KEY, body TEXT NOT NULL)")
             db.execute("CREATE TABLE IF NOT EXISTS optimizer_calibration (key TEXT PRIMARY KEY, body TEXT NOT NULL)")
-        for job in self.all():
+        with self.db() as db:
+            unfinished = db.execute("SELECT body FROM jobs WHERE json_extract(body, '$.status') "
+                                    "NOT IN ('completed', 'failed', 'cancelled')").fetchall()
+        for job in (json.loads(row[0]) for row in unfinished):
             if job["status"] not in {"completed", "failed", "cancelled"}:
                 job.update(status="failed", error="Coordinator restarted; resubmit to allocate fresh peer sessions")
                 self.save(job)
@@ -937,9 +941,15 @@ class Store:
         with self.db() as db:
             db.execute("INSERT OR REPLACE INTO jobs VALUES (?, ?)", (job["id"], json.dumps(job)))
 
-    def all(self):
+    def all(self, owners=None):
+        """The latest 100 jobs: of everybody, or only of these owners (None: no owner)."""
+        where, values = "", []
+        if owners is not None:
+            owner = "json_extract(body, '$.owner_user_id')"
+            values = [name for name in owners if name is not None]
+            where = f"WHERE ({owner} IN ({', '.join('?' * len(values))}){f' OR {owner} IS NULL' if None in owners else ''})"
         with self.db() as db:
-            rows = db.execute("SELECT body FROM jobs ORDER BY rowid DESC LIMIT 100").fetchall()
+            rows = db.execute(f"SELECT body FROM jobs {where} ORDER BY rowid DESC LIMIT 100", values).fetchall()
         return [self.settle_stages(json.loads(r[0])) for r in rows]
 
     def arrivals(self, limit=2000):
@@ -1059,6 +1069,8 @@ def install(app, manager, get_user_models=None, get_node_owner=None, event_cb=No
     router = APIRouter(prefix="/api/distributed")
     store = Store(Path(os.getenv("COMPUTETORRENT_JOB_DATA", "runtime/distributed")) / "jobs.sqlite3")
     running = {}
+    preparing = {}  # Jobs being resolved, profiled or planned, by ID.
+    submissions = set()
     scheduler = RequestScheduler()
     pool_manager = ModelPoolManager(
         idle_ttl_seconds=float(os.getenv("COMPUTETORRENT_POOL_IDLE_TTL", "300"))
@@ -1414,17 +1426,20 @@ def install(app, manager, get_user_models=None, get_node_owner=None, event_cb=No
             "pools": pool_manager.snapshot(),
         }
 
-    def _owns_job(principal, job_obj: dict) -> bool:
+    def _job_owners(principal):
+        """Whose jobs this caller may see; None means everybody's."""
         if not principal:
-            return True
-        if principal.is_operator:
-            return job_obj.get("owner_user_id") in {None, "web-portal", "operator"}
-        return job_obj.get("owner_user_id") == principal.user_id
+            return None
+        return {None, "web-portal", "operator"} if principal.is_operator else {principal.user_id}
+
+    def _owns_job(principal, job_obj: dict) -> bool:
+        owners = _job_owners(principal)
+        return owners is None or job_obj.get("owner_user_id") in owners
 
     @router.get("/jobs")
     async def jobs(request: Request):
         principal = _principal(request)
-        return [j for j in store.all() if _owns_job(principal, j)]
+        return store.all(_job_owners(principal))
 
     @router.get("/jobs/{id}")
     async def job(id: str, request: Request):
@@ -2785,6 +2800,29 @@ def install(app, manager, get_user_models=None, get_node_owner=None, event_cb=No
         running[job["id"]] = asyncio.create_task(run(job, extra_catalog=extra_catalog, preplanned=(plan, decision)))
         return True, 0.0
 
+    async def _prepare_cancellable(job, extra_catalog):
+        """Resolve and profile as a task that DELETE /jobs/{id} can stop."""
+        entry = preparing[job["id"]]
+        entry["task"] = asyncio.create_task(_prepare_job_inputs(job, extra_catalog))
+        try:
+            return await entry["task"]
+        except asyncio.CancelledError:
+            if not entry["cancelled"]:
+                raise
+            return None
+
+    async def _stop_if_cancelled(job):
+        """True when the job was cancelled while it was prepared; stops its run if one started."""
+        if not preparing[job["id"]]["cancelled"]:
+            return False
+        scheduler.cancel_queued(job["id"])
+        if job["id"] in running:
+            await asyncio.sleep(0)  # Let run() begin, so that it also cleans up.
+            running[job["id"]].cancel()
+        job.update(status="cancelled", error="Stopped by operator")
+        store.save(job)
+        return True
+
     async def _drain_queue():
         # The completion callback and periodic reconciler can both wake this.
         async with queue_drain_lock:
@@ -2796,66 +2834,79 @@ def install(app, manager, get_user_models=None, get_node_owner=None, event_cb=No
                     queued_job = item["job"]
                     if queued_job.get("status") == "cancelled":
                         continue
-                # Prepare/profile outside dispatch_lock
+                    preparing[queued_job["id"]] = {"job": queued_job, "task": None, "cancelled": False}
                 try:
-                    resolved_spec = item.get("resolved_spec") or await _prepare_job_inputs(queued_job, item.get("extra_catalog"))
-                    item["resolved_spec"] = resolved_spec
-                except Exception as exc:
-                    queued_job.update(status="failed", error=str(exc)[:1000])
-                    queued_job.pop("queue_position", None)
-                    queued_job.pop("estimated_wait_seconds", None)
-                    queued_job.pop("queue_reason", None)
-                    store.save(queued_job)
-                    _emit("ERROR", "task", f"Distributed job {queued_job['id'][:10]} failed: {str(exc)[:300]}", task_id=queued_job["id"])
-                    continue
-                async with dispatch_lock:
-                    if queued_job.get("status") == "cancelled":
-                        continue
-                    try:
-                        dispatched, est_wait = await _try_dispatch_job(
-                            queued_job, item.get("extra_catalog"), resolved_spec=resolved_spec
-                        )
-                    except Exception as exc:
-                        queued_job.update(status="failed", error=str(exc)[:1000])
-                        queued_job.pop("queue_position", None)
-                        queued_job.pop("estimated_wait_seconds", None)
-                        queued_job.pop("queue_reason", None)
-                        store.save(queued_job)
-                        _emit("ERROR", "task", f"Distributed job {queued_job['id'][:10]} failed: {str(exc)[:300]}", task_id=queued_job["id"])
-                        continue
-                    if not dispatched:
-                        queued_job["status"] = "queued"
-                        queued_job["estimated_wait_seconds"] = est_wait
-                        store.save(queued_job)
-                        scheduler.requeue_front(item)
+                    if not await _dispatch_queued(item):
                         break
+                finally:
+                    preparing.pop(queued_job["id"], None)
 
-    async def _submit_or_queue(job, extra_catalog):
-        try:
-            resolved_spec = await _prepare_job_inputs(job, extra_catalog)
-        except Exception as exc:
+    async def _dispatch_queued(item):
+        """Start one request taken from the queue; False when it must wait again."""
+        job = item["job"]
+
+        def fail(exc):
             job.update(status="failed", error=str(exc)[:1000])
+            for field in ("queue_position", "estimated_wait_seconds", "queue_reason"):
+                job.pop(field, None)
             store.save(job)
             _emit("ERROR", "task", f"Distributed job {job['id'][:10]} failed: {str(exc)[:300]}", task_id=job["id"])
-            return job
+            return True
+
+        # Prepare/profile outside dispatch_lock
+        try:
+            item["resolved_spec"] = item.get("resolved_spec") or await _prepare_cancellable(job, item.get("extra_catalog"))
+        except Exception as exc:
+            return await _stop_if_cancelled(job) or fail(exc)
         async with dispatch_lock:
+            if await _stop_if_cancelled(job):
+                return True
             try:
                 dispatched, est_wait = await _try_dispatch_job(
-                    job, extra_catalog, resolved_spec=resolved_spec
-                )
+                    job, item.get("extra_catalog"), resolved_spec=item["resolved_spec"])
             except Exception as exc:
+                return await _stop_if_cancelled(job) or fail(exc)
+            if await _stop_if_cancelled(job):
+                return True
+            if not dispatched:
+                job.update(status="queued", estimated_wait_seconds=est_wait)
+                store.save(job)
+                scheduler.requeue_front(item)
+            return dispatched
+
+    async def _submit_or_queue(job, extra_catalog):
+        """Start a job. Long preparation continues after the answer, which then shows its state."""
+        preparing[job["id"]] = {"job": job, "task": None, "cancelled": False}
+        task = asyncio.create_task(_prepare_and_dispatch(job, extra_catalog))
+        submissions.add(task)
+        task.add_done_callback(submissions.discard)
+        await asyncio.wait({task}, timeout=SUBMIT_WAIT_SECONDS)
+        return task.result() if task.done() else dict(job)
+
+    async def _prepare_and_dispatch(job, extra_catalog):
+        try:
+            resolved_spec = await _prepare_cancellable(job, extra_catalog)
+            async with dispatch_lock:
+                if await _stop_if_cancelled(job):
+                    return job
+                dispatched, est_wait = await _try_dispatch_job(job, extra_catalog, resolved_spec=resolved_spec)
+                if await _stop_if_cancelled(job):
+                    return job
+                if not dispatched:
+                    pos = scheduler.enqueue({"job": job, "extra_catalog": extra_catalog, "resolved_spec": resolved_spec})
+                    reason = job.get("queue_reason") or "Waiting for eligible providers to become available"
+                    job.update(status="queued", queue_position=pos, estimated_wait_seconds=est_wait)
+                    job.setdefault("gateway_log_tail", []).append(f"[scheduler] Queued at position #{pos}: {reason}")
+                    store.save(job)
+                    _emit("INFO", "task", f"Queued distributed job {job['id'][:10]} (position #{pos}, est. wait {est_wait:.1f}s): {reason}", task_id=job["id"])
+        except Exception as exc:
+            if not await _stop_if_cancelled(job):
                 job.update(status="failed", error=str(exc)[:1000])
                 store.save(job)
                 _emit("ERROR", "task", f"Distributed job {job['id'][:10]} failed: {str(exc)[:300]}", task_id=job["id"])
-                return job
-            if not dispatched:
-                pos = scheduler.enqueue({"job": job, "extra_catalog": extra_catalog, "resolved_spec": resolved_spec})
-                reason = job.get("queue_reason") or "Waiting for eligible providers to become available"
-                job.update(status="queued", queue_position=pos, estimated_wait_seconds=est_wait)
-                job.setdefault("gateway_log_tail", []).append(f"[scheduler] Queued at position #{pos}: {reason}")
-                store.save(job)
-                _emit("INFO", "task", f"Queued distributed job {job['id'][:10]} (position #{pos}, est. wait {est_wait:.1f}s): {reason}", task_id=job["id"])
-            return job
+        finally:
+            preparing.pop(job["id"], None)
+        return job
 
     async def _run_full_preflight(spec, extra_catalog, combined_catalog):
         """Run complete pre-submit preflight: access, config/adapter/dtype, weights/shards, and cluster hardware."""
@@ -3003,7 +3054,17 @@ def install(app, manager, get_user_models=None, get_node_owner=None, event_cb=No
             return {"id": id, "status": "cancelled"}
         if id in running:
             running[id].cancel()
-        return {"id": id, "status": "cancelling" if id in running else job["status"]}
+            return {"id": id, "status": "cancelling"}
+        entry = preparing.get(id)
+        if entry is not None:
+            entry["cancelled"] = True
+            if entry["task"] is not None:
+                entry["task"].cancel()
+            entry["job"].update(status="cancelled", error="Stopped by operator")
+            store.save(entry["job"])
+            _emit("WARNING", "task", f"Cancelled job {id[:10]} while it was being prepared", task_id=id)
+            return {"id": id, "status": "cancelled"}
+        return {"id": id, "status": job["status"]}
 
     async def _cleanup_idle_pools():
         sender = getattr(manager, "send_to_seeder", None)

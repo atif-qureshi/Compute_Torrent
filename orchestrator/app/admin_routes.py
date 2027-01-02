@@ -5,16 +5,19 @@ from datetime import datetime
 import hmac
 import ipaddress
 import json
+import math
 import os
 import time
 import urllib.request
 import uuid
 from typing import Any, Callable, Dict, Optional
 
+from sqlalchemy.orm.attributes import flag_modified
 from fastapi import APIRouter, HTTPException, Request, WebSocket, WebSocketDisconnect
 from pydantic import BaseModel
 from sqlalchemy import text
 
+from rate_limit import LoginGuard, client_address
 from auth import (
     ADMIN_JWT_TTL_SECONDS,
     Principal,
@@ -45,6 +48,9 @@ def _admin_credentials_configured() -> bool:
         os.getenv("COMPUTETORRENT_ADMIN_PASSWORD_HASH", "").strip()
         or os.getenv("COMPUTETORRENT_ADMIN_PASSWORD", "").strip()
     )
+
+
+admin_login_guard = LoginGuard()
 
 
 def _verify_admin_credentials(email: str, password: str) -> Optional[dict]:
@@ -705,13 +711,21 @@ def install_admin(app, deps: Dict[str, Any]) -> AdminTelemetryHub:
     router = APIRouter(prefix="/api/admin")
 
     @router.post("/login")
-    async def admin_login(payload: AdminLoginRequest):
+    async def admin_login(payload: AdminLoginRequest, request: Request):
         if not _admin_credentials_configured():
             raise HTTPException(status_code=503, detail="Admin authentication is not configured on the backend")
-        matched = _verify_admin_credentials(payload.email, payload.password)
+        account = payload.email.strip().lower()[:160]
+        address = client_address(request)
+        wait_s = admin_login_guard.retry_after(account, address)
+        if wait_s:
+            raise HTTPException(status_code=429, detail=f"Too many failed sign-in attempts. Try again in {math.ceil(wait_s / 60)} minute(s).",
+                                headers={"Retry-After": str(wait_s)})
+        matched = await asyncio.to_thread(_verify_admin_credentials, account, payload.password[:1024])
         if not matched:
-            hub.emit("WARNING", "admin", f"Failed admin login attempt for {payload.email.strip().lower()}")
+            admin_login_guard.fail(account, address)
+            hub.emit("WARNING", "admin", f"Failed admin login attempt for {account}")
             raise HTTPException(status_code=401, detail="Invalid administrator email or password")
+        admin_login_guard.succeed(account, address)
         token, exp = create_admin_token(matched["email"], matched["name"], scope="admin", ttl_seconds=ADMIN_JWT_TTL_SECONDS)
         hub.emit("INFO", "admin", f"Administrator signed in ({matched['email']})")
         return {
@@ -932,7 +946,7 @@ def install_admin(app, deps: Dict[str, Any]) -> AdminTelemetryHub:
                             c["providers"] = []
                             c.pop("failure_reason", None)
                             c.pop("replica_results", None)
-                    t.chunks = chunks
+                    flag_modified(t, "chunks")
                     t.status = "pending"
                     t.result = None
                     t.completed_at = None

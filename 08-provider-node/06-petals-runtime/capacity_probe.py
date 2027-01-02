@@ -20,7 +20,8 @@ def measure(request):
     from petals.server.block_utils import get_block_size
     from petals.server.throughput import measure_compute_rps
     from petals.utils.convert_block import QuantType
-    from model_adapter import inspect_distributed_config, limit_vram, weight_format
+    from model_adapter import inspect_distributed_config, limit_vram, refuse_pickle_weights, weight_format
+    refuse_pickle_weights()
     spec, device = request["spec"], request["device"]
     if device not in {"cpu", "cuda"}:
         raise ValueError("Unsupported capacity-probe device")

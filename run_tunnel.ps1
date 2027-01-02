@@ -51,7 +51,7 @@ if ($url) {
     Write-Host "Steps on the other PC / laptop:" -ForegroundColor White
     Write-Host "  1. Open ComputeTorrent_Seeder.exe" -ForegroundColor White
     Write-Host "  2. In 'Coordinator Address', paste: $url" -ForegroundColor White
-    Write-Host "  3. In 'Provider join code', type:   local-volunteer-join" -ForegroundColor White
+    Write-Host "  3. In 'Provider join code', type the COMPUTETORRENT_SEEDER_ENROLLMENT_TOKEN from .env" -ForegroundColor White
     Write-Host "  4. Click 'Connect'!" -ForegroundColor Green
     Write-Host ""
     Write-Host "(Keep this window OPEN while testing. Press Ctrl+C to stop.)" -ForegroundColor Gray

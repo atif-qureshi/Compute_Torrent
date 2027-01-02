@@ -146,7 +146,7 @@ class ProviderViewTests(unittest.TestCase):
         old,new=methods(baseline),methods(current)
         for name in ['check_for_update','_set_update_ui','_show_progress_banner','_hide_progress_banner','_update_progress','update_clicked','start_connection','disconnect_provider','toggle_pause','save_settings']:
             self.assertEqual(old[name],new[name],name)
-        for file in ['production_seeder.py','provider_views.py']:
+        for file in ['production_seeder.py','provider_views.py','petals_control.py','provider_update.py','release_key.py','rent_limits.py','seeder.spec']:
             self.assertEqual((ROOT/'08-provider-node/05-desktop-app-shell'/file).read_bytes(),(ROOT/'desktop/05-desktop-app-shell'/file).read_bytes())
 
 if __name__=='__main__':unittest.main()

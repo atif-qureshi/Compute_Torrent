@@ -19,8 +19,8 @@ HOW TO RUN:
      (Already pre-filled by default)
    
    - One-Time Enrollment Code:
-     local-volunteer-join
-     (Already pre-filled by default)
+     Ask the operator, or copy your personal Node API Token
+     from the website (Access & Download Hub).
 
 3. Click "Connect & Join Compute Network".
 

@@ -9,7 +9,9 @@ if (action !== "download" || !magnet?.startsWith("magnet:?xt=urn:btih:") || !des
 }
 const dir = path.resolve(destination);
 await fs.mkdir(dir, { recursive: true });
-const client = new WebTorrent();
+// Assignments are private swarms, so peers come only from the trackers in the magnet link.
+const client = new WebTorrent({ dht: false });
+client.on("error", (error) => { console.error(error.message); process.exit(4); });
 const timer = setTimeout(() => { console.error("WebTorrent download timed out"); client.destroy(() => process.exit(3)); }, 1800000);
 client.add(magnet, { path: dir }, (torrent) => {
   torrent.on("download", () => process.stderr.write(`${Math.round(torrent.progress * 100)}% ${torrent.downloadSpeed}\n`));

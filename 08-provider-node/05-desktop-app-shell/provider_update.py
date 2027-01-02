@@ -5,6 +5,10 @@ Fetches release metadata and installer binary from the coordinator HTTP API:
   GET /api/provider-update/manifest  -> JSON {version, filename, sha256, size, notes?, built_at?}
   GET /api/provider-update/download  -> raw EXE bytes (supports HTTP Range resume)
 
+Security: the coordinator only transports updates. Every manifest must carry a release
+signed with the key in release_key.py, and the version, size and SHA-256 used here come from
+that signed release. A changed coordinator or network can block an update but not replace it.
+
 Features:
 - Accurate version + running-binary SHA-256 comparison (handles date/tag changes and hotfix rebuilds)
 - Chunked download with automatic HTTP Range resume & retries on transient network drops
@@ -15,6 +19,7 @@ Features:
 """
 from __future__ import annotations
 
+import base64
 import hashlib
 import json
 import os
@@ -28,9 +33,76 @@ from functools import lru_cache
 from pathlib import Path
 from urllib.parse import urlsplit
 
+import release_key
+
 MAX_MANIFEST = 65536               # 64 KiB max JSON
 MAX_PACKAGE = 600 * 1024 * 1024    # 600 MiB max installer
 _CHUNK_BYTES = 512 * 1024          # 512 KiB streaming chunks
+RELEASE_SCHEMA = 1
+RELEASE_PLATFORM = "windows-x64"
+_CLOCK_SKEW_SECONDS = 24 * 60 * 60
+
+
+class UpdateNotTrusted(ValueError):
+    """The update is not a valid release signed by the ComputeTorrent operator."""
+
+
+def signed_bytes(release: dict) -> bytes:
+    """The exact bytes that the release signature covers."""
+    return json.dumps(release, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")
+
+
+def verify_release(envelope, now: float | None = None) -> dict:
+    """Return the signed release, or raise UpdateNotTrusted."""
+    if not release_key.RELEASE_PUBLIC_KEY:
+        raise UpdateNotTrusted("This build has no release key, so it cannot install updates")
+    if not isinstance(envelope, dict) or not isinstance(envelope.get("release"), dict) \
+            or not isinstance(envelope.get("signature"), str):
+        raise UpdateNotTrusted("The update is not signed")
+    release = envelope["release"]
+    from cryptography.exceptions import InvalidSignature
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+    try:
+        key = Ed25519PublicKey.from_public_bytes(bytes.fromhex(release_key.RELEASE_PUBLIC_KEY))
+        key.verify(base64.b64decode(envelope["signature"], validate=True), signed_bytes(release))
+    except (InvalidSignature, ValueError, TypeError) as exc:
+        raise UpdateNotTrusted("The update signature is not valid") from exc
+    if release.get("schema") != RELEASE_SCHEMA or release.get("platform") != RELEASE_PLATFORM:
+        raise UpdateNotTrusted("The signed update is for another platform or app version")
+    numbers = [release.get(field) for field in ("sequence", "issued", "expires")]
+    if any(isinstance(n, bool) or not isinstance(n, int) or n <= 0 for n in numbers):
+        raise UpdateNotTrusted("The signed update has invalid dates or sequence")
+    now = time.time() if now is None else now
+    if release["issued"] > now + _CLOCK_SKEW_SECONDS:
+        raise UpdateNotTrusted("The signed update is dated in the future; check this PC's clock")
+    if release["expires"] < now:
+        raise UpdateNotTrusted("The signed update has expired; the operator must sign it again")
+    return release
+
+
+def trusted_manifest(manifest: dict) -> dict:
+    """Verify a manifest and take every security-relevant field from the signed release."""
+    if not isinstance(manifest, dict):
+        raise ValueError("Update manifest must be a JSON object")
+    release = verify_release(manifest.get("signed_release"))
+    return validate_manifest({**manifest, **{field: release.get(field) for field in
+                                             ("version", "filename", "sha256", "size")}})
+
+
+def _accept_sequence(folder: Path, manifest: dict) -> None:
+    """Refuse a release that is older than one this PC already accepted."""
+    state_path = folder / "release-state.json"
+    release = manifest["signed_release"]["release"]
+    try:
+        state = json.loads(state_path.read_text(encoding="utf-8"))
+        known, known_sha = int(state["sequence"]), str(state["sha256"])
+    except (OSError, ValueError, KeyError, TypeError):
+        known, known_sha = 0, ""
+    if release["sequence"] < known or (release["sequence"] == known and known_sha != manifest["sha256"]):
+        raise UpdateNotTrusted("The update is older than one this PC already accepted")
+    temporary = state_path.with_suffix(".tmp")
+    temporary.write_text(json.dumps({"sequence": release["sequence"], "sha256": manifest["sha256"]}), encoding="utf-8")
+    temporary.replace(state_path)
 
 
 def restart_environment():
@@ -192,7 +264,7 @@ def evaluate_manifest(
     force: bool = False,
 ):
     """Validate a manifest pushed over WebSocket and return (clean_manifest, http_base, is_newer)."""
-    clean = validate_manifest(manifest)
+    clean = trusted_manifest(manifest)
     base = _http_base(coordinator_url)
     newer = is_update_available(clean, current_build, current_exe_sha256=current_exe_sha256, force=force)
     return clean, base, newer
@@ -238,7 +310,7 @@ def check_update(
     except json.JSONDecodeError as e:
         raise ValueError(f"Invalid update manifest JSON: {e}") from e
 
-    manifest = validate_manifest(parsed)
+    manifest = trusted_manifest(parsed)
     is_newer = is_update_available(
         manifest,
         current_build,
@@ -277,13 +349,14 @@ def stage_update(
     Returns:
         (Path to staged .exe, manifest_dict)
     """
-    clean = validate_manifest(manifest)
+    clean = trusted_manifest(manifest)
     filename = clean["filename"]
     expected_sha256 = clean["sha256"]
     expected_size = clean["size"]
 
     folder = Path(data_dir) / "updates"
     folder.mkdir(parents=True, exist_ok=True)
+    _accept_sequence(folder, clean)
     partial = folder / f"{filename}.{expected_sha256[:12]}.partial"
     staged = folder / f"{filename}.{expected_sha256[:12]}.staged.exe"
 
@@ -400,10 +473,13 @@ def read_last_update_notice(data_dir) -> dict | None:
     return data if isinstance(data, dict) else None
 
 
+SOURCE_UPDATE_HELP = "This app runs from source code. Update it with: git pull"
+
+
 def restart_with_update(staged, data_dir, *, current_build: str = ""):
     """Replace the installed executable (with backup & SHA-256 verification) and relaunch cleanly."""
     path, raw_manifest = staged
-    manifest = validate_manifest(raw_manifest)
+    manifest = trusted_manifest(raw_manifest)
     path = Path(path)
     if not path.is_file():
         raise ValueError("Staged update package not found")
@@ -412,8 +488,9 @@ def restart_with_update(staged, data_dir, *, current_build: str = ""):
     if _file_sha256(path) != expected_sha256:
         raise ValueError("Staged installer SHA256 mismatch — file may have been corrupted")
 
-    is_frozen = getattr(sys, "frozen", False)
-    target = Path(sys.executable).resolve() if is_frozen else None
+    if not getattr(sys, "frozen", False):
+        raise RuntimeError(SOURCE_UPDATE_HELP)
+    target = Path(sys.executable).resolve()
 
     updates_dir = Path(data_dir) / "updates"
     updates_dir.mkdir(parents=True, exist_ok=True)
@@ -423,12 +500,11 @@ def restart_with_update(staged, data_dir, *, current_build: str = ""):
     flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
     clean_env = restart_environment()
 
-    if is_frozen and target and target.is_file():
-        dest_dir = str(target.parent)
-        wait_pids = ",".join(str(p) for p in _pids_to_wait_for(target))
-        new_version = manifest["version"]
-        script.write_text(
-            r'''param(
+    dest_dir = str(target.parent)
+    wait_pids = ",".join(str(p) for p in _pids_to_wait_for(target))
+    new_version = manifest["version"]
+    script.write_text(
+        r'''param(
     [string]$WaitPids,
     [string]$Source,
     [string]$Destination,
@@ -520,66 +596,21 @@ $env:PYINSTALLER_RESET_ENVIRONMENT = "1"
 Write-Log "Relaunching $Destination"
 Start-Process -FilePath $Destination -WorkingDirectory $WorkDir
 ''',
-            encoding="utf-8",
-        )
-        subprocess.Popen(
-            [
-                "powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass",
-                "-File", str(script),
-                "-WaitPids", wait_pids,
-                "-Source", str(path.resolve()),
-                "-Destination", str(target),
-                "-WorkDir", dest_dir,
-                "-ExpectedSha256", expected_sha256,
-                "-Version", new_version,
-                "-LogPath", str(log_path.resolve()),
-                "-ResultPath", str(result_path.resolve()),
-            ],
-            env=clean_env,
-            creationflags=flags,
-        )
-    else:
-        # Running from source: update version string and relaunch Run-Provider.bat if present
-        new_version = manifest["version"]
-        root_dir = Path(__file__).resolve().parents[2]
-        for p in [
-            root_dir / "desktop" / "05-desktop-app-shell" / "petals_control.py",
-            root_dir / "08-provider-node" / "05-desktop-app-shell" / "petals_control.py",
-        ]:
-            if p.is_file():
-                try:
-                    text = p.read_text(encoding="utf-8")
-                    text = re.sub(r'PROVIDER_BUILD\s*=\s*"[^"]+"', f'PROVIDER_BUILD = "{new_version}"', text)
-                    p.write_text(text, encoding="utf-8")
-                except Exception:
-                    pass
-        bat_path = root_dir / "Run-Provider.bat"
-        if bat_path.is_file():
-            script.write_text(
-                r'''param([int]$OldPid, [string]$BatPath)
-$ErrorActionPreference = 'Stop'
-while (Get-Process -Id $OldPid -ErrorAction SilentlyContinue) { Start-Sleep -Milliseconds 500 }
-Remove-Item Env:\_MEIPASS* -ErrorAction SilentlyContinue
-Remove-Item Env:\_PYI_* -ErrorAction SilentlyContinue
-Remove-Item Env:\PYI_* -ErrorAction SilentlyContinue
-$env:PYINSTALLER_RESET_ENVIRONMENT = "1"
-Start-Process -FilePath "cmd.exe" -ArgumentList "/c", "`"$BatPath`"" -WorkingDirectory (Split-Path $BatPath)
-''',
-                encoding="utf-8",
-            )
-            subprocess.Popen(
-                [
-                    "powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass",
-                    "-File", str(script),
-                    "-OldPid", str(os.getpid()),
-                    "-BatPath", str(bat_path.resolve()),
-                ],
-                env=clean_env,
-                creationflags=flags,
-            )
-        else:
-            subprocess.Popen(
-                [str(path.resolve())],
-                env=clean_env,
-                creationflags=getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0),
-            )
+        encoding="utf-8",
+    )
+    subprocess.Popen(
+        [
+            "powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass",
+            "-File", str(script),
+            "-WaitPids", wait_pids,
+            "-Source", str(path.resolve()),
+            "-Destination", str(target),
+            "-WorkDir", dest_dir,
+            "-ExpectedSha256", expected_sha256,
+            "-Version", new_version,
+            "-LogPath", str(log_path.resolve()),
+            "-ResultPath", str(result_path.resolve()),
+        ],
+        env=clean_env,
+        creationflags=flags,
+    )

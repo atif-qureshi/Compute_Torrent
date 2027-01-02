@@ -32,8 +32,21 @@ signalling; Petals uses its own Hivemind DHT for model-layer routing.
 | DHT discovery and routed hidden states | Private upstream Hivemind DHT and Petals remote sequences |
 | Per-session KV cache | Upstream Petals inference sessions |
 | Client-side tokenizer and output head | Gateway generation client |
-| Throughput-driven balancing and fast churn recovery | Not yet measured or implemented by the coordinator; a lost peer fails the job and requires resubmission |
-| Quantized serving | The pilot uses FP32 with no tensor compression so local replay is comparable |
+| Throughput-driven balancing | Providers are measured (`capacity_probe.py`); placement and routing use the Sun et al. planners (`sun_optimizer.py`, `sun_milp.py`), and persistent pools are rebalanced when providers join |
+| Recovery from lost servers (NeurIPS paper, Algorithm 1) | `generate_job.py` keeps the sent inputs and replays them to a replacement provider; see `test_stage_recovery.py` |
+| Quantized serving and compressed hidden states | GPU weights float32, float16, int8 or nf4 (`COMPUTETORRENT_GPU_WEIGHTS`); hidden states float16 or 8-bit (`COMPUTETORRENT_TRANSFER_COMPRESSION`) |
+| Distributed parameter-efficient fine-tuning (ACL paper, section 2.2) | **Not implemented.** No job trains soft prompts, adapters or a classifier head through the remote blocks |
+
+## Which paper covers what
+
+The two Petals papers cover both inference and fine-tuning. Sun et al. covers inference only: where
+to place blocks and how to route requests. It does not describe fine-tuning, so the fine-tuning part
+of this project has to follow the Petals papers.
+
+## Safe weights
+
+Only models with `.safetensors` files are accepted. Pickle files (`.bin`, `.pt`) can run code on the
+computer that loads them. The coordinator refuses such models and the runtime blocks `torch.load`.
 
 The proposal asks for blockchain-free verification. The receipt therefore
 records a local activation commitment, a post-commit challenge, full trusted

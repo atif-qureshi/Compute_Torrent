@@ -4,12 +4,15 @@ import http.server
 import importlib.util
 import json
 import socketserver
+import sys
 import tempfile
 import threading
 import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from signed_updates import signed, trust_key
 
 
 def _load(name: str, rel_path: str):
@@ -23,13 +26,16 @@ provider_update = _load("provider_update", "08-provider-node/05-desktop-app-shel
 
 
 class ProviderAutoUpdateTests(unittest.TestCase):
+    def setUp(self):
+        trust_key(self)
+
     def _manifest(self, version="2026.12.22-autoupdate1", payload=b"fake-exe-binary"):
-        return {
+        return signed({
             "version": version,
             "filename": "ComputeTorrent_Seeder.exe",
             "sha256": hashlib.sha256(payload).hexdigest(),
             "size": len(payload),
-        }
+        })
 
     def test_version_and_sha_detection_handles_same_day_tags_hotfixes_and_no_loops(self):
         payload = b"new-binary-bytes"

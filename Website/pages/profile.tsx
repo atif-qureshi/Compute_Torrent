@@ -620,7 +620,7 @@ export default function ProfilePage() {
 
           <Section
             title="Personal Node API Token"
-            note="Used by ComputeTorrent Desktop & Docker worker nodes to link devices to your account."
+            note="Used by ComputeTorrent Desktop nodes to link devices to your account."
           >
             <div className="panel-body">
               {canUseNodeToken ? (

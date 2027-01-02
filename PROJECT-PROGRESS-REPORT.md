@@ -202,15 +202,15 @@ services:
 
 ```env
 # Database
-POSTGRES_PASSWORD=c799e78aad2a1b8d405f6a19994b79e97569eae52616c201d04d9963327feeaa
+POSTGRES_PASSWORD=<your own random value>
 
 # API Security
-COMPUTETORRENT_API_TOKEN=2620c73688698e9f73f9b238ad7ad5898ed765530121e980ba93ef23d5bfb60d
-COMPUTETORRENT_SEEDER_ENROLLMENT_TOKEN=local-volunteer-join
-COMPUTETORRENT_PORTAL_PASSWORD=local-computetorrent
+COMPUTETORRENT_API_TOKEN=<your own random value>
+COMPUTETORRENT_SEEDER_ENROLLMENT_TOKEN=<your own random value>
+COMPUTETORRENT_PORTAL_PASSWORD=<your own random value>
 
 # Session Security
-COMPUTETORRENT_SESSION_SECRET=d1cc25087d367a8d87f4ed193b37e75cf48c37eb1af76395f14d7a7cd54a6399d53e1866a70248ee52048dfe808b78a09e75bb526077465c950093bb80cbfadd
+COMPUTETORRENT_SESSION_SECRET=<your own random value>
 
 # Network (LAN accessible)
 COMPUTETORRENT_BIND_IP=0.0.0.0
@@ -243,7 +243,7 @@ docker compose -f docker-compose.local.yml up -d
 
 ### **2. Access Web Portal:**
 - **URL:** http://localhost:3000
-- **Password:** `local-computetorrent`
+- **Password:** `COMPUTETORRENT_PORTAL_PASSWORD` from `.env`
 
 ### **3. Model Studio (Distributed AI):**
 - **URL:** http://localhost:3000/inference
@@ -260,7 +260,7 @@ docker compose -f docker-compose.local.yml up -d
 **Configuration:**
 - Orchestrator URL: `ws://127.0.0.1:8001/ws/seeder` (same PC)
 - Or: `ws://192.168.100.7:8001/ws/seeder` (from LAN)
-- Enrollment Token: `local-volunteer-join`
+- Enrollment Token: `COMPUTETORRENT_SEEDER_ENROLLMENT_TOKEN` from `.env`
 
 ### **5. Register GGUF Model (Optional):**
 ```powershell
@@ -471,7 +471,7 @@ git log --oneline -5
 2. Keep `.env` secrets private (never commit to Git)
 3. Use LAN addresses only on trusted networks
 4. Allow 2-3 minutes for initial Docker image pulls
-5. Portal password: `local-computetorrent`
+5. Portal password: `COMPUTETORRENT_PORTAL_PASSWORD` from `.env`
 
 ### **Provider Setup:**
 1. Install Docker Desktop on provider PCs

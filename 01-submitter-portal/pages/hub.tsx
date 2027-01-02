@@ -9,7 +9,7 @@ import { connected, request } from '../lib/portal'
 export default function AccessHub() {
   const { user, nodeApiToken, refreshAuth, nodes } = useData()
   const [revealToken, setRevealToken] = useState(false)
-  const [dockerData, setDockerData] = useState<any>(null)
+  const [coordinatorUrl, setCoordinatorUrl] = useState('')
   const [rotating, setRotating] = useState(false)
   const [error, setError] = useState('')
 
@@ -20,8 +20,8 @@ export default function AccessHub() {
 
   useEffect(() => {
     if (!canDownloadWorker) return
-    request('/api/downloads/docker-compose?format=json')
-      .then(setDockerData)
+    request('/api/downloads/provider-connection')
+      .then((data: any) => setCoordinatorUrl(data.coordinator_url))
       .catch(() => {})
   }, [canDownloadWorker, nodeApiToken])
 
@@ -41,7 +41,7 @@ export default function AccessHub() {
   return (
     <AppLayout
       title="Access & Download Hub"
-      subtitle="Role-tailored software downloads, pre-configured Docker worker setup, and direct portal entry."
+      subtitle="Role-tailored software downloads and direct portal entry."
       actions={
         <Link className="button" href={canUseInference ? '/inference' : '/nodes'}>
           {canUseInference ? 'Open Model Studio' : 'View Network Nodes'}
@@ -57,7 +57,7 @@ export default function AccessHub() {
             {role === 'full_node'
               ? 'Your Full Node account can both upload private AI models and contribute worker hardware.'
               : role === 'worker'
-              ? 'Your Worker Node account is authorized to download the Desktop App and Docker worker configuration.'
+              ? 'Your Worker Node account is authorized to download the Desktop App.'
               : 'Your Model Requester account runs inside a strictly isolated model & job workspace.'}
           </p>
         </div>
@@ -75,7 +75,7 @@ export default function AccessHub() {
       {canDownloadWorker && (
         <Section
           title="Personal Node API Token"
-          note="Your private credential for enrolling Desktop Provider apps and Docker worker containers under your account."
+          note="Your private credential for enrolling Desktop Provider apps under your account."
           action={
             role !== 'operator' && (
               <button type="button" className="button small secondary" disabled={rotating} onClick={rotateToken}>
@@ -97,7 +97,7 @@ export default function AccessHub() {
               )}
             </div>
             <p style={{ fontSize: 'var(--text-sm)', marginTop: 10 }}>
-              Coordinator WebSocket endpoint: <code className="mono">{dockerData?.coordinator_url || 'ws://127.0.0.1:8001/ws/seeder'}</code>
+              Coordinator WebSocket endpoint: <code className="mono">{coordinatorUrl || 'Loading address…'}</code>
             </p>
           </div>
         </Section>
@@ -133,43 +133,6 @@ export default function AccessHub() {
             ) : (
               <div className="selection-note" style={{ marginBottom: 0 }}>
                 Register a <strong>Worker Node</strong> or <strong>Full Node</strong> account to download worker software.
-              </div>
-            )}
-          </div>
-        </article>
-
-        <article className="hub-card">
-          <div className="hub-card-top">
-            <div className="inline-actions" style={{ justifyContent: 'space-between' }}>
-              <span className="feature-icon">
-                <Icon name="nodes" size={20} />
-              </span>
-              <span className={`badge ${canDownloadWorker ? 'positive' : 'neutral'}`}>
-                {canDownloadWorker ? 'Pre-configured' : 'Worker / Full Node only'}
-              </span>
-            </div>
-            <h3>Docker Worker Setup</h3>
-            <p>
-              Download a dynamically generated <code className="mono">docker-compose.yml</code> or run the single-command container
-              pre-configured with your personal Node API Token.
-            </p>
-            {canDownloadWorker && dockerData?.docker_run && (
-              <pre className="code-block">{dockerData.docker_run}</pre>
-            )}
-          </div>
-
-          <div className="hub-card-actions">
-            {canDownloadWorker ? (
-              <>
-                <a href="/api/downloads/docker-compose" className="button secondary">
-                  <Icon name="download" size={16} />
-                  Download docker-compose.yml
-                </a>
-                {dockerData?.docker_run && <CopyButton value={dockerData.docker_run} label="Copy docker run command" />}
-              </>
-            ) : (
-              <div className="selection-note" style={{ marginBottom: 0 }}>
-                Docker worker configs are provisioned for Worker Node and Full Node accounts.
               </div>
             )}
           </div>

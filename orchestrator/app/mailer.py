@@ -8,6 +8,14 @@ import ssl
 from typing import Optional
 
 
+def _log_link(kind: str, to_email: str, url: str) -> None:
+    """Write a link with a secret token to the log only when the operator asks for it."""
+    if os.getenv("COMPUTETORRENT_LOG_AUTH_LINKS", "").strip().lower() in {"1", "true", "yes"}:
+        print(f"[INFO] SMTP disabled — {kind} link for {to_email}: {url}")
+    else:
+        print(f"[INFO] SMTP disabled — no {kind} email was sent")
+
+
 def smtp_settings() -> dict:
     host = os.getenv("SMTP_HOST", "").strip()
     raw_port = os.getenv("SMTP_PORT", "587").strip()
@@ -124,7 +132,7 @@ def send_verification_email(to_email: str, user_name: str, verify_url: str) -> d
     )
     result = send_email(to_email, subject, text_body, html_body)
     if result["mode"] == "disabled":
-        print(f"[INFO] SMTP disabled — verification link for {to_email}: {verify_url}")
+        _log_link("verification", to_email, verify_url)
     return result
 
 
@@ -145,5 +153,5 @@ def send_password_reset_email(to_email: str, user_name: str, reset_url: str) -> 
     )
     result = send_email(to_email, subject, text_body, html_body)
     if result["mode"] == "disabled":
-        print(f"[INFO] SMTP disabled — password reset link for {to_email}: {reset_url}")
+        _log_link("password reset", to_email, reset_url)
     return result

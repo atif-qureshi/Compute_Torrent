@@ -1,9 +1,14 @@
 import importlib.util
 from pathlib import Path
+import sys
 import unittest
 from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
+
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from signed_updates import signed, trust_key
 
 
 class RestartTests(unittest.TestCase):
@@ -28,9 +33,12 @@ class RestartTests(unittest.TestCase):
 
     def test_check_update_parses_manifest(self):
         import io
+        import json
+        trust_key(self)
         fake_sha = "a" * 64
         for module in self.modules():
-            fake_manifest = f'{{"version": "2026.11.07-hybrid4", "filename": "ComputeTorrent_Seeder.exe", "sha256": "{fake_sha}", "size": 123}}'.encode()
+            fake_manifest = json.dumps(signed({"version": "2026.11.07-hybrid4", "filename": "ComputeTorrent_Seeder.exe",
+                                                       "sha256": fake_sha, "size": 123})).encode()
             with patch.object(module, "_open_url", return_value=io.BytesIO(fake_manifest)) as network:
                 manifest, base, is_newer = module.check_update("http://coordinator.example:8001", "2026.11.07-hybrid3")
                 self.assertEqual(manifest["version"], "2026.11.07-hybrid4")

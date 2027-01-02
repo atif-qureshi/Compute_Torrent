@@ -16,7 +16,7 @@ export default async function loginHandler(req: NextApiRequest, res: NextApiResp
   try {
     const upstream = await fetch(`${orchestratorApiBase()}/admin/login`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', 'X-CT-Client-Address': req.socket.remoteAddress || '' },
       body: JSON.stringify({ email, password }),
     })
     const payload = await upstream.json().catch(() => ({}))

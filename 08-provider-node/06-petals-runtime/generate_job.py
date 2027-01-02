@@ -246,6 +246,8 @@ def _emit(progress, status, extra=None):
 
 
 def execute(job, progress, replacements=None):
+    from model_adapter import refuse_pickle_weights
+    refuse_pickle_weights()
     managers = []
     try:
         return _execute(job, progress, managers, replacements)

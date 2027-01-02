@@ -16,7 +16,7 @@ echo  LOOK BELOW FOR YOUR FREE CLOUDFLARE LINK:
 echo  Example: https://xxxx-xxxx-xxxx.trycloudflare.com
 echo.
 echo  Copy that link into the Provider App on ANY internet connection!
-echo  (And use join code: local-volunteer-join)
+echo  (And use the join code COMPUTETORRENT_SEEDER_ENROLLMENT_TOKEN from .env)
 echo ========================================================
 echo.
 

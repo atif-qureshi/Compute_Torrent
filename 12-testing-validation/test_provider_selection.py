@@ -37,7 +37,9 @@ def spec(model, **extra):
     return {"model_id": model, **distributed.CATALOG[model], **extra}
 
 
-BLOOM, LLAMA, BIG = "bigscience/bloom-560m", "openlm-research/open_llama_3b_v2", "bigscience/bloom-7b1"
+BLOOM, LLAMA, BIG = "bigscience/bloom-560m", "example/llama-3b", "bigscience/bloom-7b1"
+# A medium model that needs three of these computers; the real catalog has none with safetensors.
+distributed.CATALOG[LLAMA] = {"layers": 26, "hidden_size": 3200, "parameters": 3426473600, "label": "Llama 3B"}
 
 
 class SizingTests(unittest.TestCase):

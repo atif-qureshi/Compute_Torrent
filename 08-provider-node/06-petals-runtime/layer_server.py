@@ -570,7 +570,8 @@ def install_local_slice_hooks(stage_dir, layer_files):
 
 def serve(request):
     import hivemind
-    from model_adapter import CUDA_OVERHEAD_MIB, TransferCodec, limit_vram, weight_format
+    from model_adapter import CUDA_OVERHEAD_MIB, TransferCodec, limit_vram, refuse_pickle_weights, weight_format
+    refuse_pickle_weights()
     import torch
     vram_limit = request.get("vram_limit_mib") if request["stage"]["device"] == "cuda" else None
     vram = {}

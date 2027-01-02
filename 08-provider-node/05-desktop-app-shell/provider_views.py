@@ -91,7 +91,8 @@ class PanelGrid(ctk.CTkFrame):
         return body
 
     def _reflow(self, event=None):
-        width = event.width if event is not None else self.winfo_width()
+        # Tk reports physical pixels; text and wraplength grow with the Windows display scale.
+        width = (event.width if event is not None else self.winfo_width()) / self._get_widget_scaling()
         columns = 2 if width >= 650 else 1
         key = (columns, len(self.cards))
         if key != self._layout_key:

@@ -40,6 +40,7 @@ from provider_update import (
     check_update,
     evaluate_manifest,
     read_last_update_notice,
+    SOURCE_UPDATE_HELP,
     restart_with_update,
     stage_update,
 )
@@ -113,6 +114,11 @@ def _detect_active_lan_ip():
     return None, None
 
 
+# Public coordinators that may still be used without TLS. Join codes, provider credentials and
+# prompts are readable on the way to these. Empty this once the coordinator has a wss:// address.
+PLAINTEXT_COORDINATORS = "54.252.145.14"
+
+
 def coordinator_endpoint(value):
     parsed = urlsplit(value)
     if (parsed.scheme not in {"ws", "wss"} or not parsed.hostname or parsed.username is not None
@@ -129,8 +135,10 @@ def coordinator_endpoint(value):
             allowed = any(address in ipaddress.ip_network(net) for net in private_ranges)
         except ValueError:
             allowed = False
-        if not allowed:
-            pass  # Allow ws:// for direct cloud IP
+        trusted = {host.strip().lower() for host in
+                   os.getenv("COMPUTETORRENT_PLAINTEXT_COORDINATORS", PLAINTEXT_COORDINATORS).split(",")}
+        if not allowed and parsed.hostname not in trusted:
+            raise ValueError("This coordinator address is not encrypted. Ask the operator for its wss:// address.")
     return parsed.scheme, parsed.hostname, port or (443 if parsed.scheme == "wss" else 80)
 
 
@@ -231,7 +239,7 @@ ctk.set_default_color_theme("blue")
 
 # Configuration
 DEFAULT_ORCHESTRATOR_URL = os.getenv("ORCHESTRATOR_URL", "ws://54.252.145.14:8001/ws/seeder")
-DEFAULT_ENROLLMENT_TOKEN = os.getenv("COMPUTETORRENT_SEEDER_ENROLLMENT_TOKEN", "local-volunteer-join")
+DEFAULT_ENROLLMENT_TOKEN = os.getenv("COMPUTETORRENT_SEEDER_ENROLLMENT_TOKEN", "")
 
 class ComputeTorrentSeeder(ctk.CTk):
     def __init__(self):
@@ -721,6 +729,8 @@ class ComputeTorrentSeeder(ctk.CTk):
         """Automatically start downloading & installing when auto-update is enabled and provider is idle."""
         if self.shutting_down or not self.auto_install_updates or self._update_in_progress:
             return
+        if not getattr(sys, "frozen", False):
+            return  # The source code is updated with git.
         avail = getattr(self, "available_update", None)
         if not avail:
             return
@@ -844,6 +854,9 @@ class ComputeTorrentSeeder(ctk.CTk):
             return
         manifest, _base, is_newer = avail
         if not is_newer:
+            return
+        if not getattr(sys, "frozen", False):
+            self._set_update_ui(text=SOURCE_UPDATE_HELP, color="#d97706")
             return
 
         if self._is_busy_for_update():
