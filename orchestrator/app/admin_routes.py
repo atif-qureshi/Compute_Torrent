@@ -586,7 +586,15 @@ class AdminTelemetryHub:
                     "upload_bps": n["upload_bps"],
                     "geo_label": (n.get("geo") or {}).get("label") or "Not Available",
                 }
-                for n in nodes
+                for n in sorted(
+                    nodes,
+                    key=lambda x: (
+                        0 if x["connected"] else 1,
+                        -(x["download_bps"] or 0.0),
+                        -(x["upload_bps"] or 0.0),
+                        x["node_id"],
+                    ),
+                )
             ],
         }
 
