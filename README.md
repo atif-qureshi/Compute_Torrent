@@ -7,7 +7,7 @@ ComputeTorrent is a local volunteer-computing proof of concept. The portal suppo
 This project is intended to run locally or across a trusted LAN while it is being developed. No domain or public deployment is required.
 
 1. Copy `.env.example` to `.env` and replace every secret placeholder with private values.
-2. Start Docker Desktop and run `.\Start-ComputeTorrent.ps1` from this folder. Docker Desktop shows the current stack under `computetorrent-mvp`; the stopped `computetorrent` group belongs to the older standalone Compose file under `docker/`.
+2. Start Docker Desktop and run `.\scripts\Start-ComputeTorrent.ps1` from this folder. Docker Desktop shows the current stack under `computetorrent-mvp`; the stopped `computetorrent` group belongs to the older standalone Compose file under `legacy/docker/`.
    Run `powershell -NoProfile -ExecutionPolicy Bypass -File tools\run_all_checks.ps1` before pushing changes.
 3. Open `http://localhost:3000` and sign in with the password from `COMPUTETORRENT_PORTAL_PASSWORD`.
 4. Register an operator-approved GGUF model after the stack is running:
@@ -17,9 +17,9 @@ This project is intended to run locally or across a trusted LAN while it is bein
    ```
 
 5. Build the provider package with `08-provider-node/05-desktop-app-shell/build_installer.ps1`. Install it on this PC or other trusted LAN computers and connect them to the coordinator's private WebSocket address.
-6. For Model Studio, run `.\Start-ComputeTorrent.ps1 -WithPetals`. Each provider must opt in to layer sharing and install its CPU or NVIDIA Petals runtime in the desktop app. The first build and model download require substantial time and disk space.
+6. For Model Studio, run `.\scripts\Start-ComputeTorrent.ps1 -WithPetals`. Each provider must opt in to layer sharing and install its CPU or NVIDIA Petals runtime in the desktop app. The first build and model download require substantial time and disk space.
 
-The stack and provider workflow are documented in [IMPLEMENTATION-SETUP.md](IMPLEMENTATION-SETUP.md). The local infrastructure scripts are in `infrastructure/`.
+The stack and provider workflow are documented in [IMPLEMENTATION-SETUP.md](docs/guides/IMPLEMENTATION-SETUP.md). The local infrastructure scripts are in `infrastructure/` and Windows launcher helpers are in `scripts/`.
 
 ## Implemented MVP features
 
@@ -33,20 +33,25 @@ The stack and provider workflow are documented in [IMPLEMENTATION-SETUP.md](IMPL
 
 ## Architecture and source trees
 
-The numbered modules are the canonical implementation. `desktop/` mirrors the provider app and `Website/` mirrors `01-submitter-portal/`; `python tools/sync_mirrors.py` keeps them identical. The separately requested `backend/` and `frontend/` folders are older independent copies. `docker/docker-compose.yml` builds the standalone backend and frontend copies, while `docker-compose.local.yml` builds the canonical numbered modules. Choose one Compose stack at a time because they share local ports and container names.
+The numbered modules and core services are the canonical implementation. `desktop/` mirrors `08-provider-node/` and `Website/` mirrors `01-submitter-portal/`; `python tools/sync_mirrors.py` keeps them identical. Archived prototype folders (`backend/`, `frontend/`, `docker/`, `mock-server/`, `shared/`, `INSTALLER-PACKAGE/`, `ComputeTorrent-Provider-Node/`) are preserved untouched under `legacy/`.
 
 | Path | Role |
 |---|---|
-| `01-submitter-portal/` | Canonical Next.js requestor portal |
-| `orchestrator/` | Canonical FastAPI coordinator and model registration |
+| `orchestrator/` | Canonical FastAPI coordinator, Petals/Sun planners, auth, and model registration (`:8001`) |
+| `Website/` & `01-submitter-portal/` | Mirrored Next.js User Website (`:3001`) & Submitter Portal (`:3000`) |
+| `admin-dashboard/` | Next.js Operator Admin Console (`:3002`) |
 | `04-task-slicer-scheduler/` | Prompt chunking and scheduling metadata |
-| `06-verification-engine/` | MVP hash, replica, canary, and challenged transcript receipt checks; full VeriLLM/canary trust architecture is future work |
-| `07-network-layer/` | WebTorrent file transfer plus a separate libp2p LAN discovery/relay overlay |
-| `08-provider-node/` | Canonical provider desktop app and packaging |
-| `08-provider-node/06-petals-runtime/` | Separate real Petals block-server and distributed-generation client |
-| `backend/`, `frontend/`, `desktop/` | Separate rebuilt application trees |
-| `infrastructure/`, `docker/` | Local stack helpers and separate Compose/Docker files |
-| `docs/` | Architecture, flow, contracts, decisions, and research notes |
+| `05-allocator-churn/` | Standalone Petals block-interval & rebalance helpers (`layer_planner.py`) |
+| `06-verification-engine/` | MVP hash, replica, canary, and challenged transcript receipt checks |
+| `07-network-layer/` | WebTorrent file transfer plus libp2p discovery/relay overlay (`swarm`) |
+| `08-provider-node/` | Canonical provider desktop app (`05-desktop-app-shell/`) & Petals runtime (`06-petals-runtime/`) |
+| `11-evaluation-benchmark/` | Paper experiments, simulators, and end-to-end smoke tests |
+| `12-testing-validation/` | Automated Python & web contract test suite |
+| `tools/` | Fleet management, CI checks, mirror sync, secret scan, and Kaggle GPU provider |
+| `scripts/` & `infrastructure/` | Local Windows/PowerShell launchers, network helpers, and stack scripts |
+| `docs/` | Architecture, security, guides (`docs/guides/`), reports (`docs/reports/`), and module specs (`docs/modules/`) |
+| `desktop/` | Standalone desktop provider mirror |
+| `legacy/` | Preserved legacy/prototype folders (nothing deleted) |
 
 ## Limits to keep clear
 
