@@ -300,8 +300,13 @@ class RequestScheduler:
                     alloc.complete(request_id)
         self.notify()
 
-    def reassign(self, request_id: str, from_node: str, to_node: str) -> None:
-        """Move a live reservation after a stage recovered on another provider."""
+    def reassign(self, request_id: str, from_node: str, to_node: str, chain: Optional[list[dict]] = None) -> None:
+        """Move a live reservation after a stage recovered on another provider.
+
+        `chain` lists the parts (node_id, start, end) when several share it.
+        """
+        if chain and len(chain) > 1:
+            return self._reassign_to_chain(request_id, from_node, chain)
         with self._lock:
             res = self._active.get(request_id)
             if res is None:
@@ -317,6 +322,32 @@ class RequestScheduler:
                     with alloc._lock:
                         if request_id in alloc.active:
                             alloc.active[request_id]["route"] = res.route
+
+    def _reassign_to_chain(self, request_id: str, from_node: str, chain: list[dict]) -> None:
+        with self._lock:
+            res = self._active.get(request_id)
+            if res is None:
+                return
+            names = [part["node_id"] for part in chain]
+            res.nodes = tuple(new for n in res.nodes for new in (names if n == from_node else [n]))
+            total = sum(part["end"] - part["start"] for part in chain)
+            held = res.cache_bytes_by_node.pop(from_node, None)
+            if held is not None:
+                for part in chain:
+                    res.cache_bytes_by_node[part["node_id"]] = held * (part["end"] - part["start"]) // total
+            if res.route is None:
+                return
+            stages = []
+            for st in res.route.stages:
+                stages += [st] if st.node_id != from_node else [
+                    replace(st, node_id=part["node_id"], start=part["start"], end=part["end"],
+                            host_start=part["start"], host_end=part["end"]) for part in chain]
+            res.route = replace(res.route, stages=tuple(stages))
+            alloc = self._allocators.get(res.pool_key)
+            if alloc is not None:
+                with alloc._lock:
+                    if request_id in alloc.active:
+                        alloc.active[request_id]["route"] = res.route
 
     def affected_requests_for_node(self, node_id: str) -> list[str]:
         """Return only active request IDs that depend on `node_id` (unaffected sessions excluded)."""

@@ -46,6 +46,8 @@ class PoolStage:
     # Job whose petals_start launched this container. The provider keeps
     # reporting that job ID, so later requests must match on it, not their own.
     started_by: Optional[str] = None
+    # Failed only because its connection to the coordinator broke; the layers may still be served.
+    link_lost: bool = False
 
 
 @dataclass
@@ -293,7 +295,7 @@ class ModelPoolManager:
             st = pool.stages[node_id]
             st.peer_id = peer_id
             st.transport = transport
-            st.status = "serving"
+            st.status, st.link_lost = "serving", False
             if container_id:
                 st.container_id = container_id
             if relay_lease:

@@ -547,6 +547,10 @@ class StageRunner:
     Every stage keeps the inputs it was sent. When its provider fails, those
     inputs are replayed on a new session for that stage alone; the attention
     caches of all other providers stay as they are (Petals, section 3.2).
+
+    The replacement may be several providers that share the lost layers
+    (Petals, algorithm 3). The first gets the replayed inputs, and each next
+    one gets the full replay output of the one before it.
     """
 
     def __init__(self, remote, plan, managers, *, replacements=None, report=None, wait_seconds=900,
@@ -557,6 +561,9 @@ class StageRunner:
         self.stages = [None] * len(plan)
         self.sessions = [None] * len(plan)
         self.history = [[] for _ in plan]
+        # For a stage that came from splitting a lost one and has not run yet:
+        # the lost stage. Its history is the full output of the stage before it.
+        self.inherited = [None] * len(plan)
         self.events, self._used, self._abandoned = [], set(), []
         self.direct, self.pushed, self._run, self._step = direct, set(), uuid.uuid4().hex, -1
         for index in range(len(plan)):
@@ -577,13 +584,38 @@ class StageRunner:
             if not new or peer in self._used:
                 return changed
             self._used.add(peer)
+            old = self.plan[index]
+            chain = self._chain(old, new)
+            if chain is None:
+                print(f"[recovery] ignored a replacement that does not cover stage {index}: {new}", flush=True)
+                return changed
             self._abandon(index)
-            self.plan[index] = {**self.plan[index], **new, "start": self.plan[index]["start"],
-                                "end": self.plan[index]["end"]}
-            self._bind(index)
-            self.stages[index].sequence_manager.update(wait=False)
-            print(f"[recovery] stage {index} moves to {new.get('node_id')}", flush=True)
+            extra = len(chain) - 1
+            self.plan[index:index + 1] = chain
+            self.stages[index:index + 1] = [None] * len(chain)
+            self.sessions[index:index + 1] = [None] * len(chain)
+            self.history[index:index + 1] = [self.history[index]] + [[] for _ in range(extra)]
+            self.inherited[index:index + 1] = [self.inherited[index]] + [
+                old if self.history[index] else None] * extra
+            self.pushed = {i if i <= index else i + extra for i in self.pushed}
+            for position in range(index, index + len(chain)):
+                self._bind(position)
+                self.stages[position].sequence_manager.update(wait=False)
+            print(f"[recovery] stage {index} moves to "
+                  + ", ".join(f"{s.get('node_id')} ({s['start']}-{s['end'] - 1})" for s in chain), flush=True)
             changed = True
+
+    @staticmethod
+    def _chain(old, new):
+        """The stages that take over `old`, or None if they leave a gap."""
+        if not isinstance(new, list):
+            return [{**old, **new, "start": old["start"], "end": old["end"]}]
+        boundary = old["start"]
+        for part in new:
+            if part.get("start") != boundary or part.get("end", 0) <= boundary:
+                return None
+            boundary = part["end"]
+        return [{**old, **part} for part in new] if boundary == old["end"] else None
 
     def _abandon(self, index):
         session, self.sessions[index] = self.sessions[index], None
@@ -654,6 +686,8 @@ class StageRunner:
                 continue
             if error is not None:
                 raise error
+            if index + 1 < len(self.plan) and self.inherited[index + 1] is not None:
+                self.history[index + 1] = [output]  # Everything so far, not only the new tokens.
             return output[:, -count:]
 
     @staticmethod
@@ -670,12 +704,15 @@ class StageRunner:
         if index == 0:
             self._step += 1
             self.pushed = set()
-        self.history[index].append(hidden)
-        moved_from, started = self.plan[index], time.perf_counter()
-        moved = self.adopt(index)
+        lost = self.inherited[index]
+        if lost is None:
+            self.history[index].append(hidden)
+        moved_from, started = lost or self.plan[index], time.perf_counter()
+        moved = self.adopt(index) or lost is not None
+        self.inherited[index] = None
         try:
             output = self._call(index, hidden.shape[1], reconnect=moved)
-            if moved and len(self.history[index]) > 1:
+            if moved and (lost is not None or len(self.history[index]) > 1):
                 self._record(index, moved_from, started, 0, "replaced between tokens")
             return output, moved
         except (ValueError, TypeError, AttributeError):
@@ -912,8 +949,10 @@ def _execute(job, progress, managers, replacements=None):
     attempt_idx = 0
     stage_sequences = []
     while True:
-        for index in range(len(stages)):
+        index = 0
+        while index < len(stages):  # A replacement can split a stage.
             runner.adopt(index)
+            index += 1
         try:
             stage_sequences = [
                 layer_stage.sequence_manager.make_sequence(mode="min_latency")
@@ -969,7 +1008,7 @@ def _execute(job, progress, managers, replacements=None):
         }
 
     def generate(prompt, limit):
-        nonlocal finite_logit_steps
+        nonlocal finite_logit_steps, stage_sequences
         tokens = tokenizer(prompt, return_tensors="pt")["input_ids"]
         if tokens.shape[1] + limit > 512:
             raise ValueError("Prompt plus output exceeds the small-model limit of 512 tokens")
@@ -1004,7 +1043,9 @@ def _execute(job, progress, managers, replacements=None):
                 if hidden.dtype != torch.float32:
                     hidden = hidden.float()
                 step_rpc_sum = 0.0
-                for index in range(len(stages)):
+                index = -1
+                while index + 1 < len(stages):  # Recovery can split a stage into several.
+                    index += 1
                     rpc_started = time.perf_counter()
                     hidden, recovered = runner.step(index, hidden)
                     rpc_elapsed = time.perf_counter() - rpc_started
@@ -1064,6 +1105,8 @@ def _execute(job, progress, managers, replacements=None):
                 if prompt_mode == "qa" and len(output) >= 6 and decoded_so_far.rstrip().endswith(".") and decoded_so_far.endswith("\n"):
                     break
             # Capture the actual peer spans used during the live session if Petals exposes them.
+            if len(stage_sequences) != len(runner.sessions):
+                stage_sequences = [[] for _ in runner.sessions]
             for idx, sess in enumerate(runner.sessions):
                 try:
                     server_sessions = getattr(sess, "_server_sessions", None)

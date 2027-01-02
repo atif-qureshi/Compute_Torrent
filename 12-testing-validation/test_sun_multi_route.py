@@ -49,6 +49,7 @@ class Cluster:
         self.gateway_jobs, self.finished = {}, set()
         # What the gateway answers when asked to replace one stage, and its live report.
         self.replace_answer, self.replacements, self.cancels, self.live = {}, [], [], {}
+        self.tokens = None  # A function that says how many tokens exist, to show progress.
         store = distributed.Store(str(Path(folder) / "jobs.sqlite3"))
         store.save_calibrations({calibration_key(SPEC, n, p, "cpu"): dict(
             source="gateway-stage-rpc-residual-v1", estimated_round_trip_seconds=.01,
@@ -86,7 +87,8 @@ class Cluster:
         if path.startswith("/jobs/"):
             if self.live and path[6:] not in self.finished:
                 return dict(status="recovering", metrics={}, **self.live)
-            return dict(status="completed" if path[6:] in self.finished else "running", metrics={})
+            return dict(status="completed" if path[6:] in self.finished else "running", metrics={},
+                        **({"generated_tokens": self.tokens()} if self.tokens else {}))
         return {}
 
 
@@ -110,7 +112,8 @@ class MultiRouteTests(unittest.IsolatedAsyncioTestCase):
     async def run_cluster(self, scenario, rates, **options):
         with tempfile.TemporaryDirectory() as folder, patch.dict(os.environ, COMPUTETORRENT_JOB_DATA=folder,
                 COMPUTETORRENT_EXECUTION_MODE="persistent", COMPUTETORRENT_PLANNER="auto",
-                COMPUTETORRENT_TARGET_REQUESTS="2"):
+                COMPUTETORRENT_TARGET_REQUESTS="2",
+                **{"COMPUTETORRENT_CONTROL_LOSS_GRACE_SECONDS": "0", **options.pop("env", {})}):
             cluster = Cluster(folder, rates, **options)
             with patch.object(distributed.asyncio, "to_thread", side_effect=cluster.background), \
                     patch.object(distributed.asyncio, "sleep", side_effect=short_sleep):
@@ -264,6 +267,123 @@ class MultiRouteTests(unittest.IsolatedAsyncioTestCase):
     async def test_gateway_job_that_died_restarts_from_the_checkpoint(self):
         await self.stage_moves({"status": "not_running"}, lambda c: c.manager.active_seeders.pop("fast"),
                                2, "full_restart_from_prompt")
+
+    async def recovered(self, job, jid, count=1):
+        async def check():
+            found = await job(jid)
+            self.assertNotEqual(found["status"], "failed", found.get("error"))
+            return found if len(found.get("recovery_events") or []) >= count else None
+        return await until(check, 20)
+
+    async def test_two_small_newcomers_share_the_layers_of_the_lost_provider(self):
+        async def scenario(cluster, send, running, done, job):
+            cluster.replace_answer = {"status": "accepted"}
+            first = await running(await send())
+            for node in ("left", "right"):
+                cluster.peers[node] = provider(20, layers=2)
+                # Room for two of the four layers.
+                cluster.peers[node]["profile"]["petals_capacity"]["capacity_layers"] = 2
+                cluster.manager.active_seeders[node] = object()
+            cluster.manager.active_seeders.pop("only")
+            found = await self.recovered(job, first["id"])
+            route = self.route(found)
+            self.assertEqual(sorted(n for n, _, _ in route), ["left", "right"])
+            self.assertEqual([(a, b) for _, a, b in route], [(0, 2), (2, 4)])
+            self.assertEqual([(s["start"], s["end"]) for s in cluster.replacements[0]["stages"]], [(0, 2), (2, 4)])
+            self.assertEqual(len(cluster.gateway_jobs[first["id"]]), 1, "the gateway job must keep running")
+            pool = cluster.controls["pool_manager"].get(first["pool_id"])
+            self.assertEqual((pool.state, sorted(pool.stages)), ("ready", ["left", "right"]))
+            self.assertEqual(sorted(cluster.controls["scheduler"].snapshot()["active_requests"][0]["nodes"]), ["left", "right"])
+            self.assertEqual((await done(first["id"]))["status"], "completed")
+        await self.run_cluster(scenario, dict(only=20))
+
+    async def test_answer_survives_more_losses_than_the_retry_limit(self):
+        async def scenario(cluster, send, running, done, job):
+            cluster.replace_answer = {"status": "accepted"}
+            first, host = await running(await send()), "p0"
+            for turn in range(1, 6):
+                cluster.peers[f"p{turn}"] = provider(20)
+                cluster.manager.active_seeders[f"p{turn}"] = object()
+                cluster.manager.active_seeders.pop(host)
+                host = self.route(await self.recovered(job, first["id"], turn))[0][0]
+                self.assertEqual(host, f"p{turn}")
+            self.assertEqual((await done(first["id"]))["status"], "completed")
+        await self.run_cluster(scenario, dict(p0=20))
+
+    async def test_request_waits_for_a_provider_instead_of_failing(self):
+        async def scenario(cluster, send, running, done, job):
+            cluster.replace_answer = {"status": "accepted"}
+            first = await running(await send())
+            cluster.manager.active_seeders.pop("only")
+            await REAL_SLEEP(.5)
+            self.assertEqual((await job(first["id"]))["status"], "recovering")
+            cluster.peers["late"] = provider(20)
+            cluster.manager.active_seeders["late"] = object()
+            self.assertEqual(self.route(await self.recovered(job, first["id"])), [("late", 0, 4)])
+            self.assertEqual((await done(first["id"]))["status"], "completed")
+        await self.run_cluster(scenario, dict(only=20))
+
+    async def test_lost_control_connection_alone_does_not_replace_a_working_provider(self):
+        async def scenario(cluster, send, running, done, job):
+            first = await running(await send())
+            count = iter(range(1, 10 ** 6))
+            cluster.tokens = lambda: next(count)
+            cluster.manager.active_seeders.pop("only")
+            await REAL_SLEEP(1.5)
+            cluster.manager.active_seeders["only"] = object()  # A new connection, the same Petals server.
+            await REAL_SLEEP(.5)
+            cluster.tokens = lambda: 7
+            await REAL_SLEEP(1)
+            found = await job(first["id"])
+            self.assertEqual((found["status"], found.get("recovery_events")), ("running", None))
+            pool = cluster.controls["pool_manager"].get(first["pool_id"])
+            self.assertEqual(pool.stages["only"].status, "serving")
+            self.assertEqual((await done(first["id"]))["status"], "completed")
+        await self.run_cluster(scenario, dict(only=20), env={"COMPUTETORRENT_CONTROL_LOSS_GRACE_SECONDS": "0.8"})
+
+    async def test_idle_copy_moves_to_close_a_gap(self):
+        async def scenario(cluster, send, running, done, job):
+            cluster.replace_answer = {"status": "accepted"}
+            first = await running(await send())
+            pools, pid = cluster.controls["pool_manager"], first["pool_id"]
+            # "idle" serves only layers 0-1 and has no free memory for more beside them.
+            cluster.peers["idle"] = provider(20)
+            cluster.peers["idle"]["profile"]["free_ram_gb"] = .3
+            cluster.manager.active_seeders["idle"] = object()
+            held = pools.add_replica_stage(pid, "idle", 0, 2, peer_id="peer-idle")
+            held.started_by = "background"
+            cluster.report("idle", "serving", "background")
+            with patch.object(distributed, "provider_capacity", lambda spec, info, **_: (4, "cpu")):
+                cluster.manager.active_seeders.pop("only")
+                found = await self.recovered(job, first["id"])
+            self.assertIn("idle", cluster.stops)
+            self.assertEqual(self.route(found), [("idle", 0, 4)])
+            self.assertEqual((await done(first["id"]))["status"], "completed")
+        await self.run_cluster(scenario, dict(only=20))
+
+    async def test_setup_failure_is_shared_by_two_small_providers(self):
+        async def scenario(cluster, send, running, done, job):
+            jid = await send()
+            await until(lambda: self.is_true(cluster.starts))
+            for node in ("left", "right"):
+                cluster.peers[node] = provider(20, layers=2)
+                cluster.peers[node]["profile"]["petals_capacity"]["capacity_layers"] = 2
+                cluster.manager.active_seeders[node] = object()
+            cluster.manager.active_seeders.pop("only")
+            found = await running(jid)
+            self.assertEqual([(a, b) for _, a, b in self.route(found)], [(0, 2), (2, 4)])
+            self.assertEqual((await done(jid))["status"], "completed")
+        await self.run_cluster(scenario, dict(only=20), slow_to_load={"only"})
+
+    async def test_lost_connection_without_progress_is_a_failure(self):
+        async def scenario(cluster, send, running, done, job):
+            cluster.replace_answer, cluster.tokens = {"status": "accepted"}, lambda: 5
+            first = await running(await send())
+            cluster.peers["spare"] = provider(20)
+            cluster.manager.active_seeders["spare"] = object()
+            cluster.manager.active_seeders.pop("only")
+            self.assertEqual(self.route(await self.recovered(job, first["id"])), [("spare", 0, 4)])
+        await self.run_cluster(scenario, dict(only=20), env={"COMPUTETORRENT_CONTROL_LOSS_GRACE_SECONDS": "0.5"})
 
     @staticmethod
     def join(cluster, node, rate, sessions=2):

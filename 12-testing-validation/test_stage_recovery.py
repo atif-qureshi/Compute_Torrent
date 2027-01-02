@@ -141,6 +141,70 @@ class RecoveryTests(unittest.TestCase):
         self.assertEqual(self.providers["pd"].seen, [6])
         self.assertEqual(len(self.providers["pa"].seen), 3)
 
+    def split_stage_b(self):
+        """Stage b becomes layers 1-3; c and d share them when it is lost."""
+        self.plan[1]["end"] = 3
+        self.providers["pd"] = Provider(5.)
+        self.providers["pb"].scale = 3.
+        parts = [dict(node_id="c", peer_id="pc", start=1, end=2), dict(node_id="d", peer_id="pd", start=2, end=3)]
+        self.runner.report = lambda peer, error: (self.reports.append(peer), self.offers.update({peer: parts}))
+
+    def chain_answer(self, before_step=lambda n: None):
+        outputs = []
+        for step, count in enumerate((3, 1, 1, 1)):
+            before_step(step)
+            hidden, index = torch.ones(1, count, 2) * (step + 1), 0
+            while index < len(self.runner.stages):
+                hidden, _ = self.runner.step(index, hidden)
+                index += 1
+            outputs.append(hidden)
+        return torch.cat(outputs, dim=1)
+
+    def expected_chain(self):
+        """What a, c and d compute when nothing ever fails."""
+        values = torch.tensor([1., 1, 1, 2, 3, 4])
+        for scale in (2, 3, 5):
+            values = torch.cumsum(values * scale, 0)
+        return values[None, :, None].expand(1, 6, 2)
+
+    def test_several_providers_share_a_lost_stage(self):
+        self.split_stage_b()
+        self.providers["pb"].up = False  # Lost in the first step, so every output comes from the chain.
+        self.assertTrue(torch.equal(self.chain_answer(), self.expected_chain()))
+        self.assertEqual([(s["node_id"], s["start"], s["end"]) for s in self.plan], [("a", 0, 1), ("c", 1, 2), ("d", 2, 3)])
+        self.assertEqual(self.providers["pa"].seen, [3, 1, 1, 1])
+
+    def test_each_part_gets_the_whole_history_in_the_middle_of_an_answer(self):
+        self.split_stage_b()
+
+        def lose(step):
+            self.providers["pb"].up = step < 2
+        answer = self.chain_answer(lose)
+        self.assertTrue(torch.equal(answer[:, 4:], self.expected_chain()[:, 4:]))
+        self.assertEqual((self.providers["pc"].seen, self.providers["pd"].seen), ([5, 1], [5, 1]))
+        self.assertEqual(self.providers["pa"].seen, [3, 1, 1, 1])
+        self.assertEqual([(e["stage_index"], e["from_node"], e["to_node"], e["replayed_tokens"])
+                          for e in self.runner.events], [(1, "b", "c", 5), (2, "b", "d", 5)])
+
+    def test_part_of_the_chain_that_fails_too_is_replaced_alone(self):
+        self.split_stage_b()
+        self.providers["pe"], self.providers["pd"].up = Provider(5.), False
+        chain = self.runner.report
+        self.runner.report = lambda peer, error: chain(peer, error) if peer == "pb" else (
+            self.reports.append(peer), self.offers.update({peer: dict(node_id="e", peer_id="pe")}))
+
+        def lose(step):
+            self.providers["pb"].up = step < 2
+        self.assertTrue(torch.equal(self.chain_answer(lose)[:, 4:], self.expected_chain()[:, 4:]))
+        self.assertEqual(self.reports, ["pb", "pd"])
+        self.assertEqual((self.providers["pc"].seen, self.providers["pe"].seen), ([5, 1], [5, 1]))
+
+    def test_replacement_with_a_gap_is_ignored(self):
+        self.split_stage_b()
+        self.offers = {"pb": [dict(node_id="c", peer_id="pc", start=1, end=2)]}
+        self.chain_answer()
+        self.assertEqual([s["node_id"] for s in self.plan], ["a", "b"])
+
     def test_our_own_mistake_is_not_blamed_on_a_provider(self):
         self.runner.max_length = 1
         with patch.object(sys.modules["petals.client.inference_session"], "InferenceSession",
@@ -184,6 +248,19 @@ class GatewayTests(unittest.TestCase):
             self.assertEqual(offers, {k * 20: dict(node_id="n", peer_id="P" * 20) for k in "FG"})
             with self.assertRaises(urllib.error.HTTPError):
                 replace(peer="../../etc")
+
+            def share(*ranges):
+                body = dict(id=job, failed_peer_id="H" * 20, stages=[
+                    dict(node_id="n", peer_id="P" * 20, start=a, end=b, junk="x") for a, b in ranges])
+                return json.load(urllib.request.urlopen(urllib.request.Request(
+                    f"http://127.0.0.1:{server.server_port}/jobs/replace", json.dumps(body).encode(),
+                    {"Authorization": "Bearer fixture"}), timeout=5))["status"]
+            self.assertEqual(share((2, 3), (3, 5)), "accepted")
+            self.assertEqual([(s["start"], s["end"]) for s in json.loads(
+                (Path(folder) / f"{job}.replacement.json").read_text())["H" * 20]], [(2, 3), (3, 5)])
+            for bad in ([(2, 3), (4, 5)], [], [(3, 2)], [("2", 3)]):
+                with self.assertRaises(urllib.error.HTTPError):
+                    share(*bad)
             (Path(folder) / f"{job}.result.json").write_text("{}")
             self.assertEqual(replace(), "finished")
 

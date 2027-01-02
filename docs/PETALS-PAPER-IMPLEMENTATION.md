@@ -33,9 +33,20 @@ signalling; Petals uses its own Hivemind DHT for model-layer routing.
 | Per-session KV cache | Upstream Petals inference sessions |
 | Client-side tokenizer and output head | Gateway generation client |
 | Throughput-driven balancing | Providers are measured (`capacity_probe.py`); placement and routing use the Sun et al. planners (`sun_optimizer.py`, `sun_milp.py`), and persistent pools are rebalanced when providers join |
-| Recovery from lost servers (NeurIPS paper, Algorithm 1) | `generate_job.py` keeps the sent inputs and replays them to a replacement provider; see `test_stage_recovery.py` |
+| Recovery from lost servers (NeurIPS paper, Algorithm 1) | `generate_job.py` keeps the sent inputs and replays them to the replacement only; see `test_stage_recovery.py` and, on real Petals servers, `smoke_stage_recovery.py` |
+| Replacing one server by several (Algorithm 3) | `find_replacement_chain` in `fault_tolerance.py` picks the best provider or chain for the missing layers. A failed candidate is banned for a while and only the layers still missing are planned again |
+| Closing gaps after servers leave (section 3.3) | A spare, or an idle copy of other layers, loads the lost range. An idle pool that lost layers is planned anew |
 | Quantized serving and compressed hidden states | GPU weights float32, float16, int8 or nf4 (`COMPUTETORRENT_GPU_WEIGHTS`); hidden states float16 or 8-bit (`COMPUTETORRENT_TRANSFER_COMPRESSION`) |
 | Distributed parameter-efficient fine-tuning (ACL paper, section 2.2) | **Not implemented.** No job trains soft prompts, adapters or a classifier head through the remote blocks |
+
+## Where fault tolerance differs from the paper
+
+- The coordinator chooses replacements; in the paper each client does, from the DHT. If the coordinator stops, running answers stop too.
+- Existing providers of a pool that is answering requests are not rearranged for speed. Only lost layers are repaired then.
+- Without any replacement a request waits `COMPUTETORRENT_REPLACEMENT_WAIT_SECONDS` (180), then fails.
+- A provider that only lost its connection to the coordinator keeps its stage while tokens arrive
+  (`COMPUTETORRENT_CONTROL_LOSS_GRACE_SECONDS`, 10).
+- Repeating a failed forward/backward pass (section 3.4) needs fine-tuning, which is not implemented.
 
 ## Which paper covers what
 

@@ -148,7 +148,7 @@ class FailureDetectionManager:
             return out
 
 
-def find_replica_for_stage(
+def find_replacement_chain(
     pool,
     failed_node_id: str,
     start: int,
@@ -159,69 +159,93 @@ def find_replica_for_stage(
     capacity_fn: Optional[Callable[[dict, dict], tuple[int, str]]] = None,
     spec: Optional[dict] = None,
     excluded_nodes: Optional[Set[str]] = None,
+    loaded: Optional[Dict[str, dict]] = None,
+    movable: Optional[Dict[str, dict]] = None,
+    cost_fn: Optional[Callable[[str, int], Optional[float]]] = None,
+    max_stages: Optional[int] = None,
     now: Optional[float] = None,
-) -> Optional[Dict[str, Any]]:
-    """Find a healthy replica or eligible replacement peer for blocks [start, end).
+) -> Optional[list[Dict[str, Any]]]:
+    """The best providers to take over blocks [start, end) (Petals, algorithm 3).
 
-    1. First checks existing healthy replica stages already serving [start, end)
-       in `pool` (reusing already-loaded blocks without redeploying).
-    2. Otherwise searches `peers_info` for a healthy, capacity-validated spare
-       not in `excluded_nodes`.
-    3. Returns None explicitly if no replica/replacement exists.
+    One provider or several in a row, each serving the next part of the range.
+    Preferred, in this order: loading as few blocks as possible (a loaded copy
+    continues at once), not taking an idle copy away from other layers, the
+    lowest expected time, the fewest providers, the smallest sufficient spare.
+
+    `loaded` are parts this recovery already started, `movable` idle pool
+    copies as they would look unloaded. `cost_fn` gives the seconds for some
+    blocks on a node, None when unmeasured, infinity when it has no cache left.
+    Returns None when the range cannot be covered.
     """
-    excluded = set(excluded_nodes or set()) | {failed_node_id}
-    required = int(end) - int(start)
+    start, end = int(start), int(end)
+    excluded = set(excluded_nodes or ()) | {failed_node_id}
+    healthy = lambda nid: health_mgr is None or health_mgr.is_available(nid, now=now)
+    hosts: Dict[str, dict] = {}  # node -> the blocks it serves already
+    for nid, st in (pool.stages.items() if pool is not None else ()):
+        if st.status == "serving" and st.peer_id and nid not in excluded and healthy(nid):
+            hosts[nid] = dict(start=st.start, end=st.end, device=st.device, peer_id=st.peer_id,
+                              transport=st.transport, reused_replica=True)
+    for nid, st in (loaded or {}).items():
+        if nid not in excluded and healthy(nid):
+            hosts[nid] = {**st, "reused_replica": False}
+    hosts = {n: h for n, h in hosts.items() if h["start"] < end and h["end"] > start}
+    in_pool = {st.node_id for st in pool.live_stages()} if pool is not None else set()
+    spares = []
+    for source, moving in ((peers_info, False), (movable or {}, True)):
+        for nid, info in (source or {}).items():
+            if nid in excluded or nid in hosts and not moving or not healthy(nid) or nid in in_pool and not moving:
+                continue
+            if info.get("busy") or info.get("state") in {"paused", "offline", "busy"}:
+                continue
+            if capacity_fn is not None and spec is not None:
+                cap, device = capacity_fn(spec, info)
+            else:
+                cap, device = end - start, "cuda" if info.get("profile", {}).get("petals_cuda_ready") else "cpu"
+            if cap > 0:
+                spares.append((nid, int(cap), device, moving))
+    # The search is exponential in the number of candidates: keep the best ones.
+    hosts = dict(sorted(hosts.items(), key=lambda h: (-(min(h[1]["end"], end) - max(h[1]["start"], start)), h[0]))[:8])
+    spares.sort(key=lambda s: (s[3], -min(s[1], end - start), s[1], s[0]))
+    spares = spares[:8]
+    measured = cost_fn is not None and all(cost_fn(n, 1) is not None for n in [*hosts, *(s[0] for s in spares)])
 
-    # 1. Existing healthy replica stage inside the pool covering [start, end)
-    if pool is not None:
-        for nid, st in pool.stages.items():
-            if nid in excluded:
+    def seconds(nid, blocks):
+        value = cost_fn(nid, blocks) if cost_fn is not None else None
+        return value if value == float("inf") or measured else 1.0
+
+    edges = [(nid, h["start"], h["end"], None, h["device"], False) for nid, h in hosts.items()]
+    edges += [(nid, start, end, cap, device, moving) for nid, cap, device, moving in spares]
+    cuts = {h["start"] for h in hosts.values()} | {end}
+    best = {(start, frozenset()): ((0, 0, 0.0, 0, 0, ()), ())}
+    for position in range(start, end):
+        for (at, used), (score, chain) in list(best.items()):
+            if at != position or (max_stages is not None and len(chain) >= max_stages):
                 continue
-            if st.status != "serving" or not st.peer_id:
-                continue
-            if st.start <= start and st.end >= end:
-                if health_mgr is not None and not health_mgr.is_available(nid, now=now):
+            for nid, low, high, cap, device, moving in edges:
+                if nid in used or not low <= at < high:
                     continue
-                return {
-                    "node_id": nid,
-                    "start": start,
-                    "end": end,
-                    "device": st.device,
-                    "peer_id": st.peer_id,
-                    "transport": st.transport,
-                    "reused_replica": True,
-                }
+                reach = min(high, end) if cap is None else min(at + cap, end)
+                for stop in {reach} | {c for c in cuts if at < c < reach}:
+                    time_needed = seconds(nid, stop - at)
+                    if time_needed == float("inf"):
+                        continue
+                    new_score = (score[0] + (stop - at if cap is not None else 0), score[1] + int(moving),
+                                 score[2] + time_needed, score[3] + 1, score[4] + (cap or 0), score[5] + (nid,))
+                    key = (stop, used | {nid})
+                    if key not in best or new_score < best[key][0]:
+                        part = {"node_id": nid, "start": at, "end": stop, "device": device,
+                                "peer_id": None, "transport": "direct", "reused_replica": False}
+                        if cap is None:
+                            part.update({k: hosts[nid][k] for k in ("peer_id", "transport", "reused_replica")})
+                        best[key] = (new_score, chain + (part,))
+    complete = [value for (at, _), value in best.items() if at == end]
+    return [dict(part) for part in min(complete, key=lambda v: v[0])[1]] if complete else None
 
-    # 2. Eligible spare peer with validated capacity
-    candidates = []
-    for nid, info in (peers_info or {}).items():
-        if nid in excluded:
-            continue
-        if health_mgr is not None and not health_mgr.is_available(nid, now=now):
-            continue
-        if info.get("busy") or info.get("state") in {"paused", "offline", "busy"}:
-            continue
-        if capacity_fn is not None and spec is not None:
-            cap, device = capacity_fn(spec, info)
-            if cap < required:
-                continue
-        else:
-            device = "cuda" if info.get("profile", {}).get("petals_cuda_ready") else "cpu"
-            cap = required
-        candidates.append((cap, nid, device))
 
-    if not candidates:
-        return None
-    _, best_nid, best_device = min(candidates)
-    return {
-        "node_id": best_nid,
-        "start": start,
-        "end": end,
-        "device": best_device,
-        "peer_id": None,
-        "transport": "direct",
-        "reused_replica": False,
-    }
+def find_replica_for_stage(pool, failed_node_id, start, end, **options) -> Optional[Dict[str, Any]]:
+    """One provider for all of [start, end), or None."""
+    chain = find_replacement_chain(pool, failed_node_id, start, end, max_stages=1, **options)
+    return chain[0] if chain else None
 
 
 @dataclass
@@ -230,6 +254,8 @@ class RecoveryState:
     attempts: int = 0
     started_at: Optional[float] = None
     excluded_nodes: Set[str] = field(default_factory=set)
+    failures: Dict[str, int] = field(default_factory=dict)
+    banned_until: Dict[str, float] = field(default_factory=dict)
     last_error: Optional[str] = None
 
 
@@ -260,7 +286,9 @@ class RecoveryPolicy:
         base_backoff_seconds: float = 0.5,
         max_backoff_seconds: float = 8.0,
         max_recovery_duration_seconds: float = 600.0,
+        ban_seconds: float = 60.0,
     ) -> None:
+        self.ban_seconds = max(0.0, float(ban_seconds))
         self.max_retries = max(0, int(max_retries))
         self.base_backoff_seconds = max(0.0, float(base_backoff_seconds))
         self.max_backoff_seconds = max(self.base_backoff_seconds, float(max_backoff_seconds))
@@ -285,7 +313,9 @@ class RecoveryPolicy:
         Returns (should_retry, backoff_seconds, reason).
         """
         now = time.time() if now is None else now
-        if not self.is_recoverable(error_message):
+        # Those errors are final for the request. On a named provider (say, it ran
+        # out of memory) they only mean that this provider must be replaced.
+        if not failed_node_id and not self.is_recoverable(error_message):
             return False, 0.0, "unrecoverable_error"
         with self._lock:
             st = self._states.get(request_id)
@@ -294,7 +324,11 @@ class RecoveryPolicy:
                 self._states[request_id] = st
             if failed_node_id:
                 st.excluded_nodes.add(failed_node_id)
+                # Like Petals' ban: temporary, and twice as long after each failure.
+                count = st.failures[failed_node_id] = st.failures.get(failed_node_id, 0) + 1
+                st.banned_until[failed_node_id] = now + self.ban_seconds * 2 ** min(count - 1, 6)
             st.last_error = error_message
+            st.started_at = now if st.started_at is None else st.started_at
             if st.attempts >= self.max_retries:
                 return False, 0.0, "retry_limit_exceeded"
             if st.started_at is not None and (now - st.started_at) > self.max_recovery_duration_seconds:
@@ -303,10 +337,24 @@ class RecoveryPolicy:
             backoff = min(self.max_backoff_seconds, self.base_backoff_seconds * (2 ** (st.attempts - 1)))
             return True, backoff, "retry_scheduled"
 
-    def excluded_nodes(self, request_id: str) -> Set[str]:
+    def excluded_nodes(self, request_id: str, now: Optional[float] = None) -> Set[str]:
+        """Providers this request must not use. With `now`, only while their ban lasts."""
         with self._lock:
             st = self._states.get(request_id)
-            return set(st.excluded_nodes) if st else set()
+            if st is None:
+                return set()
+            return {n for n in st.excluded_nodes if now is None or st.banned_until.get(n, 0) > now}
+
+    def recovered(self, request_id: str) -> None:
+        """A replacement took over, so the retry limits start anew.
+
+        They stop a request that cannot recover. A long answer may lose many
+        providers one after another and survive each loss (Petals, section 3.2).
+        """
+        with self._lock:
+            st = self._states.get(request_id)
+            if st is not None:
+                st.attempts, st.started_at = 0, None
 
     def clear(self, request_id: str) -> None:
         with self._lock:

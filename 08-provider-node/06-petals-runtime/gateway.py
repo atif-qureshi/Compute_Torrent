@@ -362,10 +362,17 @@ class Handler(BaseHTTPRequestHandler):
                             proc.wait()
                 return self.reply(200, {"status": "stopped"})
             if self.path == "/jobs/replace":
-                job_id, failed, stage = data.get("id", ""), data.get("failed_peer_id", ""), data.get("stage") or {}
+                # One provider, or the chain of providers that share the lost layers.
+                job_id, failed, stages = data.get("id", ""), data.get("failed_peer_id", ""), data.get("stages")
+                single = stages is None
+                stages = [data.get("stage") or {}] if single else stages
                 peer = r"[A-Za-z0-9]{16,128}"
                 if (not re.fullmatch(r"[a-f0-9]{32}", job_id) or not re.fullmatch(peer, str(failed))
-                        or not re.fullmatch(peer, str(stage.get("peer_id", "")))):
+                        or not isinstance(stages, list) or not 1 <= len(stages) <= 32
+                        or not all(isinstance(s, dict) and re.fullmatch(peer, str(s.get("peer_id", ""))) for s in stages)
+                        or not (single or all(type(s.get("start")) is int and type(s.get("end")) is int
+                                              and 0 <= s["start"] < s["end"] for s in stages)
+                                and all(a["end"] == b["start"] for a, b in zip(stages, stages[1:])))):
                     return self.reply(400, {"detail": "Invalid replacement"})
                 with LOCK:
                     if (ROOT / (job_id + ".result.json")).exists():
@@ -375,7 +382,9 @@ class Handler(BaseHTTPRequestHandler):
                         return self.reply(200, {"status": "not_running"})
                     path = ROOT / (job_id + ".replacement.json")
                     known = json.loads(path.read_text()) if path.exists() else {}
-                    known[failed] = {key: stage[key] for key in ("node_id", "peer_id", "device", "transport") if key in stage}
+                    fields = ("node_id", "peer_id", "device", "transport") + (() if single else ("start", "end"))
+                    chosen = [{key: s[key] for key in fields if key in s} for s in stages]
+                    known[failed] = chosen[0] if single else chosen
                     temporary = path.with_suffix(".tmp")
                     temporary.write_text(json.dumps(known))
                     temporary.replace(path)

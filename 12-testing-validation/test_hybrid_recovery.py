@@ -190,7 +190,9 @@ class SchedulerTests(unittest.IsolatedAsyncioTestCase):
                 replaced = True
             elif inference and failure in {"disconnect", "reconnect"} and not dropped:
                 if failure == "reconnect":
+                    # The provider program restarted: connected again, layers gone.
                     manager.active_seeders["spare"] = object()
+                    manager.seeder_info["spare"]["profile"]["petals"] = dict(status="idle")
                 else:
                     manager.active_seeders.pop("spare")
                 manager.seeder_info["spare"].update(busy=False,
@@ -220,7 +222,8 @@ class SchedulerTests(unittest.IsolatedAsyncioTestCase):
                 return dict(status="running" if failure in {"disconnect", "reconnect"} else "completed")
             return dict(status="stopped")
         with tempfile.TemporaryDirectory() as folder, patch.dict(os.environ,
-                COMPUTETORRENT_JOB_DATA=folder), patch.object(distributed.asyncio,
+                COMPUTETORRENT_JOB_DATA=folder, COMPUTETORRENT_CONTROL_LOSS_GRACE_SECONDS="0",
+                COMPUTETORRENT_REPLACEMENT_WAIT_SECONDS="0"), patch.object(distributed.asyncio,
                 "to_thread", side_effect=background), patch.object(distributed.asyncio,
                 "sleep", side_effect=sleep):
             app = FastAPI()

@@ -1062,7 +1062,7 @@ def sanitize_shared_profile(profile: dict) -> dict:
 
 
 def install(app, manager, get_user_models=None, get_node_owner=None, event_cb=None):
-    from fault_tolerance import FailureDetectionManager, RecoveryPolicy, find_replica_for_stage
+    from fault_tolerance import FailureDetectionManager, RecoveryPolicy, find_replacement_chain
     from model_pool_manager import ModelPoolManager, is_pool_prefix
     from request_scheduler import RequestScheduler
 
@@ -1185,6 +1185,9 @@ def install(app, manager, get_user_models=None, get_node_owner=None, event_cb=No
             if petals_state.get("persistent") or is_pool_prefix(petals_prefix):
                 if petals_pool_id and pool_manager.has_active_pool(petals_pool_id):
                     continue
+                known_pool = pool_manager.get(petals_pool_id) if petals_pool_id else None
+                if known_pool is not None and known_pool.active_sessions and node in known_pool.stages:
+                    continue  # Back after a lost connection, and still computing an answer.
                 # Orphan persistent pool (e.g. after coordinator restart or pool retirement).
                 # Omit job_id so older providers (which only forward job_id) also stop the container.
                 orphan_key = f"pool:{petals_pool_id or petals_prefix or 'orphan'}"
@@ -1788,6 +1791,58 @@ def install(app, manager, get_user_models=None, get_node_owner=None, event_cb=No
             setup_replacements = 0
             max_setup_replacements = max(2, len(plan))
 
+            async def _share_setup_stage(stage, failed_nid, reason_code, detail_error, active_peers, excluded):
+                """No provider has room for the whole lost stage: several take a part each."""
+                nonlocal setup_replacements
+                chain = find_replacement_chain(
+                    existing_pool, failed_nid, stage["start"], stage["end"], peers_info=active_peers,
+                    capacity_fn=provider_capacity, spec=job["spec"], excluded_nodes=excluded)
+                if not chain:
+                    return False
+                setup_replacements += 1
+                event = {"timestamp": time.time(), "reason": reason_code, "from_node": failed_nid,
+                         "to_node": chain[0]["node_id"],
+                         "to_nodes": [{k: part[k] for k in ("node_id", "start", "end")} for part in chain],
+                         "start": stage["start"], "end": stage["end"], "error": str(detail_error)[:300]}
+                job.setdefault("optimizer", {}).setdefault("execution_deviations", []).append(event)
+                job["optimizer"]["predicted_plan_valid"] = False
+                job.setdefault("recovery_events", []).append(event)
+                scheduler.reassign(job["id"], failed_nid, chain[0]["node_id"], chain)
+                if existing_pool is not None:
+                    pool_manager.drop_stage(pool_id, failed_nid)
+                at = next(i for i, s in enumerate(plan) if s is stage)
+                parts = [{**stage, **{k: part[k] for k in ("node_id", "start", "end", "device")}} for part in chain]
+                plan[at:at + 1] = parts
+                # Reserve all of them before the first await.
+                for part, chosen in zip(parts, chain):
+                    nid = part["node_id"]
+                    assigned_sessions[nid] = manager.active_seeders.get(nid)
+                    if chosen["reused_replica"]:
+                        held = existing_pool.stages[nid]
+                        if held.relay_lease:
+                            relay_leases[nid] = held.relay_lease
+                        job["stage_status"][nid] = {"status": "serving", "peer_id": held.peer_id,
+                                                    "transport": held.transport, "reused_pool": True}
+                        continue
+                    reserved_nodes.add(nid)
+                    if existing_pool is not None:
+                        pool_manager.add_replica_stage(pool_id, nid, part["start"], part["end"],
+                                                       device=part["device"]).started_by = job["id"]
+                    else:
+                        manager.seeder_info[nid]["busy"] = True
+                    job["stage_status"][nid] = {"status": "assigning"}
+                    stage_connect_started[nid] = time.monotonic()
+                _emit("WARNING", "block", f"Replaced provider {failed_nid} by {', '.join(p['node_id'] for p in parts)} "
+                      f"for layers {stage['start']}-{stage['end'] - 1} during setup ({reason_code})", task_id=job["id"])
+                store.save(job)
+                for part, chosen in zip(parts, chain):
+                    if not chosen["reused_replica"]:
+                        await _start_stage(part, job["stage_status"])
+                        if existing_pool is not None and part["node_id"] in existing_pool.stages:
+                            existing_pool.stages[part["node_id"]].relay_lease = relay_leases.get(part["node_id"])
+                store.save(job)
+                return True
+
             async def _replace_setup_stage(stage, failed_nid, reason_code, detail_error):
                 nonlocal setup_replacements
                 failed_setup_nodes.add(failed_nid)
@@ -1844,7 +1899,8 @@ def install(app, manager, get_user_models=None, get_node_owner=None, event_cb=No
                 replacement = (replacement_stage(job["spec"], whole, active_peers, assigned_nodes | failed_setup_nodes)
                                or replacement_stage(job["spec"], stage, active_peers, assigned_nodes | failed_setup_nodes))
                 if not replacement:
-                    return False
+                    return await _share_setup_stage(stage, failed_nid, reason_code, detail_error,
+                                                    active_peers, assigned_nodes | failed_setup_nodes)
                 loaded = {"start": replacement["start"], "end": replacement["end"]}
                 replacement = {**replacement, "start": stage["start"], "end": stage["end"]}
                 setup_replacements += 1
@@ -2084,7 +2140,158 @@ def install(app, manager, get_user_models=None, get_node_owner=None, event_cb=No
                 await asyncio.sleep(2)
             else:
                 raise RuntimeError("Provider model download/startup exceeded 60 minutes. Check provider disk space, Hugging Face connectivity, and model cache; resume by resubmitting after the download has cached.")
+
+            async def _load_part(part, pool_obj):
+                """Load one part of a lost stage on a provider and wait until it serves."""
+                nid = part["node_id"]
+                assigned_sessions[nid] = manager.active_seeders.get(nid)
+                reserved_nodes.add(nid)
+                job["stage_status"][nid] = {"status": "assigning"}
+                store.save(job)
+                try:
+                    await _make_free(nid)
+                    if not is_persistent:
+                        manager.seeder_info[nid]["busy"] = True
+                    if pool_obj is not None:
+                        # Registered at once: a second request that lost the same
+                        # provider then waits for this copy instead of loading it again.
+                        held = pool_manager.add_replica_stage(pool_id, nid, part["start"], part["end"], device=part["device"])
+                        held.started_by = job["id"]
+                    part = dict(part)  # Gets the download size of its own layers.
+                    message = await assignment(part, health)
+                    if pool_obj is not None:
+                        held.relay_lease = relay_leases.get(nid)
+                    if not await manager.send_to_seeder(message, nid):
+                        raise RuntimeError(f"Replacement provider {nid} disconnected during dispatch")
+                    load_deadline = time.monotonic() + 300
+                    while True:
+                        if time.monotonic() >= load_deadline:
+                            raise RuntimeError(f"Replacement provider {nid} timed out waiting to serve")
+                        age_fn = getattr(manager, "control_age", None)
+                        age = age_fn(nid) if callable(age_fn) else None
+                        if (nid not in manager.active_seeders or manager.active_seeders[nid] is not assigned_sessions[nid]
+                                or (isinstance(age, (int, float)) and age >= setup_stale_hb_limit)):
+                            raise RuntimeError(f"Replacement provider {nid} disconnected during recovery")
+                        p = manager.seeder_info.get(nid, {}).get("profile", {}).get("petals", {})
+                        if p.get("job_id") == job["id"]:
+                            job["stage_status"][nid] = p
+                            if p.get("error") or p.get("status") == "failed":
+                                raise RuntimeError(f"Replacement provider {nid} failed during recovery: {p.get('error') or 'layer load failed'}")
+                            if p.get("peer_id") and p.get("status") == "serving":
+                                break
+                        await asyncio.sleep(1)
+                    ready_part = {**part, "peer_id": p["peer_id"], "transport": p.get("transport", "direct")}
+                    if ready_part["transport"] == "wss":
+                        lease = relay_leases.get(nid)
+                        if not lease:
+                            raise RuntimeError("Replacement provider reported an unassigned relay route")
+                        proof = await asyncio.to_thread(
+                            gateway, "/routes/probe", {"id": lease["id"], "peer_id": ready_part["peer_id"]}, 95)
+                        if proof.get("status") != "verified" or proof.get("peer_id") != ready_part["peer_id"]:
+                            raise RuntimeError("Gateway could not verify the replacement relayed worker identity")
+                    if pool_obj is not None:
+                        pool_manager.mark_stage_serving(pool_id, nid, peer_id=ready_part["peer_id"],
+                                                        transport=ready_part["transport"], relay_lease=relay_leases.get(nid))
+                    return ready_part
+                except Exception as exc:
+                    if pool_obj is not None:
+                        pool_manager.drop_stage(pool_id, nid)
+                    elif nid in manager.seeder_info:
+                        manager.seeder_info[nid]["busy"] = False
+                    if nid in manager.active_seeders:
+                        try:
+                            await manager.send_to_seeder({"type": "petals_stop", "job_id": job["id"]}, nid)
+                        except Exception:
+                            pass
+                    bad_lease = relay_leases.pop(nid, None)
+                    if bad_lease:
+                        try:
+                            await asyncio.to_thread(gateway, "/routes/revoke", {"id": bad_lease["id"]}, 10)
+                        except Exception:
+                            pass
+                    _emit("WARNING", "block", f"Recovery candidate {nid} failed ({str(exc)[:140]}); trying others", node_id=nid, task_id=job["id"])
+                    return None
+
+            async def _replacement_chain(lost_nid, lost_stage, pool_obj, since, reason):
+                """Providers that serve all layers of a lost stage (Petals, algorithm 3).
+
+                A candidate that fails is banned and only the layers still
+                missing are planned again. Without candidates, wait for one: a
+                copy may be loading, or a provider may (re)join.
+                """
+                loaded, failed_here, announced = {}, {}, False
+                start, end = lost_stage["start"], lost_stage["end"]
+                while True:
+                    others = {s["node_id"] for s in job["plan"] if s["node_id"] != lost_nid}
+                    excluded = recovery_policy.excluded_nodes(job["id"], now=time.time()) | others | {
+                        n for n, until in failed_here.items() if until > time.monotonic()}
+                    online = {n: i for n, i in manager.seeder_info.items() if n in manager.active_seeders}
+                    for nid in [n for n in loaded if n not in online]:
+                        loaded.pop(nid)
+                    in_use = scheduler.active_nodes()
+                    movable, cost = {}, None
+                    if pool_obj is not None:
+                        from pool_rebalancer import unloaded_peers
+                        from sun_optimizer import Infeasible, cache_wait
+                        # Idle copies of other layers may move here to close the gap (Petals, section 3.3).
+                        movable = {n: i for n, i in unloaded_peers(pool_obj, online).items()
+                                   if n in pool_obj.stages and n not in in_use and n not in loaded
+                                   and pool_obj.stages[n].status == "serving"}
+                        sessions = scheduler.active_sessions_for_pool((job["spec"]["model_id"], job["spec"]["revision"]))
+
+                        def cost(nid, blocks):
+                            model, held = pool_obj.servers.get(nid), pool_obj.stages.get(nid)
+                            if model is None:
+                                return None
+                            if (held is not None and held.status == "serving" and nid not in movable and nid not in loaded
+                                    and cache_wait(model, held, blocks, sessions.get(nid, ()), time.time()) > 0):
+                                return math.inf  # Full: this copy cannot take the session now.
+                            try:
+                                return model.edge_seconds("coordinator", blocks, int(job["spec"].get("max_new_tokens") or 32))
+                            except Infeasible:
+                                return None
+                    # A provider may return under its old name once its ban is over.
+                    chain = find_replacement_chain(
+                        pool_obj, "" if lost_nid not in excluded else lost_nid, start, end, peers_info=online,
+                        health_mgr=failure_detector, capacity_fn=provider_capacity, spec=job["spec"],
+                        excluded_nodes=excluded, loaded=loaded, movable=movable, cost_fn=cost)
+                    if chain is None:
+                        waited = time.monotonic() - since
+                        loading = pool_obj is not None and any(
+                            c.status == "initializing" and c.start < end and c.end > start and c.node_id in online
+                            and c.node_id not in excluded for c in pool_obj.live_stages())
+                        if waited >= (max(300.0, replacement_wait) if loading else replacement_wait):
+                            raise RuntimeError(f"{reason}. No healthy replica or replacement provider is available.")
+                        if not announced:
+                            announced = True
+                            _emit("WARNING", "block", f"Job {job['id'][:10]} waits for a provider for layers {start}-{end - 1}", task_id=job["id"])
+                        await asyncio.sleep(2)
+                        continue
+                    missing_parts = [part for part in chain if not part["peer_id"]]
+                    if not missing_parts:
+                        for part in chain:
+                            nid = part["node_id"]
+                            assigned_sessions[nid] = manager.active_seeders.get(nid)
+                            if part["reused_replica"] and pool_obj.stages[nid].relay_lease:
+                                relay_leases[nid] = pool_obj.stages[nid].relay_lease
+                        unused = loaded.keys() - {part["node_id"] for part in chain}
+                        for nid in unused if pool_obj is None else ():
+                            await manager.send_to_seeder({"type": "petals_stop", "job_id": job["id"]}, nid)
+                            manager.seeder_info[nid]["busy"] = False
+                        return chain
+                    for part, result in zip(missing_parts, await asyncio.gather(
+                            *(_load_part(part, pool_obj) for part in missing_parts))):
+                        if result is None:
+                            failed_here[part["node_id"]] = time.monotonic() + 60
+                        else:
+                            loaded[part["node_id"]] = result
+
             gateway_state = None  # What a running gateway job said about a replacement.
+            # Providers whose connection to us broke: {node: (since, tokens by then)}.
+            # Tokens that keep coming prove that their layers are still served.
+            control_lost = {}
+            control_grace = max(0.0, float(os.getenv("COMPUTETORRENT_CONTROL_LOSS_GRACE_SECONDS", "10")))
+            replacement_wait = max(0.0, float(os.getenv("COMPUTETORRENT_REPLACEMENT_WAIT_SECONDS", "180")))
             while True:
                 if gateway_state is None:
                     job["status"] = "downloading_model"
@@ -2107,17 +2314,29 @@ def install(app, manager, get_user_models=None, get_node_owner=None, event_cb=No
                 while time.monotonic() < deadline:
                     missing = []
                     # A finished answer needs none of its providers any more.
+                    tokens_now = int((job.get("metrics") or {}).get("generated_tokens") or 0)
                     for stage in job["plan"] if gateway_state != "finished" else ():
                         nid = stage["node_id"]
-                        if (nid not in manager.active_seeders
-                                or manager.active_seeders[nid] is not assigned_sessions[nid]):
-                            missing.append(nid)
-                            continue
                         age_fn = getattr(manager, "control_age", None)
                         age = age_fn(nid) if callable(age_fn) else None
-                        if isinstance(age, (int, float)) and age >= stale_hb_limit:
-                            missing.append(nid)
+                        online = (nid in manager.active_seeders
+                                  and not (isinstance(age, (int, float)) and age >= stale_hb_limit))
+                        if online and manager.active_seeders[nid] is not assigned_sessions.get(nid):
+                            back = manager.seeder_info.get(nid, {}).get("profile", {}).get("petals", {})
+                            if back.get("status") == "serving" and back.get("peer_id") == stage.get("peer_id"):
+                                # It reconnected and never stopped serving. If its caches
+                                # are gone after all, the gateway reports that stage.
+                                assigned_sessions[nid] = manager.active_seeders[nid]
+                            else:
+                                online = False
+                        if not online:
+                            since, tokens_then = control_lost.setdefault(nid, (time.monotonic(), tokens_now))
+                            if tokens_now > tokens_then:
+                                control_lost[nid] = (time.monotonic(), tokens_now)
+                            elif time.monotonic() - since >= control_grace:
+                                missing.append(nid)
                             continue
+                        control_lost.pop(nid, None)
                         p_live = manager.seeder_info.get(nid, {}).get("profile", {}).get("petals", {})
                         if p_live.get("job_id") == job["id"] and (p_live.get("status") in {"failed", "stopped"} or p_live.get("error")):
                             missing.append(nid)
@@ -2133,7 +2352,9 @@ def install(app, manager, get_user_models=None, get_node_owner=None, event_cb=No
                         break
                     response = await asyncio.to_thread(gateway, "/jobs/" + job["id"])
                     if response["status"] in {"completed", "failed"}:
-                        if response["status"] == "failed" and recovery_policy.is_recoverable(str(response.get("error") or "")):
+                        if response["status"] == "failed" and (
+                                recovery_policy.is_recoverable(str(response.get("error") or ""))
+                                or any(s.get("peer_id") and s["peer_id"] in str(response.get("error")) for s in job["plan"])):
                             mid_error = str(response.get("error") or "gateway failure")
                             gateway_running = False
                             # Identify the failing stage node even if its TCP WebSocket hasn't closed yet
@@ -2292,116 +2513,19 @@ def install(app, manager, get_user_models=None, get_node_owner=None, event_cb=No
                         except Exception:
                             pass
                     pool_obj = pool_manager.get(pool_id) if (is_persistent and pool_id) else None
-                    recovery_excluded = (
-                        recovery_policy.excluded_nodes(job["id"])
-                        | {s["node_id"] for s in job["plan"] if s["node_id"] != failed_mid_node}
-                    )
-                    rep = None
-                    rep_nid = None
-                    while True:
-                        candidate = find_replica_for_stage(
-                            pool_obj,
-                            failed_mid_node,
-                            failed_stage["start"],
-                            failed_stage["end"],
-                            peers_info={n: info for n, info in manager.seeder_info.items() if n in manager.active_seeders},
-                            health_mgr=failure_detector,
-                            capacity_fn=provider_capacity,
-                            spec=job["spec"],
-                            excluded_nodes=recovery_excluded,
-                        )
-                        if candidate is None and pool_obj is not None and time.monotonic() - recovery_started < 300 and any(
-                                c.start <= failed_stage["start"] and c.end >= failed_stage["end"]
-                                and c.node_id not in recovery_excluded and c.node_id in manager.active_seeders
-                                for c in pool_obj.live_stages()):
-                            await asyncio.sleep(2)  # A copy of these layers is still loading.
-                            continue
-                        if candidate is None:
-                            raise RuntimeError(f"{mid_error}. No healthy replica or replacement provider is available.")
-                        cand_nid = candidate["node_id"]
-                        if candidate.get("reused_replica"):
-                            rep, rep_nid = candidate, cand_nid
-                            assigned_sessions[cand_nid] = manager.active_seeders.get(cand_nid)
-                            if pool_obj.stages[cand_nid].relay_lease:
-                                relay_leases[cand_nid] = pool_obj.stages[cand_nid].relay_lease
-                            break
-                        cand_error = None
-                        try:
-                            assigned_sessions[cand_nid] = manager.active_seeders[cand_nid]
-                            reserved_nodes.add(cand_nid)
-                            if not is_persistent:
-                                manager.seeder_info[cand_nid]["busy"] = True
-                            job["stage_status"][cand_nid] = {"status": "assigning"}
-                            store.save(job)
-                            msg = await assignment(candidate, health)
-                            ok = await manager.send_to_seeder(msg, cand_nid)
-                            if not ok:
-                                raise RuntimeError(f"Replacement provider {cand_nid} disconnected during dispatch")
-                            rep_deadline = time.monotonic() + 300
-                            while time.monotonic() < rep_deadline:
-                                age_fn = getattr(manager, "control_age", None)
-                                cand_age = age_fn(cand_nid) if callable(age_fn) else None
-                                if (
-                                    cand_nid not in manager.active_seeders
-                                    or manager.active_seeders[cand_nid] is not assigned_sessions[cand_nid]
-                                    or (isinstance(cand_age, (int, float)) and cand_age >= stale_hb_limit)
-                                ):
-                                    raise RuntimeError(f"Replacement provider {cand_nid} disconnected during recovery")
-                                p = manager.seeder_info.get(cand_nid, {}).get("profile", {}).get("petals", {})
-                                if p.get("job_id") == job["id"]:
-                                    job["stage_status"][cand_nid] = p
-                                    if p.get("error") or p.get("status") == "failed":
-                                        raise RuntimeError(f"Replacement provider {cand_nid} failed during recovery: {p.get('error') or 'layer load failed'}")
-                                    if p.get("peer_id") and p.get("status") == "serving":
-                                        candidate["peer_id"] = p["peer_id"]
-                                        candidate["transport"] = p.get("transport", "direct")
-                                        break
-                                await asyncio.sleep(1)
-                            else:
-                                raise RuntimeError(f"Replacement provider {cand_nid} timed out waiting to serve")
-                            if candidate.get("transport") == "wss":
-                                rep_lease = relay_leases.get(cand_nid)
-                                if not rep_lease:
-                                    raise RuntimeError("Replacement provider reported an unassigned relay route")
-                                rep_proof = await asyncio.to_thread(
-                                    gateway, "/routes/probe", {"id": rep_lease["id"], "peer_id": candidate["peer_id"]}, 95
-                                )
-                                if rep_proof.get("status") != "verified" or rep_proof.get("peer_id") != candidate["peer_id"]:
-                                    raise RuntimeError("Gateway could not verify the replacement relayed worker identity")
-                            rep, rep_nid = candidate, cand_nid
-                            break
-                        except Exception as exc:
-                            cand_error = str(exc)
-                            recovery_excluded.add(cand_nid)
-                            if not is_persistent and cand_nid in manager.seeder_info:
-                                manager.seeder_info[cand_nid]["busy"] = False
-                            if cand_nid in manager.active_seeders:
-                                try:
-                                    await manager.send_to_seeder({"type": "petals_stop", "job_id": job["id"]}, cand_nid)
-                                except Exception:
-                                    pass
-                            bad_lease = relay_leases.pop(cand_nid, None)
-                            if bad_lease:
-                                try:
-                                    await asyncio.to_thread(gateway, "/routes/revoke", {"id": bad_lease["id"]}, 10)
-                                except Exception:
-                                    pass
-                            _emit("WARNING", "block", f"Recovery candidate {cand_nid} failed ({cand_error[:140]}); trying next standby", node_id=cand_nid, task_id=job["id"])
-                    scheduler.reassign(job["id"], failed_mid_node, rep_nid)
-                    # A reused copy already is a pool stage with its own, often
-                    # wider, range; overwriting it would forget those layers.
-                    if is_persistent and pool_id and not rep.get("reused_replica"):
-                        pool_manager.replace_failed_stage(
-                            pool_id, failed_mid_node, rep_nid, failed_stage["start"], failed_stage["end"],
-                            device=rep["device"], peer_id=rep["peer_id"], transport=rep["transport"],
-                        )
-                        pool_manager.get(pool_id).stages[rep_nid].started_by = job["id"]
-                        pool_manager.get(pool_id).stages[rep_nid].relay_lease = relay_leases.get(rep_nid)
+                    chain = await _replacement_chain(failed_mid_node, failed_stage, pool_obj, recovery_started, mid_error)
+                    if gateway_running:
+                        recovery_policy.recovered(job["id"])
+                    scheduler.reassign(job["id"], failed_mid_node, chain[0]["node_id"], chain)
+                    if pool_obj is not None and getattr(pool_obj.stages.get(failed_mid_node), "status", None) == "failed":
+                        pool_manager.drop_stage(pool_id, failed_mid_node)
+                    offers = [{k: rep[k] for k in ("node_id", "peer_id", "device", "transport") if rep.get(k)} for rep in chain]
+                    offer = {"stage": offers[0]} if len(chain) == 1 else {
+                        "stages": [{**o, "start": rep["start"], "end": rep["end"]} for o, rep in zip(offers, chain)]}
                     if gateway_running:
                         try:
                             answer = await asyncio.to_thread(gateway, "/jobs/replace", {
-                                "id": job["id"], "failed_peer_id": failed_stage["peer_id"],
-                                "stage": {k: rep[k] for k in ("node_id", "peer_id", "device", "transport") if rep.get(k)}})
+                                "id": job["id"], "failed_peer_id": failed_stage["peer_id"], **offer})
                             gateway_state = answer.get("status")
                         except Exception as exc:
                             print(f"[RECOVERY] Gateway cannot replace one stage ({exc}); restarting from the checkpoint")
@@ -2416,15 +2540,16 @@ def install(app, manager, get_user_models=None, get_node_owner=None, event_cb=No
                             job.pop("resume_from_token_ids", None)
                     if gateway_state != "finished":
                         job["plan"] = [
-                            {**s, **rep} if s["node_id"] == failed_mid_node else s
-                            for s in job["plan"]
+                            part for s in job["plan"]
+                            for part in ([{**s, **rep} for rep in chain] if s["node_id"] == failed_mid_node else [s])
                         ]
                     rec_event = {
                         "timestamp": time.time(),
                         "reason": "mid_inference_recovery",
                         "from_node": failed_mid_node,
-                        "to_node": rep_nid,
-                        "reused_replica": bool(rep.get("reused_replica")),
+                        "to_node": chain[0]["node_id"],
+                        "to_nodes": [{k: rep[k] for k in ("node_id", "start", "end")} for rep in chain],
+                        "reused_replica": all(rep.get("reused_replica") for rep in chain),
                         "recovery_mode": recovery_mode,
                         "resumed_tokens": len(checkpoint_tokens),
                         # Until the replacement was ready. The gateway measures the
@@ -3094,8 +3219,13 @@ def install(app, manager, get_user_models=None, get_node_owner=None, event_cb=No
                 if nid not in manager.active_seeders:
                     if held.status != "failed":
                         pool_manager.mark_peer_disconnected(nid)
+                        held.link_lost = True
                     continue
                 report = (manager.seeder_info.get(nid, {}).get("profile") or {}).get("petals") or {}
+                if (held.status == "failed" and held.link_lost and report.get("status") == "serving"
+                        and report.get("peer_id") == held.peer_id):
+                    pool_manager.mark_stage_serving(pool.pool_id, nid, peer_id=held.peer_id, transport=held.transport)
+                    continue
                 if held.status != "initializing" or not held.started_by or report.get("job_id") != held.started_by:
                     continue
                 if report.get("error") or report.get("status") == "failed":

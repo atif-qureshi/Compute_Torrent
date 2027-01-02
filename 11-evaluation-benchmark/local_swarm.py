@@ -29,6 +29,7 @@ layer_server.serve(json.loads(open(sys.argv[1]).read()))
 
 def tiny_bloom(path, layers=4, hidden=64):
     import torch
+    from safetensors.torch import save_file
     from tokenizers import Tokenizer
     from tokenizers.models import WordLevel
     from tokenizers.pre_tokenizers import Whitespace
@@ -37,7 +38,7 @@ def tiny_bloom(path, layers=4, hidden=64):
     torch.manual_seed(123)
     model = BloomForCausalLM(BloomConfig(hidden_size=hidden, n_layer=layers, n_head=4, vocab_size=64,
                                          bos_token_id=1, eos_token_id=2, pad_token_id=0))
-    model.save_pretrained(path, safe_serialization=False)
+    model.config.save_pretrained(path)
     tokenizer = Tokenizer(WordLevel({f"t{i}": i for i in range(64)}, unk_token="t0"))
     tokenizer.pre_tokenizer = Whitespace()
     # No end token: a random model would otherwise stop at a random length.
@@ -47,7 +48,9 @@ def tiny_bloom(path, layers=4, hidden=64):
     weights = model.state_dict()
     weights.update({prefix + key[len("transformer.h"):]: value
                     for key, value in list(weights.items()) if key.startswith("transformer.h.")})
-    torch.save(weights, path / "pytorch_model.bin")
+    # The runtime refuses pickle files. Tied weights must not share memory here.
+    save_file({key: value.clone().contiguous() for key, value in weights.items()}, path / "model.safetensors",
+              metadata={"format": "pt"})
 
 
 def free_port():
