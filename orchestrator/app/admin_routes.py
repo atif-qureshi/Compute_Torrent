@@ -297,15 +297,18 @@ class AdminTelemetryHub:
             else:
                 state = live_info.get("state") or ("busy" if live_info.get("busy") else "idle")
 
-            # Report real bandwidth only if present in heartbeat/profile/layer_progress
+            # Report real bandwidth from provider NIC counters and/or active layer download speed
             dl_bps = None
             ul_bps = None
             if isinstance(raw_prof.get("net_rx_bps"), (int, float)):
-                dl_bps = float(raw_prof["net_rx_bps"])
-            elif isinstance(lp, dict) and isinstance(lp.get("speed_bps"), (int, float)) and lp.get("phase") == "downloading":
-                dl_bps = float(lp["speed_bps"])
+                dl_bps = max(0.0, float(raw_prof["net_rx_bps"]))
+            if isinstance(lp, dict) and isinstance(lp.get("speed_bps"), (int, float)):
+                lp_speed = max(0.0, float(lp["speed_bps"]))
+                lp_phase = str(lp.get("phase") or "").lower()
+                if lp_speed > 0 and lp_phase in {"downloading", "downloading_model", "loading", "starting", "preparing"}:
+                    dl_bps = max(dl_bps or 0.0, lp_speed)
             if isinstance(raw_prof.get("net_tx_bps"), (int, float)):
-                ul_bps = float(raw_prof["net_tx_bps"])
+                ul_bps = max(0.0, float(raw_prof["net_tx_bps"]))
 
             device_name = raw_prof.get("hostname") or _clean_cpu_label(prof.get("cpu_model"))
             geo = self._classify_geo_sync(ip_address)

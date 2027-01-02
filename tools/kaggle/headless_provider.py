@@ -253,6 +253,17 @@ class Provider:
             "petals_runtime_digest": runtime_digest("cpu"), "petals_cuda_runtime_digest": runtime_digest("cuda"),
             **provider_identity(), "petals": self.layers.status(),
         }
+        try:
+            net = psutil.net_io_counters()
+            now_mono = time.monotonic()
+            prev = getattr(self, "_last_net_io", None)
+            self._last_net_io = (now_mono, net.bytes_recv, net.bytes_sent)
+            if prev is not None:
+                dt = max(now_mono - prev[0], 0.1)
+                profile["net_rx_bps"] = round(max(0.0, (net.bytes_recv - prev[1]) / dt), 1)
+                profile["net_tx_bps"] = round(max(0.0, (net.bytes_sent - prev[2]) / dt), 1)
+        except Exception:
+            pass
         # The coordinator reads the capacity record from each heartbeat.
         if self.measurement:
             profile["petals_capacity"] = self.measurement

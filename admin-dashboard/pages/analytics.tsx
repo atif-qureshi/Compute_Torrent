@@ -56,13 +56,13 @@ export default function AnalyticsPage() {
       </div>
 
       <div className="grid-equal">
-        <Section title="Network Throughput Trend (KB/s)" note="Measured aggregate download and upload speeds over time.">
+        <Section title="Network Throughput Trend" note="Measured aggregate download and upload speeds over time.">
           <TrendChart
             data={bwHistory}
-            unit=" KB/s"
+            formatValue={(v) => formatBps(v * 1024)}
             series={[
-              { key: 'dl_kbps', label: 'Download (KB/s)', color: 'var(--chart-1)' },
-              { key: 'ul_kbps', label: 'Upload (KB/s)', color: 'var(--chart-2)' },
+              { key: 'dl_kbps', label: 'Download', color: 'var(--chart-1)' },
+              { key: 'ul_kbps', label: 'Upload', color: 'var(--chart-2)' },
             ]}
           />
         </Section>

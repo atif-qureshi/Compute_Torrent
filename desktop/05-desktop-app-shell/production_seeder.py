@@ -354,7 +354,7 @@ class ComputeTorrentSeeder(ctk.CTk):
             self.profile.update(provider_identity(), petals_enabled=self.petals_enabled, petals_protocol_version=1,
                                 memory_limit_gb=self.memory_limit_gb, cpu_limit=self.cpu_limit)
             
-            cacheable = {k: v for k, v in self.profile.items() if k not in ("cpu_load_pct", "free_ram_gb")}
+            cacheable = {k: v for k, v in self.profile.items() if k not in ("cpu_load_pct", "free_ram_gb", "net_rx_bps", "net_tx_bps")}
             self.settings["cached_profile"] = cacheable
             self.save_settings()
             
@@ -1356,6 +1356,17 @@ class ComputeTorrentSeeder(ctk.CTk):
         self.profile["free_ram_gb"] = round(memory.available / (1024 ** 3), 1)
         self.profile["cpu_load_pct"] = round(psutil.cpu_percent(interval=None), 1)
         self.profile["uptime_seconds"] = int(time.time() - psutil.boot_time())
+        try:
+            net = psutil.net_io_counters()
+            now_mono = time.monotonic()
+            prev = getattr(self, "_last_net_io", None)
+            self._last_net_io = (now_mono, net.bytes_recv, net.bytes_sent)
+            if prev is not None:
+                dt = max(now_mono - prev[0], 0.1)
+                self.profile["net_rx_bps"] = round(max(0.0, (net.bytes_recv - prev[1]) / dt), 1)
+                self.profile["net_tx_bps"] = round(max(0.0, (net.bytes_sent - prev[2]) / dt), 1)
+        except Exception:
+            pass
         self.profile.update(provider_identity(), petals_enabled=self.petals_enabled, petals_protocol_version=1,
                             memory_limit_gb=self.memory_limit_gb, cpu_limit=self.cpu_limit)
         
